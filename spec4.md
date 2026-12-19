@@ -1,0 +1,87 @@
+# node, build 4: from one machine to many
+
+Status: scope, interfaces and final test are fixed, 2026-12-19. Details follow from `LESSONS3.md`.
+
+**Follows:** [`node.md`](https://github.com/kermanich/design/blob/main/base-resources/node.md) and [`node-network.md`](https://github.com/kermanich/design/blob/main/base-resources/node-network.md). Those designs describe about 40,000 lines of code *(their estimate)*. This build takes the part without which three machines do not work together, and leaves the rest out by name.
+
+## 1. Scope
+
+| In | Out, for later |
+|---|---|
+| joining with a token and a person's yes; node key in the TPM where there is one | joining with a cloud's statement, changing a node key |
+| WireGuard between all nodes, one packet size per cell, tested at joining | exits with fixed addresses, links between cells, hourly tests per pair |
+| network closed by default, rules on both ends | policies for outside names, comparison mode, eBPF |
+| readiness from node to node, confirmed stop | subsets above 200 copies |
+| lasting addresses for `StatefulService` | – |
+| the host's firewall, with undo after 60 s | finding every foreign rule |
+| `NodeService` with host access under a signed grant | trial nodes and waves for system images, our own system image |
+| drain, return after a loss, proof that a copy is stopped | `stopSelf` with a watchdog, Redfish (the test uses the VM host's power switch behind the same interface) |
+
+## 2. Two stages
+
+**A. Three machines talk** (hours 2–5): joining, protocol version 2, tunnel, addresses, resolver, service addresses across nodes.
+**B. They may not all talk** (hours 5–7): rules from `NetworkPolicy` and `uses`, host firewall, `NodeService`.
+
+If A is not stable by hour 5, B is moved to the next build and the final test loses step 6. A half-closed network is worse than an honest open one, and `status` says which it is.
+
+## 3. Addresses and ports
+
+| | |
+|---|---|
+| Copies | `100.64.0.0/11`, a /24 per node |
+| Lasting addresses | `100.104.0.0/13` |
+| Service addresses | `100.112.0.0/14` |
+| IPv6 | a random private /48 per installation |
+| Resolver | `169.254.53.1` and `.2` on every node |
+| WireGuard | 14600/udp |
+| Core | 14610/tcp; between members 14611/tcp |
+| Node to node, inside the tunnel | 14620/tcp |
+
+Build 1 already uses these ranges, so nothing has to be renumbered. Joining is refused if one overlaps with a route of the machine, and the message names that route.
+
+**Packet size:** the smallest node interface minus 80, at least 1280, stored once per cell. Never computed from an interface that we made ourselves.
+
+## 4. Rules in the kernel
+
+- The whole state is written to disk, checked, and loaded in one transaction. If that fails the old rules stay, and the node takes no new copies.
+- Our nftables tables carry the flags `owner` and `persist`, so other programs cannot change or flush them.
+- A copy starts only when its rules are loaded.
+- Permission is checked twice: where a connection starts and where it arrives. A sender's address counts only if it came through the tunnel of the node it belongs to.
+- A refused connection is answered at once. `kermanich why` names the missing `uses`.
+
+**Risk, to be tried in the first hour:** Envoy that keeps the caller's address, together with these rules. If it does not work, HTTP calls carry the workload number in the node-to-node connection instead, and the program sees the node's address for now.
+
+## 5. Loss and return
+
+- A node is `silent` after 15 s and `lost` after 30 s, and only if none of three neighbours sees it. The core decides, not the node.
+- **A node alone never stops its copies.** It keeps running what it has.
+- On return it first takes its stop orders, removes copies that were replaced, and only then gets new ones.
+- A copy with a lasting address starts elsewhere only with a proof from `node.md`. The address moves in the same step.
+- The agent reports "stopped" only after reading from the kernel that the control group is empty and the devices are closed.
+
+## 6. Certificates and tokens
+
+The agent makes the key on the node, asks for a certificate for each copy, and renews at two thirds of its life, spread at random. Files are replaced in place. If renewal fails the old files stay and an alert goes out. The program is never stopped for it.
+
+## 7. Tests
+
+- Three VMs with a virtual TPM: join, wrong fingerprint, token used twice, token stolen and used first.
+- Every pair of copies: allowed ones connect, all others are refused, over IPv4, IPv6, TCP, UDP and HTTP. The list of pairs is generated from the policy and tried for real.
+- Packets with a false sender address, from a copy and from a node.
+- Underlay with a packet size of 1,400: large requests work.
+- A firewall program on the host flushes its rules: ours stay.
+- Network cut in one direction only. Nobody is declared lost who is still seen.
+- 200 replacements of copies on three nodes under 1,000 requests a second: no failed request.
+
+## 8. Prior art
+
+Read for the two designs, with file and commit in their section 11: Kubernetes' node lifecycle controller and nftables proxy, Cilium's WireGuard agent, the Linux sources of WireGuard and nftables at v6.12, youki's `container_kill.rs`. **Read again before coding** what this build uses, and record it here.
+
+## 9. Order of work and cut list
+
+Two agents: one for joining, protocol and loss, one for the network. The simulated agent of `sdk/spec4.md` comes before any code on real machines.
+
+**Cut first:** TPM (a key file, shown by `doctor`), IPv6 between nodes, `NodeService` host grants.
+**Never cut:** one transaction for rules, the proof of a stop, the test of every pair.
+
+Size: 10,000–12,000 lines including tests *(estimate)*. With the core's part, this is the build with the most unknowns.

@@ -1,0 +1,139 @@
+# node, build 1: run real containers on one Linux machine
+
+Status: ready to build, 2026-12-19. Nothing here exists yet. Numbers marked *(estimate)* are ours.
+
+`kermanich-node` is the agent on every machine. It makes copies of workloads run, keeps them running without the core, and gives them an address, files, disks and names. Linux 6.12 or newer, x86-64 and ARM64.
+
+**Needs:** the node protocol in [`sdk/spec1.md`](https://github.com/kermanich/sdk/blob/main/spec1.md) section 8. **Follows:** [`pod.md`](https://github.com/kermanich/design/blob/main/base-resources/pod.md), [`node.md`](https://github.com/kermanich/design/blob/main/base-resources/node.md) and [`node-network.md`](https://github.com/kermanich/design/blob/main/base-resources/node-network.md).
+
+## 1. Scope
+
+**In:** images, containers, health checks, restarts, stop order, local store, start after a reboot without the core, one network per copy, service addresses with nftables, internal names, one Envoy as the edge for `Route`, local volumes, secret files, logs, `exec`.
+
+**Out, with the build that adds it:** Envoy between services, metrics (2); several machines, encryption between nodes, network policy, joining, `NodeService`, `StatefulService` (4); `strong` isolation in microVMs, GPUs, in-place resizing, our own eBPF (later).
+
+In build 1 every copy on the machine can reach every other one. `kermanich status` says so. "Closed by default" comes in build 4.
+
+## 2. Processes
+
+| Process | One per | Job |
+|---|---|---|
+| `kermanich-node` | machine | decides and arranges. May be killed or upgraded at any time |
+| `kermanich-hold` | copy | parent of the containers: keeps logs, exit codes, process handles, and restarts. About 1 MiB *(estimate)* |
+| Envoy | machine, when it has a `Route` | edge proxy, configured over a Unix socket |
+
+The holder is a small program without async runtime or network, because it has to live for months. It follows conmon-rs in purpose, not in code.
+
+## 3. The local store
+
+`/var/lib/kermanich-node/`, written before anything is done:
+
+```
+copies/<id>/assignment      full, as received, with its revision
+copies/<id>/secrets         encrypted for this node's key
+copies/<id>/state           what was done so far: step by step
+services                    last known addresses and ready copies
+images/                     content by digest
+```
+
+- A file is written under a temporary name, flushed, then renamed. A folder that cannot be read marks that copy as damaged and touches no other.
+- **Start-up:** find running holders and take them over; compare with the assignments on disk; start what is missing; only then dial the core. The core is never needed for this.
+- The state of a copy only moves forward: `prepare → running → stopping → gone`. A new version is a new copy with a new ID.
+
+## 4. Images
+
+- Pull by digest only, with the `oci-client` crate (Apache-2.0, 0.20.0). Every layer is checked against its digest while it is unpacked.
+- Layers are unpacked once and shared, read-only, through `overlayfs`. ID-mapped mounts give each copy its own user range without copying files. `node.md` wants one EROFS file per image instead. That is a later improvement behind the same interface, and not needed to run.
+- Unpacking treats the archive as hostile: no path leaves the target folder, no device files, size and file count limits, and it runs in a process of its own without network.
+- Clean-up starts at 80% disk use and ends at 70%. **Images of copies on this node, running or not, are never removed.**
+- Credentials for a registry come as a secret envelope.
+
+## 5. Starting a copy
+
+1. Write the assignment. 2. Image. 3. User range, control group, network namespace, address. 4. Volumes. 5. Fetch the envelope from the courier, store it, decrypt it into a `tmpfs` with `noswap`. 6. Start the holder. 7. Start containers in their `after` order.
+
+- **Low-level start:** the `libcontainer` crate from youki (Apache-2.0, 0.8.0), behind our trait `Runtime`. No other file may use it, so it can be replaced.
+- **Always on:** user namespace, read-only root, no capabilities, `no_new_privs`, seccomp filter, masked `/proc` and `/sys`, process limit, control group v2. The `relax` entries of `pod.md` are the only way out. `root-user` and `writable-root` are supported in build 1, the others are refused.
+- `memory` becomes `memory.max` with `memory.oom.group = 1`. `cpu` becomes `cpu.weight`, and `cpu.max` only with `cpuMax`.
+- The agent and system services have their own control group with guaranteed memory, so that programs cannot starve them.
+- **Restart:** by the holder after 1, 2, 4 … 60 s, reset after 10 quiet minutes. After five crashes the copy is rebuilt with empty scratch, and the core is told.
+- **Checks** run in the agent: `http`, `tcp`, `grpc`, `exec`. `exec` has its own control group that is emptied at the time limit. While the agent is down the last result stays.
+
+**Stopping:** report "leaving", remove the copy from the service rules, wait until that is done, then `stop.before`, stop signal, grace, sidecars in reverse order, kill. "Gone" is reported only when the control group is empty.
+
+## 6. Network
+
+- One network namespace per copy, a `veth` pair, and a routed address from the node's range. No bridge, so there is no shared layer 2 to spoof on. IPv4 and IPv6. The ranges are those of `node-network.md`, so that build 4 has nothing to renumber: copies `100.64.0.0/11` with a /24 per node, service addresses `100.112.0.0/14`, resolver on `169.254.53.1`.
+- **Service address:** each `Service` with ports has a fixed virtual address. An nftables map sends new connections to a ready copy chosen at random.
+- All rules live in our own table, with the flags `owner` and `persist`, and are replaced in one transaction. Other tables are never touched. Our rules stay when the agent stops.
+- A service without ready copies answers "refused" at once instead of timing out.
+- **An update with no copies is accepted only** if it says "scaled to zero" or "deleted". Otherwise the last list stays.
+- When a copy leaves, its UDP entries in connection tracking are deleted. Its address is not reused for 10 minutes.
+- Traffic to the outside uses the node's address.
+- **Names:** a small resolver in the agent, built on `hickory` (MIT or Apache-2.0), answers `<name>.<namespace>.<installation>.internal` from local data and forwards the rest. `ndots:1`. It answers from disk when the core is down.
+
+## 7. Edge for `Route`
+
+Envoy, pinned by digest and started as a copy of ours, listens on ports 80 and 443 of the machine. The agent feeds it over xDS from `Services` and `Route` data. It survives restarts of the agent. Certificates come from the installation's local CA in build 1.
+
+A configuration that Envoy rejects keeps the previous one and is reported on the `Route`.
+
+## 8. Volumes
+
+- LVM thin volumes in a volume group that the administrator names at `setup`. Without one, a warning and a 50 GiB loop file, only for `dev`.
+- `ext4` by default, encrypted with LUKS2. The key is wrapped by the secret service.
+- One writer: the agent keeps a lock on disk and refuses a second mount until the first copy's control group is empty.
+- Delete means: unmount, rename to `trash-<id>-<date>`, keep for `keepAfterDelete`. Really removing it is a separate order that passed the gate.
+- **A missing volume never becomes a new empty one.** The copy waits, and the core asks a person.
+
+## 9. Logs and sessions
+
+- The holder writes standard output and error to files of 16 MiB, four per container, counted against `disk`. When it cannot write it drops and counts lines. It never blocks the program.
+- `logs` and `exec` run over the stream to the core. Each session has a number, a time limit of 1 hour, and an audit entry. Killing the session kills everything it started.
+
+## 10. When things fail
+
+| Failure | Result |
+|---|---|
+| Agent killed | programs, addresses and names that are cached keep working. Checks pause |
+| A holder dies | its copy is stopped completely and started again |
+| Core gone, for any time | everything continues, also after a reboot. New assignments wait |
+| Reconnect after a long time | the node sends `Holding`. Copies the core does not know keep running until it answers |
+| Disk full | images first, then `low` copies, then copies above their own `disk` |
+| Clock wrong | reported. Nothing local depends on the time of day |
+
+## 11. Prior art read
+
+| Source | Take | Do differently |
+|---|---|---|
+| Kubernetes `1218fe6f`: `pkg/kubelet/pod_workers.go` | a copy's life only goes forward; one worker per copy | the assignment comes from disk first |
+| same: `pkg/kubelet/images/image_gc_manager.go:96-103` | high and low mark, minimum age | images in use by stopped copies are protected too |
+| same: `pkg/proxy/nftables/proxier.go` | maps per service, one transaction | – |
+| same: `pkg/kubelet/pleg/generic.go` | do not trust events alone: compare with reality regularly | every 10 s from control groups, which is cheap |
+| youki `76d2687`: `crates/libcontainer/src/container/init_builder.rs`, `tenant_builder.rs` | used as a library | only behind `Runtime` |
+| conmon-rs `1605b2c` | one monitor per Pod, sockets handed over after a restart | no async runtime, no RPC framework |
+
+## 12. Tests
+
+- **Unit and simulated:** start and stop order, restarts, recovery from every state on disk. The agent logic runs in the `sdk` simulator with a fake `Runtime`.
+- **In a VM, as root:** 30 copies; `kill -9` of the agent 100 times during changes; `kill -9` of holders; reboot with the core switched off; a full disk; an image with hostile paths.
+- **Containment:** from inside a copy, try to write to the host, see other processes, gain capabilities, open raw sockets, and reach the sockets of the agent. All must fail.
+- **No connection lost** during 20 replacements of a service under 200 requests a second.
+- **Stays small:** agent under 40 MiB with 30 copies, holder under 2 MiB *(estimate)*.
+
+## 13. Order of work and cut list
+
+One agent, hours 2–7. Development on the ARM Mac happens in a Debian 13 VM; the same tests run on the AMD machine when it is ready.
+
+| Hour | Done |
+|---|---|
+| 3 | an image is pulled and a container started and stopped |
+| 4 | holder, local store, recovery after a kill |
+| 5 | network, service address, names. **First request from a commit** |
+| 6 | volumes, secrets, Envoy edge |
+| 7 | reboot without the core, containment tests |
+
+**Cut first when late:** `grpc` checks, IPv6, LUKS for `dev` volumes, `port-forward`.
+**Never cut:** the local store, start after a reboot without the core, the containment tests, stop order.
+
+Size: 8,000–10,000 lines including tests *(estimate)*. This is the part most likely to run late, because it can only be tested on a real kernel.
