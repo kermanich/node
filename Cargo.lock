@@ -1033,9 +1033,13 @@ version = "0.1.0"
 dependencies = [
  "kermanich-model",
  "minicbor-serde",
+ "rcgen",
+ "ring",
+ "rustls",
  "serde",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 
