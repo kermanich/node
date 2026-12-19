@@ -155,7 +155,7 @@ impl<H: Host> Worker<H> {
         let mut failures = 0u32;
         if self.k.step == Step::Running && held.is_some() {
             self.say(Phase::Running, "", "");
-        } else {
+        } else if self.k.step < Step::Finished {
             self.say(Phase::Waiting, "", "");
         }
         loop {
@@ -380,7 +380,10 @@ impl<H: Host> Worker<H> {
                         status = s;
                     }
                     None => {
-                        self.say(Phase::Starting, "HolderDied", "the holder of this copy ended, so the copy starts again");
+                        if a.restart == Restart::Always {
+                            let text = "the holder of this copy ended, so the copy starts again";
+                            self.say(Phase::Starting, "HolderDied", text);
+                        }
                         return Next::Again { fresh: false, pause: Duration::ZERO };
                     }
                 },
@@ -497,6 +500,7 @@ impl<H: Host> Worker<H> {
         }
         let text = match job.exit {
             Some(n) => format!("the job ended with code {n}"),
+            None if job.reason == "DeadlineExceeded" => "the job ran longer than it may".into(),
             None => "nobody saw how the job ended".into(),
         };
         self.say(Phase::Finished, &job.reason, &text);

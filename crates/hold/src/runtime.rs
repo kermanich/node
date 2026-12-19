@@ -85,7 +85,7 @@ impl Runtime for Crun {
         let mut c = self.command(None);
         c.args(["exec", "--no-new-privs", "--cgroup", sub]);
         if terminal {
-            c.args(["--tty", "--env", "TERM=xterm"]);
+            c.arg("--tty");
         }
         c.arg(name).args(argv);
         c

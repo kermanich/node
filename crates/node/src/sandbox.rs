@@ -373,6 +373,8 @@ fn env(
     )]);
     env.extend(image.iter().flatten().filter_map(|e| e.split_once('=')).map(|(k, v)| (k.into(), v.into())));
     env.insert("HOSTNAME".into(), short_name(a));
+    // For sessions with a terminal: `crun exec --env` would replace all the other variables.
+    env.entry("TERM".into()).or_insert("xterm".into());
     for (k, v) in &c.env {
         let no = |s: String| ("AssignmentInvalid", s);
         let v = match v {

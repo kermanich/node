@@ -1140,14 +1140,13 @@ dependencies = [
 name = "node-test-core"
 version = "0.1.0"
 dependencies = [
- "kermanich-file",
- "kermanich-hold",
+ "hpke",
  "kermanich-model",
  "kermanich-proto",
- "libc",
- "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "tar",
  "tokio",
 ]
 
