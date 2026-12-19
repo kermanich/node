@@ -1004,6 +1004,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hickory-proto",
  "hpke",
+ "http",
  "idna_adapter",
  "kermanich-file",
  "kermanich-hold",
@@ -1012,6 +1013,7 @@ dependencies = [
  "libc",
  "oci-client",
  "rcgen",
+ "reqwest",
  "rustix",
  "rustls",
  "ruzstd",
@@ -1021,6 +1023,7 @@ dependencies = [
  "tar",
  "time",
  "tokio",
+ "tower",
  "unicode-normalization",
 ]
 
