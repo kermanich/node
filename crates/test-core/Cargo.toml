@@ -1,0 +1,18 @@
+[package]
+name = "node-test-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+kermanich-model.workspace = true
+kermanich-proto.workspace = true
+kermanich-file.workspace = true
+kermanich-hold.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustix.workspace = true
+libc.workspace = true
+tokio.workspace = true
+[lints]
+workspace = true

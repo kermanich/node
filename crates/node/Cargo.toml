@@ -1,0 +1,29 @@
+[package]
+name = "kermanich-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+kermanich-model.workspace = true
+kermanich-proto.workspace = true
+kermanich-file.workspace = true
+kermanich-hold.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustix.workspace = true
+libc.workspace = true
+tokio.workspace = true
+oci-client = { version = "0.20", default-features = false, features = ["rustls-tls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+hpke = { version = "0.15", default-features = false, features = ["alloc", "chacha", "getrandom", "hkdfsha2", "x25519"] }
+hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+time = { version = "0.3", default-features = false, features = ["std"] }
+flate2 = "1"
+ruzstd = "0.9"
+tar = { version = "0.4", default-features = false }
+sha2 = "0.11"
+getrandom = "0.3"
+[lints]
+workspace = true
