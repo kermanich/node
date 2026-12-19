@@ -1,1 +1,70 @@
-fn main(){}
+//! `node-test-core <scenario>`: plays the core and the courier against the real agent on this
+//! machine, as root. A scenario that does not hold ends with a panic and a non-zero code.
+mod core;
+mod hard;
+mod load;
+mod make;
+mod simple;
+
+use crate::core::Core;
+use std::{process::Command, sync::Arc};
+
+/// Runs a shell line and gives its output.
+pub fn sh(line: &str) -> String {
+    let o = Command::new("bash").args(["-c", line]).output().unwrap();
+    String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).trim().to_owned()
+}
+pub fn agent_pid() -> String {
+    sh("systemctl show -p MainPID --value kermanich-node")
+}
+/// Stops everything that an earlier scenario left.
+async fn clean(c: &Arc<Core>) {
+    c.connected().await;
+    let held = c.seen.lock().unwrap().holding.clone().unwrap();
+    for h in &held {
+        c.stop(&h.copy);
+    }
+    for h in &held {
+        c.gone(&h.copy).await;
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let name = std::env::args().nth(1).unwrap_or_default();
+    // Only looks at the machine. No core may be there.
+    if name == "rebooted-without-core" {
+        return hard::rebooted_without_core().await;
+    }
+    // A failed check in any task ends the scenario.
+    std::panic::set_hook(Box::new(|p| {
+        eprintln!("FAILED: {p}");
+        std::process::exit(1);
+    }));
+    let c = Core::start().await;
+    if name != "rebooted" {
+        clean(&c).await;
+    }
+    c.connected().await;
+    match name.as_str() {
+        "basic" => simple::basic(&c).await,
+        "order" => simple::order(&c).await,
+        "failures" => simple::failures(&c).await,
+        "jobs" => simple::jobs(&c).await,
+        "volumes" => simple::volumes(&c).await,
+        "secrets" => simple::secrets(&c).await,
+        "edge" => simple::edge(&c).await,
+        "containment" => hard::containment(&c).await,
+        "hostile" => hard::hostile(&c).await,
+        "thirty" => hard::thirty(&c).await,
+        "holders" => hard::holders(&c).await,
+        "rolling" => hard::rolling(&c).await,
+        "full-disk" => hard::full_disk(&c).await,
+        "before-reboot" => return hard::before_reboot(&c).await,
+        "rebooted" => hard::rebooted(&c).await,
+        "clean" => {}
+        _ => panic!("no scenario `{name}`"),
+    }
+    clean(&c).await;
+    println!("ok: {name}");
+}

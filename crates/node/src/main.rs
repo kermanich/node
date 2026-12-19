@@ -1,1 +1,84 @@
-fn main(){}
+//! `kermanich-node`: the agent on every machine.
+mod bundle;
+mod checks;
+mod copy;
+mod dns;
+mod edge;
+mod images;
+mod link;
+mod net;
+mod node;
+mod sandbox;
+mod seccomp;
+mod secrets;
+mod sessions;
+mod settings;
+mod sys;
+mod traffic;
+mod unpack;
+mod volumes;
+
+use std::{path::Path, time::Duration};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[1..] {
+        [] => agent(),
+        ["unpack", target, digest] => unpack::process(Path::new(target), digest).map_err(|e| e.to_string()),
+        ["namespaces"] => sys::namespaces_process().map_err(|e| e.to_string()),
+        ["--version"] => {
+            println!("kermanich-node {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => Err("usage: kermanich-node".into()),
+    };
+    if let Err(e) = r {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+/// `ring` and not `aws-lc-rs`, which contains code under the old OpenSSL licence. It has no
+/// post-quantum key exchange, which only matters for secrets, and image pulls carry none.
+#[allow(deprecated)]
+pub fn tls() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+fn agent() -> Result<(), String> {
+    let s = settings::Settings::load()?;
+    std::fs::create_dir_all(&s.data).map_err(|e| format!("{}: {e}", s.data.display()))?;
+    let lock = std::fs::File::create(s.data.join("lock")).map_err(|e| e.to_string())?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| "another kermanich-node is running on this machine")?;
+    tls();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(1 << 20)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let n = node::Node::new(s).map_err(|e| e.to_string())?;
+        sandbox::prepare_group().map_err(|e| format!("control groups (version 2 is needed): {e}"))?;
+        if let Err(e) = net::prepare_host() {
+            log!("network: {e}");
+        }
+        n.edge.recover(&n.traffic).await;
+        n.recover().await;
+        tokio::spawn(dns::keep_serving(n.names.clone(), format!("{}.internal", n.s.installation)));
+        tokio::spawn(node::look_after(n.clone()));
+        let m = n.clone();
+        tokio::spawn(async move {
+            while m.secrets.register().await.is_err() {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let mut end = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|e| e.to_string())?;
+        tokio::select! {
+            () = link::keep_connected(n) => {}
+            // Copies, addresses and rules stay as they are.
+            _ = end.recv() => log!("the agent ends, the copies go on"),
+        }
+        Ok(())
+    })
+}

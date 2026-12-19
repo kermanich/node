@@ -12,7 +12,6 @@ use std::{
     io::{Read, Write},
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
-        unix::fs::MetadataExt,
     },
     path::Path,
     process::{Command, Stdio},
@@ -194,12 +193,6 @@ pub fn open_inside(root: &Path, path: &str) -> io::Result<fs::File> {
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let f = openat2(&r, path.trim_start_matches('/'), flags, Mode::empty(), ResolveFlags::IN_ROOT)?;
     Ok(fs::File::from(f))
-}
-pub fn same_file(a: &Path, b: &Path) -> bool {
-    match (fs::metadata(a), fs::metadata(b)) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
-        _ => false,
-    }
 }
 pub fn meminfo(field: &str) -> u64 {
     let t = fs::read_to_string("/proc/meminfo").unwrap_or_default();

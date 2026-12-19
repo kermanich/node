@@ -1,0 +1,22 @@
+[Unit]
+Description=kermanich node agent
+Documentation=https://github.com/kermanich/node
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/kermanich-node
+Restart=always
+RestartSec=1
+# The agent can end at any time. Holders and copies live in a control group of their own.
+KillMode=process
+OOMScoreAdjust=-900
+# Programs cannot take this from the agent.
+MemoryMin=64M
+CPUWeight=1000
+LimitNOFILE=65536
+# Mounts of copies must be visible to the machine, so there are no private mounts here.
+TasksMax=infinity
+
+[Install]
+WantedBy=multi-user.target

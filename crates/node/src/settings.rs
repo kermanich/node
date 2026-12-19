@@ -21,8 +21,8 @@ pub struct Settings {
     pub envoy: String,
 }
 
-/// Official image `envoyproxy/envoy:distroless-v1.36.4`, all platforms.
-pub const ENVOY: &str = "docker.io/envoyproxy/envoy@sha256:TO_BE_PINNED";
+/// Official image `envoyproxy/envoy:distroless-v1.40.2`, for both CPU types.
+pub const ENVOY: &str = "docker.io/envoyproxy/envoy@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded";
 
 impl Settings {
     pub fn load() -> Result<Settings, String> {
@@ -31,7 +31,7 @@ impl Settings {
         let file = etc.join("installation.yaml");
         let at = |what: &str| format!("{}: `{what}` is missing or wrong", file.display());
         let v = read(&file)?.ok_or_else(|| format!("{} does not exist", file.display()))?;
-        let text = |v: &Value, p: &str| v.get(p).and_then(Value::as_str).map(str::to_owned);
+        let text = |v: &Value, p: &str| v.get(p).and_then(Value::as_text).map(str::to_owned);
         let own = read(&etc.join("node.yaml"))?.unwrap_or(Value::Null);
         let plain_http = match own.get("plainHttpRegistries") {
             None | Some(Value::Null) => vec![],

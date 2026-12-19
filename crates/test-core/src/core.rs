@@ -1,0 +1,263 @@
+//! Plays the core and the courier for one node: keeps what is wanted, replays it after each
+//! connection, and remembers what the node says.
+use hpke::{Deserializable, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256 as Kem};
+use kermanich_model::Id;
+use kermanich_proto::{
+    Fault,
+    node::*,
+    secrets::{Hidden, Opened, Reply, Request, Sealed, VersionRef},
+    wire::{self, Link},
+};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{net::UnixListener, sync::mpsc};
+
+pub const INSTALLATION: &str = "laptop";
+
+#[derive(Default)]
+pub struct Seen {
+    pub copies: BTreeMap<Id, CopyState>,
+    /// Every phase that was reported, in order.
+    pub phases: Vec<(Id, Phase)>,
+    pub volumes: BTreeMap<Id, VolumeState>,
+    pub holding: Option<Vec<Held>>,
+    pub hellos: u32,
+    pub applied: (u64, u64),
+    pub refused: BTreeMap<u64, String>,
+    pub output: BTreeMap<Id, (Vec<u8>, Option<(Option<i32>, String)>)>,
+}
+#[derive(Default)]
+struct Wanted {
+    copies: BTreeMap<Id, Assignment>,
+    volumes: BTreeMap<Id, VolumeOrder>,
+    services: Option<Services>,
+    edge: Option<Edge>,
+    node_key: Option<Vec<u8>>,
+    secrets: BTreeMap<VersionRef, Vec<(String, String)>>,
+}
+pub struct Core {
+    pub seen: Mutex<Seen>,
+    wanted: Mutex<Wanted>,
+    out: Mutex<Option<mpsc::UnboundedSender<ToNode>>>,
+}
+
+impl Core {
+    pub async fn start() -> Arc<Core> {
+        let c = Arc::new(Core { seen: Mutex::default(), wanted: Mutex::default(), out: Mutex::default() });
+        let run = Path::new("/run/kermanich");
+        std::fs::create_dir_all(run).unwrap();
+        let listen = |n: &str| {
+            let _ = std::fs::remove_file(run.join(n));
+            UnixListener::bind(run.join(n)).unwrap()
+        };
+        let (nodes, courier) = (listen("node.sock"), listen("courier.sock"));
+        let me = c.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = nodes.accept().await {
+                me.talk(Link::new(s)).await;
+                *me.out.lock().unwrap() = None;
+            }
+        });
+        let me = c.clone();
+        tokio::spawn(wire::serve(courier, move |_, q: Request, _| {
+            let me = me.clone();
+            async move { me.courier(q) }
+        }));
+        c
+    }
+    async fn talk(&self, mut l: Link<ToNode, FromNode>) {
+        let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        let (to, mut from) = mpsc::unbounded_channel();
+        let installation = INSTALLATION.into();
+        to.send(ToNode::Welcome { protocol: PROTOCOL, installation, now }).unwrap();
+        {
+            let w = self.wanted.lock().unwrap();
+            w.volumes.values().for_each(|v| to.send(ToNode::Volume(v.clone())).unwrap());
+            w.copies.values().for_each(|a| to.send(ToNode::Assign(Box::new(a.clone()))).unwrap());
+            w.services.iter().for_each(|s| to.send(ToNode::Services(s.clone())).unwrap());
+            w.edge.iter().for_each(|e| to.send(ToNode::Edge(e.clone())).unwrap());
+            to.send(ToNode::AllSent { revision: 1 }).unwrap();
+            *self.out.lock().unwrap() = Some(to);
+        }
+        loop {
+            tokio::select! {
+                Some(m) = from.recv() => if l.out.send(m).await.is_err() { return },
+                m = l.inn.recv() => match m {
+                    Some(m) => self.heard(m),
+                    None => return,
+                },
+            }
+        }
+    }
+    fn heard(&self, m: FromNode) {
+        let mut s = self.seen.lock().unwrap();
+        match m {
+            FromNode::Hello(h) => {
+                assert_eq!(h.protocol_max, PROTOCOL);
+                s.hellos += 1;
+            }
+            FromNode::Holding(h) => {
+                s.holding = Some(h.clone());
+                let stale: Vec<Id> = {
+                    let w = self.wanted.lock().unwrap();
+                    h.into_iter().map(|h| h.copy).filter(|c| !w.copies.contains_key(c)).collect()
+                };
+                // What was stopped while the node was away is stopped again.
+                for c in stale {
+                    let was_ours = s.copies.contains_key(&c);
+                    if was_ours && let Some(o) = &*self.out.lock().unwrap() {
+                        let _ = o.send(ToNode::Stop { copy: c, reason: "repeated".into() });
+                    }
+                }
+            }
+            FromNode::Copy(c) => {
+                if s.copies.get(&c.copy).map(|o| o.phase) != Some(c.phase) {
+                    s.phases.push((c.copy.clone(), c.phase));
+                }
+                s.copies.insert(c.copy.clone(), c);
+            }
+            FromNode::Volume(v) => drop(s.volumes.insert(v.volume.clone(), v)),
+            FromNode::Pulse(_) => {}
+            FromNode::Applied { services, edge } => s.applied = (services, edge),
+            FromNode::EdgeRefused { revision, why } => drop(s.refused.insert(revision, why)),
+            FromNode::Session { session, event } => {
+                let o = s.output.entry(session).or_default();
+                match event {
+                    SessionEvent::Output { bytes, .. } => o.0.extend(bytes),
+                    SessionEvent::Ended { exit_code, why } => o.1 = Some((exit_code, why)),
+                }
+            }
+        }
+    }
+    fn courier(&self, q: Request) -> Result<Reply, Fault> {
+        let mut w = self.wanted.lock().unwrap();
+        match q {
+            Request::NodeKey { public, .. } => match &w.node_key {
+                Some(k) if *k != public => Err(Fault::new("OtherKey", "another key is known")),
+                _ => {
+                    w.node_key = Some(public);
+                    Ok(Reply::Ok)
+                }
+            },
+            Request::Envelope { copy, node } => {
+                let a = w.copies.get(&copy).ok_or_else(|| Fault::new("Unknown", "no such copy"))?;
+                let key = w.node_key.as_ref().ok_or_else(|| Fault::new("NoKey", "the node has no key yet"))?;
+                let hide = |v: &VersionRef| {
+                    let l = w.secrets[v].iter().map(|(k, v)| (k.clone(), Hidden::new(v.clone().into_bytes())));
+                    (v.clone(), l.collect())
+                };
+                let o = Opened { values: a.secrets.iter().map(hide).collect() };
+                Ok(Reply::Envelope(seal(key, &(INSTALLATION.into(), copy.clone(), node), &o)))
+            }
+            _ => Err(Fault::new("NotHere", "the test courier does not do this")),
+        }
+    }
+
+    pub fn send(&self, m: ToNode) {
+        if let Some(o) = &*self.out.lock().unwrap() {
+            let _ = o.send(m);
+        }
+    }
+    pub fn assign(&self, a: &Assignment) {
+        self.wanted.lock().unwrap().copies.insert(a.copy.clone(), a.clone());
+        self.send(ToNode::Assign(Box::new(a.clone())));
+    }
+    pub fn stop(&self, copy: &Id) {
+        self.wanted.lock().unwrap().copies.remove(copy);
+        self.send(ToNode::Stop { copy: copy.clone(), reason: "test".into() });
+    }
+    pub fn volume(&self, o: VolumeOrder) {
+        self.wanted.lock().unwrap().volumes.insert(o.volume.clone(), o.clone());
+        self.send(ToNode::Volume(o));
+    }
+    pub fn services(&self, s: Services) {
+        self.wanted.lock().unwrap().services = Some(s.clone());
+        self.send(ToNode::Services(s));
+    }
+    pub fn edge(&self, e: Edge) {
+        self.wanted.lock().unwrap().edge = Some(e.clone());
+        self.send(ToNode::Edge(e));
+    }
+    pub fn forget_edge(&self) {
+        self.wanted.lock().unwrap().edge = None;
+    }
+    pub fn secret(&self, v: &VersionRef, values: &[(&str, &str)]) {
+        let values = values.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        self.wanted.lock().unwrap().secrets.insert(v.clone(), values);
+    }
+
+    /// Waits until `f` gives something, or ends the test.
+    pub async fn until<T>(&self, what: &str, seconds: u64, mut f: impl FnMut(&Seen) -> Option<T>) -> T {
+        let begin = Instant::now();
+        loop {
+            if let Some(t) = f(&self.seen.lock().unwrap()) {
+                return t;
+            }
+            if begin.elapsed() > Duration::from_secs(seconds) {
+                let s = self.seen.lock().unwrap();
+                for c in s.copies.values().filter(|c| c.phase != Phase::Gone) {
+                    eprintln!("  {} {:?} ready={} {} {}", c.copy, c.phase, c.ready, c.reason, c.text);
+                }
+                panic!("did not happen within {seconds} s: {what}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    pub async fn ready(&self, copy: &Id) -> CopyState {
+        self.until("the copy is ready", 120, |s| s.copies.get(copy).filter(|c| c.ready).cloned()).await
+    }
+    pub async fn gone(&self, copy: &Id) -> CopyState {
+        self.until("the copy is gone", 90, |s| s.copies.get(copy).filter(|c| c.phase == Phase::Gone).cloned())
+            .await
+    }
+    pub async fn connected(&self) {
+        self.until("the node says what it holds", 60, |s| s.holding.as_ref().map(|_| ())).await;
+    }
+    /// Runs a command in a copy and gives its output and exit code.
+    pub async fn exec(&self, copy: &Id, command: &[&str], input: Option<&[u8]>, terminal: bool) -> (String, Option<i32>) {
+        let session = Id::fresh();
+        let command = command.iter().map(|s| (*s).to_string()).collect();
+        let order = SessionOrder::Exec { copy: copy.clone(), container: "main".into(), command, terminal };
+        self.send(ToNode::Session { session: session.clone(), order });
+        if let Some(i) = input {
+            for order in [SessionOrder::Input(i.to_vec()), SessionOrder::EndOfInput] {
+                self.send(ToNode::Session { session: session.clone(), order });
+            }
+        }
+        self.ended(&session).await
+    }
+    pub async fn logs(&self, copy: &Id, container: &str, tail: u32) -> String {
+        let session = Id::fresh();
+        let order = SessionOrder::Logs { copy: copy.clone(), container: container.into(), tail, follow: false };
+        self.send(ToNode::Session { session: session.clone(), order });
+        self.ended(&session).await.0
+    }
+    async fn ended(&self, session: &Id) -> (String, Option<i32>) {
+        self.until("the session ends", 60, |s| {
+            let (out, end) = s.output.get(session)?;
+            let (code, why) = end.clone()?;
+            Some((format!("{}{why}", String::from_utf8_lossy(out)), code))
+        })
+        .await
+    }
+}
+
+fn seal(public: &[u8], bound: &(String, Id, Id), o: &Opened) -> Sealed {
+    let bound_to = wire::encode(bound).unwrap();
+    let pk = <Kem as hpke::Kem>::PublicKey::from_bytes(public).unwrap();
+    let plain = wire::encode(o).unwrap();
+    let info = b"kermanich envelope 1";
+    let sealed = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, Kem>(
+        &hpke::OpModeS::Base,
+        &pk,
+        info,
+        &plain,
+        &bound_to,
+    );
+    let (e, ciphertext) = sealed.unwrap();
+    Sealed { encapsulated: e.to_bytes().to_vec(), ciphertext, bound_to }
+}

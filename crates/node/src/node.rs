@@ -1,0 +1,664 @@
+//! The agent: what is on disk, one worker per copy, and the real machine behind them.
+use crate::{
+    checks,
+    copy::{Held, Host, Kept, Msg, Step, Trouble, Worker},
+    edge::{self, EdgeProxy},
+    images::{self, Images},
+    log, net,
+    sandbox::{self, Sandbox, Slot},
+    secrets::{Secrets, find},
+    sessions::Sessions,
+    settings::Settings,
+    sys,
+    traffic::{Local, Names, Traffic},
+    volumes::{Lvm, Volumes},
+};
+use kermanich_hold::{
+    logs,
+    plan::{Order, Status, read_json, write_file, write_json},
+    runtime::{Crun, Runtime, cgroup},
+};
+use kermanich_model::Id;
+use kermanich_proto::{
+    node::*,
+    secrets::{Opened, Sealed, VersionRef},
+    wire,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs, io,
+    net::Ipv4Addr,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    sync::mpsc,
+};
+
+const FIRST_SLOT: u8 = 3;
+const LAST_SLOT: u8 = 254;
+/// An address rests this long before another copy gets it.
+const REST_MS: u64 = 600_000;
+
+/// What the core has to know. Sent when it changes, and completely after each connection.
+#[derive(Default)]
+pub struct Outbox {
+    pub copies: Mutex<BTreeMap<Id, CopyState>>,
+    pub volumes: Mutex<BTreeMap<Id, VolumeState>>,
+    pub live: Mutex<Option<mpsc::UnboundedSender<FromNode>>>,
+}
+impl Outbox {
+    pub fn send(&self, m: FromNode) {
+        if let Some(l) = &*self.live.lock().unwrap() {
+            let _ = l.send(m);
+        }
+    }
+}
+#[derive(Default)]
+struct Slots {
+    used: BTreeMap<u8, Id>,
+    /// When an address was given back.
+    freed: BTreeMap<u8, u64>,
+    last: u8,
+}
+
+pub struct Node {
+    pub s: Settings,
+    pub images: Images,
+    pub secrets: Secrets,
+    pub volumes: Arc<Mutex<Volumes<Lvm>>>,
+    pub traffic: Arc<Mutex<Traffic>>,
+    pub names: Names,
+    pub out: Outbox,
+    pub edge: EdgeProxy,
+    pub sessions: Sessions,
+    slots: Mutex<Slots>,
+    workers: Mutex<HashMap<Id, mpsc::UnboundedSender<Msg>>>,
+    revisions: Mutex<BTreeMap<Id, u64>>,
+    /// Copies whose folder cannot be read. They keep running and are only reported.
+    damaged: Mutex<BTreeSet<Id>>,
+    counter: AtomicU64,
+}
+
+impl Node {
+    pub fn new(s: Settings) -> io::Result<Arc<Node>> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = |p: PathBuf, mode| fs::DirBuilder::new().recursive(true).mode(mode).create(p);
+        dir(s.data.clone(), 0o755)?;
+        for d in ["copies", "gone", "images", "volumes", "edge"] {
+            dir(s.data.join(d), 0o700)?;
+        }
+        dir(s.run.clone(), 0o711)?;
+        dir(s.run.join("copies"), 0o711)?;
+        dir(s.run.join("volumes"), 0o700)?;
+        let names = Names::default();
+        let traffic = Traffic::new(&s.data, &s.run, s.hosts_file.clone(), names.clone())?;
+        let courier = s.peers.join("courier.sock");
+        let freed = read_json(&s.data.join("slots")).unwrap_or_default().unwrap_or_default();
+        Ok(Arc::new(Node {
+            images: Images::new(s.data.join("images"), &s.plain_http)?,
+            secrets: Secrets::new(&s.data.join("node.key"), courier, &s.installation, &s.node)?,
+            volumes: Arc::new(Mutex::new(Volumes::new(s.data.join("volumes"), Lvm::new(&s))?)),
+            traffic: Arc::new(Mutex::new(traffic)),
+            names,
+            out: Outbox::default(),
+            edge: EdgeProxy::new(&s)?,
+            sessions: Sessions::default(),
+            slots: Mutex::new(Slots { freed, last: FIRST_SLOT - 1, ..Default::default() }),
+            workers: Mutex::default(),
+            revisions: Mutex::default(),
+            damaged: Mutex::default(),
+            counter: AtomicU64::new(0),
+            s,
+        }))
+    }
+    pub fn keep(&self, copy: &Id) -> PathBuf {
+        self.s.data.join("copies").join(copy.as_str())
+    }
+    pub fn sandbox(&self, copy: &Id) -> Sandbox {
+        let run = self.s.run.join("copies").join(copy.as_str());
+        Sandbox { copy: copy.to_string(), run, keep: self.keep(copy) }
+    }
+    /// A control group name below a container for one check or session.
+    pub fn sub_group(&self) -> String {
+        format!("x-{}-{}", std::process::id(), self.counter.fetch_add(1, Ordering::Relaxed))
+    }
+    pub fn runtime(&self, copy: &Id) -> Crun {
+        Crun { root: self.sandbox(copy).run.join("crun") }
+    }
+
+    // ---- what is on disk ----
+
+    fn load(&self, copy: &Id) -> Result<(Assignment, Kept), String> {
+        let dir = self.keep(copy);
+        let a = fs::read(dir.join("assignment")).map_err(|e| format!("assignment: {e}"))?;
+        let a: Assignment = wire::decode(&a).map_err(|e| format!("assignment: {e}"))?;
+        if a.copy != *copy {
+            return Err("the assignment is for another copy".into());
+        }
+        let mut k: Kept = match read_json(&dir.join("state")) {
+            Ok(k) => k.unwrap_or_default(),
+            Err(e) => return Err(format!("state: {e}")),
+        };
+        if a.restart != Restart::Always
+            && k.job.is_none()
+            && let Ok(Some(j)) = read_json(&dir.join("ended"))
+        {
+            k.job = Some(j);
+            k.step = k.step.max(Step::Finished);
+        }
+        if dir.join("stop").exists() {
+            k.step = k.step.max(Step::Stopping);
+        }
+        Ok((a, k))
+    }
+    pub fn load_kept(&self, copy: &Id) -> Option<Kept> {
+        read_json(&self.keep(copy).join("state")).ok().flatten()
+    }
+    /// Takes over what runs and starts what is missing. Needs nobody but this machine.
+    pub async fn recover(self: &Arc<Self>) {
+        let list = match fs::read_dir(self.s.data.join("copies")) {
+            Ok(l) => l,
+            Err(e) => return log!("cannot read the copies on disk: {e}"),
+        };
+        let ids: Vec<Id> =
+            list.flatten().filter_map(|e| Id::parse(&e.file_name().to_string_lossy())).collect();
+        let mut found = Vec::new();
+        for id in ids {
+            self.end_sessions(&id);
+            match self.load(&id) {
+                Ok((a, k)) => {
+                    if let Some(s) = k.slot {
+                        self.slots.lock().unwrap().used.insert(s, id.clone());
+                    }
+                    found.push((a, k));
+                }
+                // An assignment that was never complete did not lead to anything.
+                Err(_) if !self.keep(&id).join("assignment").exists() && !self.sandbox(&id).run.exists() => {
+                    let _ = fs::remove_dir_all(self.keep(&id));
+                }
+                Err(e) => {
+                    log!("copy {id} is damaged on disk and left alone: {e}");
+                    self.damaged.lock().unwrap().insert(id.clone());
+                    let mut s = blank(&id, 0, Phase::Waiting, self.now());
+                    s.reason = "Damaged".into();
+                    s.text = format!("the node cannot read its notes about this copy: {e}");
+                    self.out.copies.lock().unwrap().insert(id, s);
+                }
+            }
+        }
+        let gone = fs::read_dir(self.s.data.join("gone")).into_iter().flatten().flatten();
+        for e in gone {
+            let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| {
+                t.elapsed().is_ok_and(|a| a > Duration::from_secs(7 * 86_400))
+            });
+            if old {
+                let _ = fs::remove_file(e.path());
+            } else if let Ok(Some(s)) = read_json::<CopyState>(&e.path()) {
+                self.traffic.lock().unwrap().set_local_quietly(&s.copy, Local::Leaving);
+                self.out.copies.lock().unwrap().insert(s.copy.clone(), s);
+            }
+        }
+        log!("{} copies on disk", found.len());
+        for (a, k) in found {
+            self.start_worker(a, k);
+        }
+    }
+    /// Commands that an earlier agent had started in a container.
+    fn end_sessions(&self, copy: &Id) {
+        let g = self.sandbox(copy).group();
+        for c in fs::read_dir(g).into_iter().flatten().flatten() {
+            for x in fs::read_dir(c.path()).into_iter().flatten().flatten() {
+                if x.file_name().to_string_lossy().starts_with("x-") {
+                    cgroup::kill(&x.path());
+                    let _ = cgroup::remove(&x.path());
+                }
+            }
+        }
+    }
+    fn start_worker(self: &Arc<Self>, a: Assignment, k: Kept) {
+        let (to, mut from) = mpsc::unbounded_channel();
+        self.revisions.lock().unwrap().insert(a.copy.clone(), a.revision);
+        let copy = a.copy.clone();
+        self.workers.lock().unwrap().insert(copy.clone(), to);
+        let (tx, rx) = mpsc::channel(16);
+        let n = self.clone();
+        tokio::spawn(async move {
+            let w = tokio::spawn(Worker::new(n.clone(), Arc::new(a), k, rx).run());
+            while let Some(m) = from.recv().await {
+                if tx.send(m).await.is_err() {
+                    break;
+                }
+            }
+            if let Err(e) = w.await {
+                log!("the worker of copy {copy} failed: {e}");
+            }
+            n.workers.lock().unwrap().remove(&copy);
+        });
+    }
+    fn tell(&self, copy: &Id, m: Msg) -> bool {
+        self.workers.lock().unwrap().get(copy).is_some_and(|w| w.send(m).is_ok())
+    }
+    pub fn wake_all(&self) {
+        for w in self.workers.lock().unwrap().values() {
+            let _ = w.send(Msg::Wake);
+        }
+    }
+
+    // ---- orders from the core ----
+
+    pub async fn assign(self: &Arc<Self>, a: Assignment) {
+        let copy = a.copy.clone();
+        let gone = self.out.copies.lock().unwrap().get(&copy).filter(|s| s.phase == Phase::Gone).cloned();
+        if let Some(s) = gone {
+            // An ID is never used again.
+            return self.out.send(FromNode::Copy(s));
+        }
+        let known = self.revisions.lock().unwrap().get(&copy).copied();
+        if known.is_some_and(|r| r >= a.revision) {
+            return;
+        }
+        let dir = self.keep(&copy);
+        let b = wire::encode(&a);
+        let written = sys::blocking(move || {
+            fs::create_dir_all(&dir)?;
+            write_file(&dir.join("assignment"), &b?, 0o600)?;
+            fs::File::open(dir.parent().unwrap())?.sync_all()
+        });
+        if let Err(e) = written.await {
+            let mut s = blank(&copy, a.revision, Phase::Waiting, self.now());
+            s.reason = "DiskProblem".into();
+            s.text = format!("cannot write down the assignment, so it is not started: {e}");
+            return self.out.send(FromNode::Copy(s));
+        }
+        if known.is_some() {
+            self.revisions.lock().unwrap().insert(copy.clone(), a.revision);
+            self.tell(&copy, Msg::Assign(Arc::new(a)));
+            return;
+        }
+        // A damaged copy is repaired by its assignment. What it was doing is unknown, so a holder
+        // that still runs is taken over.
+        self.damaged.lock().unwrap().remove(&copy);
+        let k = self.load(&copy).map_or_else(|_| Kept::default(), |l| l.1);
+        self.start_worker(a, k);
+    }
+    pub async fn stop(self: &Arc<Self>, copy: Id, reason: String) {
+        log!("copy {copy}: stop, {reason}");
+        let dir = self.keep(&copy);
+        if dir.exists()
+            && let Err(e) = sys::blocking(move || write_file(&dir.join("stop"), b"", 0o600)).await
+        {
+            log!("copy {copy}: cannot write down the stop: {e}");
+        }
+        if self.tell(&copy, Msg::Stop) {
+            return;
+        }
+        // Unknown, gone or damaged: whatever hangs off this ID is taken apart, then it is gone.
+        let known = self.out.copies.lock().unwrap().get(&copy).cloned();
+        let mut s = known.unwrap_or_else(|| blank(&copy, 0, Phase::Gone, self.now()));
+        let slot = self.slots.lock().unwrap().used.iter().find(|u| *u.1 == copy).map(|u| *u.0);
+        match self.take_apart(&copy, slot, true).await {
+            Ok(()) => {
+                (s.phase, s.ready, s.at) = (Phase::Gone, false, self.now());
+                self.damaged.lock().unwrap().remove(&copy);
+                self.report(s.clone());
+                self.forget(&s, slot).await;
+            }
+            Err(e) => {
+                (s.phase, s.reason, s.text) = (Phase::Leaving, "StillBusy".into(), e);
+                self.report(s);
+            }
+        }
+    }
+    pub async fn volume(self: &Arc<Self>, o: VolumeOrder) {
+        let v = self.volumes.clone();
+        let s = sys::blocking(move || v.lock().unwrap().order(o)).await;
+        self.volume_state(s);
+        self.wake_all();
+    }
+    fn volume_state(&self, s: VolumeState) {
+        let old = self.out.volumes.lock().unwrap().insert(s.volume.clone(), s.clone());
+        if s.state == VolumeIs::Failed && old.as_ref() != Some(&s) {
+            log!("volume {}: {}", s.volume, s.text);
+        }
+        self.out.send(FromNode::Volume(s));
+    }
+    /// Looks again at volumes whose last order did not work, or at all of them.
+    pub async fn look_at_volumes(self: &Arc<Self>, all: bool) {
+        let v = self.volumes.clone();
+        for id in sys::blocking(move || v.lock().unwrap().all()).await {
+            let last = self.out.volumes.lock().unwrap().get(&id).cloned();
+            if !all && last.as_ref().is_some_and(|s| s.state != VolumeIs::Failed) {
+                continue;
+            }
+            let v = self.volumes.clone();
+            let s = sys::blocking(move || v.lock().unwrap().state(&id)).await;
+            if last.as_ref() != Some(&s) {
+                self.volume_state(s);
+                self.wake_all();
+            }
+        }
+    }
+
+    /// Every copy that the core should know of, with the revision that is in force.
+    pub fn holding(&self) -> Vec<Held2> {
+        let known = self.revisions.lock().unwrap();
+        let mut l: Vec<Held2> = known
+            .iter()
+            .filter(|(c, _)| **c != edge::copy_id())
+            .map(|(c, r)| Held2 { copy: c.clone(), revision: *r })
+            .collect();
+        l.extend(self.damaged.lock().unwrap().iter().map(|c| Held2 { copy: c.clone(), revision: 0 }));
+        l
+    }
+    /// Images that some assignment names. `None` when an assignment cannot be read: then nothing
+    /// may be removed.
+    pub fn used_images(&self) -> Option<BTreeSet<String>> {
+        let mut used = BTreeSet::new();
+        for e in fs::read_dir(self.s.data.join("copies")).ok()? {
+            let b = fs::read(e.ok()?.path().join("assignment")).ok()?;
+            let a: Assignment = wire::decode(&b).ok()?;
+            images::in_use(&mut used, a.containers.iter().map(|c| &c.image));
+        }
+        images::in_use(&mut used, std::iter::once(&self.s.envoy));
+        Some(used)
+    }
+    fn blocking_build(&self, a: &Assignment, slot: Slot) -> Result<(), Trouble> {
+        let bx = self.sandbox(&a.copy);
+        let mut list = Vec::new();
+        for c in &a.containers {
+            let i = self.images.ready(&c.image).ok_or(("ImageUnavailable", format!("{} has gone", c.image)))?;
+            let layers = i.layers.iter().map(|l| self.images.layer(l)).collect();
+            list.push((i, layers));
+        }
+        let opened = match a.secrets.is_empty() {
+            true => Opened { values: vec![] },
+            false => self.envelope(a).map_err(|e| ("SecretsUnavailable", e))?,
+        };
+        let mut mounts = BTreeMap::new();
+        for v in a.volumes.iter().map(|m| &m.volume).collect::<BTreeSet<_>>() {
+            mounts.insert(v.to_string(), self.volumes.lock().unwrap().attach(v, &a.copy)?);
+        }
+        let extra = if a.copy == edge::copy_id() { self.edge.folders() } else { vec![] };
+        bx.build(a, slot, &list, &opened, &mounts, &self.s.name, &extra)
+    }
+    /// Opens the envelope on disk and checks that it has every version that is asked for.
+    fn envelope(&self, a: &Assignment) -> Result<Opened, String> {
+        let b = fs::read(self.keep(&a.copy).join("secrets")).map_err(|e| format!("no envelope here: {e}"))?;
+        let sealed: Sealed = wire::decode(&b).map_err(|_| "the stored envelope is damaged")?;
+        let o = self.secrets.open(&a.copy, &sealed)?;
+        let missing = |v: &&VersionRef| !o.values.iter().any(|x| x.0 == **v);
+        if let Some(v) = a.secrets.iter().find(missing) {
+            return Err(format!("the envelope lacks secret {} version {}", v.secret, v.version));
+        }
+        for c in &a.containers {
+            for (_, v) in &c.env {
+                if let EnvValue::Secret { what, key } = v
+                    && find(&o, what, key).is_none()
+                {
+                    return Err(format!("secret {} version {} has no key `{key}`", what.secret, what.version));
+                }
+            }
+        }
+        Ok(o)
+    }
+}
+pub use kermanich_proto::node::Held as Held2;
+
+pub fn blank(copy: &Id, revision: u64, phase: Phase, at: u64) -> CopyState {
+    CopyState {
+        copy: copy.clone(),
+        revision,
+        phase,
+        ready: false,
+        address: None,
+        restarts: 0,
+        exit_code: None,
+        reason: String::new(),
+        text: String::new(),
+        last_output: String::new(),
+        at,
+    }
+}
+
+/// Connects to a holder. `None` when there is none.
+async fn connect(socket: PathBuf) -> Option<Held> {
+    let (r, mut w) = UnixStream::connect(socket).await.ok()?.into_split();
+    let (orders, mut from) = mpsc::channel::<Order>(16);
+    let (to, status) = mpsc::channel::<Status>(16);
+    tokio::spawn(async move {
+        while let Some(o) = from.recv().await {
+            let mut b = serde_json::to_vec(&o).unwrap_or_default();
+            b.push(b'\n');
+            if w.write_all(&b).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(r).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            let Ok(s) = serde_json::from_str(&l) else { break };
+            if to.send(s).await.is_err() {
+                break;
+            }
+        }
+    });
+    Some(Held { orders, status })
+}
+
+/// One shared `Node` for all workers.
+impl Host for Node {
+    async fn save(&self, copy: &Id, k: &Kept) {
+        let (f, k, c) = (self.keep(copy).join("state"), k.clone(), copy.clone());
+        if let Err(e) = sys::blocking(move || write_json(&f, &k, 0o600)).await {
+            log!("copy {c}: cannot write down its state: {e}");
+        }
+    }
+    fn slot(&self, copy: &Id) -> Option<u8> {
+        if *copy == edge::copy_id() {
+            return Some(edge::SLOT);
+        }
+        let now = self.now();
+        let mut s = self.slots.lock().unwrap();
+        let count = u16::from(LAST_SLOT - FIRST_SLOT) + 1;
+        let after = u16::from(s.last.max(FIRST_SLOT - 1) - (FIRST_SLOT - 1));
+        let free = (0..count).map(|i| FIRST_SLOT + ((after + i) % count) as u8).find(|n| {
+            // A clock that went back does not block an address for longer than the rest.
+            let rests = s.freed.get(n).is_some_and(|t| now.abs_diff(*t) < REST_MS);
+            !s.used.contains_key(n) && !rests
+        })?;
+        s.used.insert(free, copy.clone());
+        s.last = free;
+        Some(free)
+    }
+    async fn fetch(&self, a: &Assignment) -> Result<(), Trouble> {
+        for c in &a.containers {
+            self.images.get(&c.image).await?;
+        }
+        if a.secrets.is_empty() || self.envelope(a).is_ok() {
+            return Ok(());
+        }
+        let no = |e: String| ("SecretsUnavailable", e);
+        let sealed = self.secrets.fetch(&a.copy).await.map_err(no)?;
+        let b = wire::encode(&sealed).map_err(|e| no(e.to_string()))?;
+        write_file(&self.keep(&a.copy).join("secrets"), &b, 0o600).map_err(|e| no(e.to_string()))?;
+        self.envelope(a).map(drop).map_err(no)
+    }
+    async fn build(&self, a: &Arc<Assignment>, slot: u8) -> Result<(), Trouble> {
+        // SAFETY of the order: the worker waits for this, so nothing else touches the copy.
+        tokio::task::block_in_place(|| self.blocking_build(a, Slot(slot)))
+    }
+    async fn hold(&self, copy: &Id) -> Option<Held> {
+        connect(self.sandbox(copy).run.join("hold.sock")).await
+    }
+    async fn take_apart(&self, copy: &Id, slot: Option<u8>, all: bool) -> Result<(), String> {
+        tokio::task::block_in_place(|| {
+            self.sandbox(copy).take_apart(slot.map(Slot), all).map_err(|e| e.to_string())?;
+            self.volumes.lock().unwrap().detach(copy)
+        })
+    }
+    async fn forget(&self, s: &CopyState, slot: Option<u8>) {
+        if let Err(e) = write_json(&self.s.data.join("gone").join(s.copy.as_str()), s, 0o600) {
+            log!("copy {}: cannot write down that it has gone: {e}", s.copy);
+        }
+        if let Err(e) = fs::remove_dir_all(self.keep(&s.copy))
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            log!("copy {}: cannot remove its folder: {e}", s.copy);
+        }
+        self.revisions.lock().unwrap().remove(&s.copy);
+        self.workers.lock().unwrap().remove(&s.copy);
+        if let Some(n) = slot {
+            let mut slots = self.slots.lock().unwrap();
+            if slots.used.get(&n) == Some(&s.copy) {
+                slots.used.remove(&n);
+                let now = self.now();
+                slots.freed.retain(|_, t| now.abs_diff(*t) < REST_MS);
+                slots.freed.insert(n, now);
+                let _ = write_json(&self.s.data.join("slots"), &slots.freed, 0o600);
+            }
+        }
+    }
+    async fn traffic(&self, copy: &Id, ready: Option<bool>) {
+        let local = match ready {
+            None => Some(Local::Leaving),
+            Some(false) => Some(Local::NotReady),
+            Some(true) => None,
+        };
+        if *copy == edge::copy_id() {
+            return;
+        }
+        let (t, c) = (self.traffic.clone(), copy.clone());
+        match sys::blocking(move || t.lock().unwrap().set_local(&c, local)).await {
+            Ok(false) => {}
+            Ok(true) => self.edge.follow(&self.traffic).await,
+            Err(e) => log!("services: {e}"),
+        }
+    }
+    async fn probe(&self, a: &Assignment, c: &Container, p: &Probe, limit: Duration) -> Result<(), String> {
+        let address = {
+            let s = self.slots.lock().unwrap();
+            let own = s.used.iter().find(|u| *u.1 == a.copy).map(|u| *u.0);
+            Slot(if a.copy == edge::copy_id() { edge::SLOT } else { own.ok_or("the copy has no address")? }).address()
+        };
+        match p {
+            Probe::Running { .. } => Ok(()),
+            Probe::Tcp { port } => checks::tcp(address, *port, limit).await,
+            Probe::Http { port, path } => checks::http(address, *port, path, limit).await,
+            Probe::Exec { command } => {
+                let sub = self.sub_group();
+                let g = self.sandbox(&a.copy).group().join(&c.name).join(&sub);
+                fs::create_dir(&g).map_err(|e| format!("control group of the check: {e}"))?;
+                let _end = Group(g);
+                let mut cmd: tokio::process::Command =
+                    self.runtime(&a.copy).exec(&c.name, &sub, false, command).into();
+                cmd.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                cmd.stdout(std::process::Stdio::null()).kill_on_drop(true);
+                match tokio::time::timeout(limit, cmd.status()).await {
+                    Ok(Ok(s)) if s.success() => Ok(()),
+                    Ok(Ok(s)) => Err(format!("the command ended with code {}", s.code().unwrap_or(-1))),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err(format!("the command did not end in {} ms", limit.as_millis())),
+                }
+            }
+        }
+    }
+    fn machine_is_short(&self) -> bool {
+        let full = |what: &str| {
+            let t = fs::read_to_string(format!("/proc/pressure/{what}")).unwrap_or_default();
+            let l = t.lines().find(|l| l.starts_with("full"));
+            l.and_then(|l| l.split("avg10=").nth(1)?.split(' ').next()?.parse::<f32>().ok()).unwrap_or(0.0)
+        };
+        full("memory") > 10.0 || full("io") > 50.0
+    }
+    fn last_output(&self, copy: &Id, container: &str) -> String {
+        let l = logs::Reader::tail(&self.keep(copy).join("logs"), container, 20).map(|r| r.0);
+        let all: Vec<u8> = l.unwrap_or_default().into_iter().flat_map(|l| l.text).collect();
+        String::from_utf8_lossy(&all[all.len().saturating_sub(4096)..]).into_owned()
+    }
+    fn report(&self, s: CopyState) {
+        if s.copy == edge::copy_id() {
+            if !s.reason.is_empty() {
+                log!("edge proxy: {} {}", s.reason, s.text);
+            }
+            return;
+        }
+        log!("copy {}: {:?}{} {} {}", s.copy, s.phase, if s.ready { " ready" } else { "" }, s.reason, s.text);
+        self.out.copies.lock().unwrap().insert(s.copy.clone(), s.clone());
+        self.out.send(FromNode::Copy(s));
+    }
+    fn address(&self, slot: u8) -> Ipv4Addr {
+        Slot(slot).address()
+    }
+    fn now(&self) -> u64 {
+        logs::now_ms()
+    }
+}
+/// Control group of one command. Whatever the command left behind is killed with it.
+pub struct Group(pub PathBuf);
+impl Drop for Group {
+    fn drop(&mut self) {
+        cgroup::kill(&self.0);
+        let g = self.0.clone();
+        std::thread::spawn(move || {
+            for _ in 0..100 {
+                if cgroup::remove(&g).is_ok() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+    }
+}
+
+/// Every 10 s: compare with reality instead of trusting events alone.
+pub async fn look_after(n: Arc<Node>) {
+    let mut round = 0u64;
+    loop {
+        if let Err(e) = sandbox::prepare_group() {
+            log!("control groups: {e}");
+        }
+        let t = n.traffic.clone();
+        let r = sys::blocking(move || {
+            net::prepare_host()?;
+            t.lock().unwrap().apply()
+        });
+        if let Err(e) = r.await {
+            log!("network: {e}");
+        }
+        n.look_at_volumes(round % 30 == 0).await;
+        if round % 6 == 0 {
+            let n = n.clone();
+            sys::blocking(move || clean_images(&n)).await;
+        }
+        n.edge.look_after(&n).await;
+        round += 1;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+/// Starts above 80 % and ends at 70 %.
+fn clean_images(n: &Node) {
+    let used = |percent: u64| {
+        let (free, size) = sys::disk(&n.s.data);
+        size > 0 && (size - free) * 100 > size * percent
+    };
+    if !used(80) {
+        return;
+    }
+    let Some(named) = n.used_images() else {
+        return log!("the disk is filling up, but an assignment cannot be read, so no image is removed");
+    };
+    if let Err(e) = n.images.clean(&named, Duration::from_secs(120), || !used(70)) {
+        log!("cleaning images: {e}");
+    }
+    if used(95) {
+        log!("the disk is over 95 % full and no unused image is left");
+    }
+}
