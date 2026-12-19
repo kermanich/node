@@ -84,7 +84,9 @@ pub fn argv(c: &Container, image: &images::Config) -> Result<Vec<String>, String
     let none = Vec::new;
     let v: Vec<String> = match (&c.command, &c.args) {
         (Some(cmd), args) => cmd.iter().chain(args.iter().flatten()).cloned().collect(),
-        (None, Some(args)) => image.entrypoint.clone().unwrap_or_else(none).into_iter().chain(args.clone()).collect(),
+        (None, Some(args)) => {
+            image.entrypoint.clone().unwrap_or_else(none).into_iter().chain(args.clone()).collect()
+        }
         (None, None) => {
             let all = image.entrypoint.clone().unwrap_or_else(none).into_iter();
             all.chain(image.cmd.clone().unwrap_or_else(none)).collect()
@@ -175,7 +177,11 @@ pub fn config(c: &Container, image: &images::Config, p: &Place) -> Result<Value,
     let mut mounts = vec![
         mount("/proc", "proc", &["nosuid", "noexec", "nodev"]),
         mount("/dev", "tmpfs", &["nosuid", "strictatime", "mode=755", "size=64k"]),
-        mount("/dev/pts", "devpts", &["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"]),
+        mount(
+            "/dev/pts",
+            "devpts",
+            &["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"],
+        ),
         mount("/dev/shm", "tmpfs", &["nosuid", "noexec", "nodev", "mode=1777", "size=64m"]),
         mount("/dev/mqueue", "mqueue", &["nosuid", "noexec", "nodev"]),
         mount("/sys", "sysfs", &["nosuid", "noexec", "nodev", "ro"]),
@@ -355,10 +361,8 @@ pub mod tests {
             ],
         );
         assert_eq!(order(&a).unwrap(), [2, 1, 0]);
-        let loops = assignment(
-            1,
-            vec![container("a", Role::Setup, &["b"]), container("b", Role::Setup, &["a"])],
-        );
+        let loops =
+            assignment(1, vec![container("a", Role::Setup, &["b"]), container("b", Role::Setup, &["a"])]);
         assert!(refuse(&loops).is_err());
         let mut bad = assignment(1, vec![container("main", Role::Main, &[])]);
         bad.containers[0].relax = vec!["host-network".into()];

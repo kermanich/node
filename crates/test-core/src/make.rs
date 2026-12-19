@@ -69,7 +69,8 @@ pub fn http_check(path: &str) -> Check {
 /// A small web server that answers with `text`.
 pub fn web(name: &str, text: &str) -> Assignment {
     let mut c = container("main", Role::Main, &["busybox", "httpd", "-f", "-vv", "-p", "8080", "-h", "/www"]);
-    c.files = vec![File { path: "/www/index.html".into(), content: FileContent::Plain(text.as_bytes().into()) }];
+    c.files =
+        vec![File { path: "/www/index.html".into(), content: FileContent::Plain(text.as_bytes().into()) }];
     c.ports = vec![Port { name: "http".into(), number: 8080, udp: false }];
     c.ready = Some(http_check("/index.html"));
     assignment(name, vec![c])
@@ -148,7 +149,8 @@ impl Registry {
         let c = serde_json::json!({"architecture": arch, "os": "linux", "config": {"User": "1000"},
             "rootfs": {"type": "layers", "diff_ids": ids}});
         let c = self.put(serde_json::to_vec(&c).unwrap());
-        let d = |t: &str, (d, n): &(String, usize)| serde_json::json!({"mediaType": t, "digest": d, "size": n});
+        let d =
+            |t: &str, (d, n): &(String, usize)| serde_json::json!({"mediaType": t, "digest": d, "size": n});
         let m = serde_json::json!({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "config": d("application/vnd.oci.image.config.v1+json", &c),
             "layers": l.iter().map(|l| d("application/vnd.oci.image.layer.v1.tar", l)).collect::<Vec<_>>()});

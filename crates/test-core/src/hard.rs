@@ -12,7 +12,8 @@ const DATA: &str = "/var/lib/kermanich-node";
 
 pub async fn containment(c: &Arc<Core>) {
     let mut a = web("prison", "x");
-    a.containers[0].scratch = vec![Scratch { path: "/tmp".into(), name: "t".into(), bytes: 1 << 20, memory: true }];
+    a.containers[0].scratch =
+        vec![Scratch { path: "/tmp".into(), name: "t".into(), bytes: 1 << 20, memory: true }];
     let neighbour = web("neighbour", "x");
     c.assign(&a);
     c.assign(&neighbour);
@@ -21,7 +22,11 @@ pub async fn containment(c: &Arc<Core>) {
     let run = async |line: &str| c.exec(&a.copy, &["sh", "-c", line], None, false).await;
     let status = run("cat /proc/1/status /proc/self/status").await.0;
     let values = |k: &str| -> Vec<String> {
-        status.lines().filter_map(|l| l.strip_prefix(k)).map(|v| v.split_whitespace().next().unwrap().to_owned()).collect()
+        status
+            .lines()
+            .filter_map(|l| l.strip_prefix(k))
+            .map(|v| v.split_whitespace().next().unwrap().to_owned())
+            .collect()
     };
     // Both the program and a session.
     for k in ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"] {
@@ -105,18 +110,33 @@ pub async fn hostile(c: &Arc<Core>) {
     let good = r.image(at, vec![layer(&[])]);
     let mut refused = vec![
         ("leads out", r.image(at, vec![layer(&[("../../../../../../etc/evil-a", E::Regular, "", b"x")])])),
-        ("leads out", r.image(at, vec![layer(&[("a/../../../../../../../etc/evil-a", E::Regular, "", b"x")])])),
+        (
+            "leads out",
+            r.image(at, vec![layer(&[("a/../../../../../../../etc/evil-a", E::Regular, "", b"x")])]),
+        ),
     ];
     // These may be taken, but only ever touch the image itself.
     let inside = vec![
         r.image(at, vec![layer(&[("/etc/evil-b", E::Regular, "", b"x")])]),
         r.image(at, vec![layer(&[("l", E::Symlink, "/etc", b""), ("l/evil-c", E::Regular, "", b"x")])]),
-        r.image(at, vec![layer(&[("up", E::Symlink, "../../../../../../../../etc", b""), ("up/evil-d", E::Regular, "", b"x")])]),
+        r.image(
+            at,
+            vec![layer(&[
+                ("up", E::Symlink, "../../../../../../../../etc", b""),
+                ("up/evil-d", E::Regular, "", b"x"),
+            ])],
+        ),
         r.image(at, vec![layer(&[("shadow", E::Link, "/etc/shadow", b"")])]),
         r.image(at, vec![layer(&[("shadow", E::Link, "../../../../../../../etc/shadow", b"")])]),
         r.image(at, vec![layer(&[("disk", E::Block, "", b"")])]),
-        r.image(at, vec![layer(&[("l", E::Symlink, "/etc", b"")]), layer(&[("l/evil-e", E::Regular, "", b"x")])]),
-        r.image(at, vec![layer(&[("l", E::Symlink, "/etc", b"")]), layer(&[("l/.wh.hostname", E::Regular, "", b"")])]),
+        r.image(
+            at,
+            vec![layer(&[("l", E::Symlink, "/etc", b"")]), layer(&[("l/evil-e", E::Regular, "", b"x")])],
+        ),
+        r.image(
+            at,
+            vec![layer(&[("l", E::Symlink, "/etc", b"")]), layer(&[("l/.wh.hostname", E::Regular, "", b"")])],
+        ),
     ];
     let spoiled = r.image(at, vec![layer(&[("spoiled", E::Regular, "", b"x")])]);
     r.spoil(&spoiled);
@@ -146,12 +166,18 @@ pub async fn hostile(c: &Arc<Core>) {
         assert!(s.text.contains(why), "{}", s.text);
         c.stop(&a.copy);
         c.gone(&a.copy).await;
-        assert_eq!(c.seen.lock().unwrap().phases.iter().filter(|p| p.0 == a.copy && p.1 == Phase::Running).count(), 0);
+        assert_eq!(
+            c.seen.lock().unwrap().phases.iter().filter(|p| p.0 == a.copy && p.1 == Phase::Running).count(),
+            0
+        );
     }
     for image in &inside {
         let a = start(image);
         let s = c.until("the image is refused or runs", 60, |s| {
-            s.copies.get(&a.copy).filter(|c| c.ready || c.phase == Phase::Waiting && !c.reason.is_empty()).cloned()
+            s.copies
+                .get(&a.copy)
+                .filter(|c| c.ready || c.phase == Phase::Waiting && !c.reason.is_empty())
+                .cloned()
         });
         let s = s.await;
         println!("{:?} {} {}", s.phase, s.reason, s.text.chars().take(160).collect::<String>());
@@ -162,21 +188,29 @@ pub async fn hostile(c: &Arc<Core>) {
         c.stop(&a.copy);
         c.gone(&a.copy).await;
     }
-    assert_eq!(before, sh("ls -laR /etc | sha256sum; sha256sum /etc/shadow /etc/hostname"), "nothing in /etc changed");
+    assert_eq!(
+        before,
+        sh("ls -laR /etc | sha256sum; sha256sum /etc/shadow /etc/hostname"),
+        "nothing in /etc changed"
+    );
     assert_eq!(sh(&format!("ls {DATA}/images/part | wc -l")), "0");
 }
 
 /// Process and start time of the main program of each copy.
 fn programs(of: &BTreeMap<Id, Assignment>) -> BTreeMap<Id, String> {
     let one = |id: &Id| {
-        let line = format!("p=$(head -1 /sys/fs/cgroup/kermanich/{id}/main/cgroup.procs); cut -d' ' -f1,22 /proc/$p/stat");
+        let line = format!(
+            "p=$(head -1 /sys/fs/cgroup/kermanich/{id}/main/cgroup.procs); cut -d' ' -f1,22 /proc/$p/stat"
+        );
         (id.clone(), sh(&line))
     };
     of.keys().map(one).collect()
 }
 /// What is on the machine must be exactly what is wanted.
 fn nothing_left(want: usize) {
-    let edge = usize::from(Path::new(DATA).join("edge/accepted").exists() || sh("ip link show kc2").contains("kc2@"));
+    let edge = usize::from(
+        Path::new(DATA).join("edge/accepted").exists() || sh("ip link show kc2").contains("kc2@"),
+    );
     let count = |line: &str| sh(line).parse::<usize>().unwrap() - edge;
     assert_eq!(count("ls -d /sys/fs/cgroup/kermanich/*/ | wc -l"), want, "control groups");
     assert_eq!(count("ls /run/kermanich-node/copies | wc -l"), want, "folders");
@@ -238,13 +272,17 @@ pub async fn thirty(c: &Arc<Core>) {
     for id in want.keys() {
         c.ready(id).await;
     }
-    let stopped: Vec<Id> = c.seen.lock().unwrap().copies.keys().filter(|k| !want.contains_key(k)).cloned().collect();
+    let stopped: Vec<Id> =
+        c.seen.lock().unwrap().copies.keys().filter(|k| !want.contains_key(k)).cloned().collect();
     for id in &stopped {
         c.gone(id).await;
     }
     let (good, bad) = load.end().await;
     let hellos = c.seen.lock().unwrap().hellos;
-    println!("{kills} kills, {hellos} connections, {} copies stopped, {good} requests good, {bad} failed", stopped.len());
+    println!(
+        "{kills} kills, {hellos} connections, {} copies stopped, {good} requests good, {bad} failed",
+        stopped.len()
+    );
     assert_eq!(before, programs(&stable), "programs that nobody stopped are still the same processes");
     assert_eq!(bad, 0);
     assert!(kills >= 95);
@@ -252,10 +290,14 @@ pub async fn thirty(c: &Arc<Core>) {
     memory("30 copies after the kills");
 }
 fn memory(when: &str) {
-    let of = |pid: &str| sh(&format!("awk '/^Pss:/{{print $2}}' /proc/{pid}/smaps_rollup")).parse::<u64>().unwrap_or(0);
+    let of = |pid: &str| {
+        sh(&format!("awk '/^Pss:/{{print $2}}' /proc/{pid}/smaps_rollup")).parse::<u64>().unwrap_or(0)
+    };
     let rss = sh(&format!("awk '/^VmRSS/{{print $2}}' /proc/{}/status", crate::agent_pid()));
     let holders: Vec<u64> = sh("pgrep -x kermanich-hold").lines().map(of).collect();
-    let private = sh("for p in $(pgrep -x kermanich-hold); do awk '/^Private/{s+=$2} END{print s}' /proc/$p/smaps_rollup; done | sort -n | tail -1");
+    let private = sh(
+        "for p in $(pgrep -x kermanich-hold); do awk '/^Private/{s+=$2} END{print s}' /proc/$p/smaps_rollup; done | sort -n | tail -1",
+    );
     println!(
         "{when}: agent {rss} KiB; {} holders, own memory at most {private} KiB each, with their share of the program file {} KiB on average",
         holders.len(),
@@ -305,7 +347,12 @@ pub async fn rolling(c: &Arc<Core>) {
     let edge = |service: &Id| {
         let rules = vec![EdgeRule { path: "/".into(), service: service.clone(), port: 80, timeout_ms: 5000 }];
         let hosts = vec!["shop.example.test".into()];
-        Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![EdgeHost { route: "Route/shop".into(), hosts, http: HttpMode::Serve, rules }] }
+        Edge {
+            revision: 1,
+            http_port: 80,
+            https_port: 443,
+            hosts: vec![EdgeHost { route: "Route/shop".into(), hosts, http: HttpMode::Serve, rules }],
+        }
     };
     let mut live = Vec::new();
     for i in 0..3 {
@@ -342,7 +389,10 @@ pub async fn rolling(c: &Arc<Core>) {
         } else {
             let mut both = states.clone();
             both.push(old.clone());
-            c.services(services(revision, vec![service(&id, "shop", 10, 80, &both.iter().collect::<Vec<_>>())]));
+            c.services(services(
+                revision,
+                vec![service(&id, "shop", 10, 80, &both.iter().collect::<Vec<_>>())],
+            ));
             c.until("the list is in force", 10, |s| (s.applied.0 == revision).then_some(())).await;
             c.stop(&old.copy);
             c.gone(&old.copy).await;
@@ -353,7 +403,9 @@ pub async fn rolling(c: &Arc<Core>) {
     }
     let took = begin.elapsed().as_secs_f32();
     let ((g1, b1), (g2, b2)) = (direct.end().await, through.end().await);
-    println!("20 replacements in {took:.1} s. Service address: {g1} good, {b1} failed. Edge: {g2} good, {b2} failed");
+    println!(
+        "20 replacements in {took:.1} s. Service address: {g1} good, {b1} failed. Edge: {g2} good, {b2} failed"
+    );
     assert_eq!((b1, b2), (0, 0));
     assert!(g1 as f32 > took * 180.0 && g2 as f32 > took * 180.0);
     c.edge(Edge { revision: 2, hosts: vec![], ..edge(&id) });
@@ -367,7 +419,9 @@ pub async fn full_disk(c: &Arc<Core>) {
     let s = c.ready(&a.copy).await;
     let before = programs(&BTreeMap::from([(a.copy.clone(), a.clone())]));
     let fill = format!("{DATA}/fill");
-    sh(&format!("fallocate -l $(df -B1 --output=avail {DATA} | tail -1) {fill}; dd if=/dev/zero of={fill}2 bs=4k; sync"));
+    sh(&format!(
+        "fallocate -l $(df -B1 --output=avail {DATA} | tail -1) {fill}; dd if=/dev/zero of={fill}2 bs=4k; sync"
+    ));
     println!("{}", sh(&format!("df {DATA} | tail -1")));
     let b = web("while-full", "x");
     c.assign(&b);
@@ -404,9 +458,12 @@ pub async fn before_reboot(c: &Arc<Core>) {
     let what = VersionRef { namespace: Id::fresh(), secret: Id::fresh(), version: 1 };
     c.secret(&what, &[("word", "opened-after-reboot")]);
     let mut a = web("survivor", "survivor");
-    a.volumes = vec![Mount { volume: v, container: "main".into(), path: "/www/data".into(), read_only: false }];
+    a.volumes =
+        vec![Mount { volume: v, container: "main".into(), path: "/www/data".into(), read_only: false }];
     a.secrets = vec![what.clone()];
-    a.containers[0].files.push(File { path: "/www/word".into(), content: FileContent::Secret { what, key: "word".into() } });
+    a.containers[0]
+        .files
+        .push(File { path: "/www/word".into(), content: FileContent::Secret { what, key: "word".into() } });
     c.assign(&a);
     let s = c.ready(&a.copy).await;
     let (_, code) = c.exec(&a.copy, &["sh", "-c", "echo on disk > /www/data/f"], None, false).await;
@@ -414,7 +471,10 @@ pub async fn before_reboot(c: &Arc<Core>) {
     let mut job = assignment("job", vec![container("main", Role::Main, &["sh", "-c", "exit 6"])]);
     job.restart = Restart::Never { deadline_seconds: 0 };
     c.assign(&job);
-    c.until("the job ended", 30, |s| s.copies.get(&job.copy).filter(|c| c.phase == Phase::Finished).map(|_| ())).await;
+    c.until("the job ended", 30, |s| {
+        s.copies.get(&job.copy).filter(|c| c.phase == Phase::Finished).map(|_| ())
+    })
+    .await;
     let id = Id::fresh();
     c.services(services(1, vec![service(&id, "survivor", 10, 80, &[&s])]));
     let rules = vec![EdgeRule { path: "/".into(), service: id, port: 80, timeout_ms: 5000 }];
@@ -422,7 +482,8 @@ pub async fn before_reboot(c: &Arc<Core>) {
     let host = EdgeHost { route: "Route/shop".into(), hosts, http: HttpMode::Redirect, rules };
     c.edge(Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![host] });
     c.until("the edge is in force", 200, |s| (s.applied == (1, 1)).then_some(())).await;
-    write_json(Path::new(NOTE), &Before { copy: a.copy, job: job.copy, address: s.address.unwrap() }, 0o600).unwrap();
+    write_json(Path::new(NOTE), &Before { copy: a.copy, job: job.copy, address: s.address.unwrap() }, 0o600)
+        .unwrap();
     sh("sync");
     println!("ready for the reboot");
 }
@@ -459,7 +520,11 @@ pub async fn rebooted(c: &Arc<Core>) {
     assert_eq!(get((VIP, 80), "x", "/").await.unwrap(), "survivor");
     let s = c.seen.lock().unwrap().copies.clone();
     assert!(s[&b.copy].ready);
-    assert_eq!((s[&b.job].phase, s[&b.job].exit_code), (Phase::Finished, Some(6)), "the job did not run twice");
+    assert_eq!(
+        (s[&b.job].phase, s[&b.job].exit_code),
+        (Phase::Finished, Some(6)),
+        "the job did not run twice"
+    );
     c.edge(Edge { revision: 2, http_port: 80, https_port: 443, hosts: vec![] });
     c.until("no routes", 60, |s| (s.applied.1 == 2).then_some(())).await;
     c.forget_edge();

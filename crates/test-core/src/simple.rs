@@ -23,7 +23,10 @@ pub async fn basic(c: &Arc<Core>) {
         seen.insert(get((VIP, 80), "x", "/").await.unwrap());
     }
     assert_eq!(seen.len(), 2, "both copies get requests");
-    assert!(["one", "two"].contains(&sh("curl -s http://web.shop.laptop.internal/").as_str()), "name on the machine");
+    assert!(
+        ["one", "two"].contains(&sh("curl -s http://web.shop.laptop.internal/").as_str()),
+        "name on the machine"
+    );
     // From inside: short name, full name, itself through the service, and the world.
     for _ in 0..6 {
         let (out, code) = c.exec(&a.copy, &["wget", "-qO-", "-T", "3", "http://web/"], None, false).await;
@@ -112,14 +115,18 @@ pub async fn order(c: &Arc<Core>) {
     c.stop(&a.copy);
     c.gone(&a.copy).await;
     let log = sh("cat /var/lib/kermanich-node/order.log; rm /var/lib/kermanich-node/order.log");
-    let ends: Vec<&str> = log.lines().filter(|l| l.contains(" end ")).map(|l| l.split(' ').next().unwrap()).collect();
+    let ends: Vec<&str> =
+        log.lines().filter(|l| l.contains(" end ")).map(|l| l.split(' ').next().unwrap()).collect();
     assert_eq!(ends, ["main", "second", "first"], "{log}");
     let phases = c.seen.lock().unwrap().phases.clone();
     let mine: Vec<Phase> = phases.into_iter().filter(|p| p.0 == a.copy).map(|p| p.1).collect();
     assert!(mine.ends_with(&[Phase::Running, Phase::Leaving, Phase::Gone]), "{mine:?}");
 
     // A program that ignores the signal is killed when its time is over.
-    let mut a = assignment("deaf", vec![container("main", Role::Main, &["sh", "-c", "trap '' TERM; while :; do sleep 1; done"])]);
+    let mut a = assignment(
+        "deaf",
+        vec![container("main", Role::Main, &["sh", "-c", "trap '' TERM; while :; do sleep 1; done"])],
+    );
     a.grace_seconds = 2;
     c.assign(&a);
     c.ready(&a.copy).await;
@@ -135,20 +142,27 @@ pub async fn failures(c: &Arc<Core>) {
         c.until(reason, 60, |s| s.copies.get(&a.copy).filter(|c| c.reason == reason).cloned()).await
     };
     // Crash: the holder starts it again, and the last output is kept.
-    let a = assignment("crash", vec![container("main", Role::Main, &["sh", "-c", "echo last words; sleep 1; exit 3"])]);
+    let a = assignment(
+        "crash",
+        vec![container("main", Role::Main, &["sh", "-c", "echo last words; sleep 1; exit 3"])],
+    );
     c.assign(&a);
     let s = until(&a, "Crashed").await;
     assert_eq!((s.exit_code, s.last_output.as_str()), (Some(3), "last words\n"));
     c.until("a restart", 10, |s| (s.copies[&a.copy].restarts >= 2).then_some(())).await;
     c.stop(&a.copy);
     // Memory.
-    let a = assignment("hungry", vec![container("main", Role::Main, &["sh", "-c", "sleep 1; x=a; while :; do x=$x$x; done"])]);
+    let a = assignment(
+        "hungry",
+        vec![container("main", Role::Main, &["sh", "-c", "sleep 1; x=a; while :; do x=$x$x; done"])],
+    );
     c.assign(&a);
     until(&a, "OutOfMemory").await;
     c.stop(&a.copy);
     // A check that fails takes readiness away and restarts nothing.
     let mut a = web("sick", "x");
-    a.containers[0].scratch = vec![Scratch { path: "/s".into(), name: "s".into(), bytes: 1 << 20, memory: true }];
+    a.containers[0].scratch =
+        vec![Scratch { path: "/s".into(), name: "s".into(), bytes: 1 << 20, memory: true }];
     let probe = Probe::Exec { command: strings(&["sh", "-c", "test ! -e /s/sick"]) };
     a.containers[0].ready = Some(Check { probe, every_ms: 200, timeout_ms: 2000, failures: 2, within_ms: 0 });
     c.assign(&a);
@@ -193,7 +207,10 @@ pub async fn jobs(c: &Arc<Core>) {
         a
     };
     let end = async |a: &Assignment| {
-        c.until("the job ended", 60, |s| s.copies.get(&a.copy).filter(|c| c.phase == Phase::Finished).cloned()).await
+        c.until("the job ended", 60, |s| {
+            s.copies.get(&a.copy).filter(|c| c.phase == Phase::Finished).cloned()
+        })
+        .await
     };
     let a = job("echo done", 0);
     let s = end(&a).await;
@@ -232,27 +249,40 @@ pub async fn volumes(c: &Arc<Core>) {
     };
     let with_volume = |name: &str| {
         let mut a = web(name, "x");
-        a.volumes = vec![Mount { volume: v.clone(), container: "main".into(), path: "/data".into(), read_only: false }];
+        a.volumes = vec![Mount {
+            volume: v.clone(),
+            container: "main".into(),
+            path: "/data".into(),
+            read_only: false,
+        }];
         a
     };
     // The copy arrives before its volume exists, and waits.
     let a = with_volume("first");
     c.assign(&a);
-    c.until("the copy waits", 60, |s| s.copies.get(&a.copy).filter(|c| c.reason == "VolumeMissing").map(|_| ())).await;
+    c.until("the copy waits", 60, |s| {
+        s.copies.get(&a.copy).filter(|c| c.reason == "VolumeMissing").map(|_| ())
+    })
+    .await;
     c.volume(exists(1, 64 << 20, true));
     is(VolumeIs::Ready, 1).await;
     c.ready(&a.copy).await;
-    let (out, code) = c.exec(&a.copy, &["sh", "-c", "echo kept > /data/f; ls -ln /data/f; sync"], None, false).await;
+    let (out, code) =
+        c.exec(&a.copy, &["sh", "-c", "echo kept > /data/f; ls -ln /data/f; sync"], None, false).await;
     assert!(code == Some(0) && out.contains("10001"), "{out}");
     // A second copy may not write at the same time.
     let b = with_volume("second");
     c.assign(&b);
-    c.until("the second waits", 30, |s| s.copies.get(&b.copy).filter(|c| c.reason == "VolumeInUse").map(|_| ())).await;
+    c.until("the second waits", 30, |s| {
+        s.copies.get(&b.copy).filter(|c| c.reason == "VolumeInUse").map(|_| ())
+    })
+    .await;
     c.stop(&a.copy);
     c.gone(&a.copy).await;
     c.ready(&b.copy).await;
     // Another address means another range of user IDs, and the owner is still right.
-    let (out, _) = c.exec(&b.copy, &["sh", "-c", "cat /data/f; echo more >> /data/f; cat /data/f"], None, false).await;
+    let (out, _) =
+        c.exec(&b.copy, &["sh", "-c", "cat /data/f; echo more >> /data/f; cat /data/f"], None, false).await;
     assert_eq!(out, "kept\nkept\nmore\n");
     // Larger, while it is used.
     c.volume(exists(2, 128 << 20, false));
@@ -284,14 +314,19 @@ pub async fn volumes(c: &Arc<Core>) {
     assert!(!sh("lvs").contains(v.as_str()));
     let b = with_volume("fourth");
     c.assign(&b);
-    c.until("it waits for a person", 30, |s| s.copies.get(&b.copy).filter(|c| c.reason == "VolumeMissing").map(|_| ())).await;
+    c.until("it waits for a person", 30, |s| {
+        s.copies.get(&b.copy).filter(|c| c.reason == "VolumeMissing").map(|_| ())
+    })
+    .await;
     // Destroyed for good.
     let w = Id::fresh();
     let order = |revision, want| VolumeOrder { volume: w.clone(), revision, want };
     c.volume(order(1, VolumeWant::Exists { bytes: 32 << 20, filesystem: "ext4".into(), first: true }));
-    c.until("second volume", 30, |s| s.volumes.get(&w).filter(|x| x.state == VolumeIs::Ready).map(|_| ())).await;
+    c.until("second volume", 30, |s| s.volumes.get(&w).filter(|x| x.state == VolumeIs::Ready).map(|_| ()))
+        .await;
     c.volume(order(2, VolumeWant::Destroyed));
-    c.until("destroyed", 30, |s| s.volumes.get(&w).filter(|x| x.state == VolumeIs::Destroyed).map(|_| ())).await;
+    c.until("destroyed", 30, |s| s.volumes.get(&w).filter(|x| x.state == VolumeIs::Destroyed).map(|_| ()))
+        .await;
     assert!(!sh("lvs").contains(w.as_str()));
 }
 
@@ -320,10 +355,18 @@ pub async fn secrets(c: &Arc<Core>) {
     // Not on disk, not in the log, and in memory only where nothing is swapped.
     assert_eq!(sh(&format!("grep -rl {VALUE} /var/lib/kermanich-node /etc/kermanich")), "");
     assert_eq!(sh(&format!("journalctl -u kermanich-node --no-pager | grep -c {VALUE}")), "0");
-    let found = sh(&format!("grep -rl {VALUE} /run --include='*' 2>/dev/null | xargs -r -n1 findmnt -no FSTYPE,OPTIONS -T | sort -u"));
-    assert!(!found.is_empty() && found.lines().all(|l| l.contains("tmpfs") && l.contains("noswap")), "{found}");
+    let found = sh(&format!(
+        "grep -rl {VALUE} /run --include='*' 2>/dev/null | xargs -r -n1 findmnt -no FSTYPE,OPTIONS -T | sort -u"
+    ));
+    assert!(
+        !found.is_empty() && found.lines().all(|l| l.contains("tmpfs") && l.contains("noswap")),
+        "{found}"
+    );
     // After a restart of everything the courier is not needed.
-    let boot = format!("systemctl kill -s KILL kermanich-node; echo 1 > /sys/fs/cgroup/kermanich/{}/cgroup.kill", a.copy);
+    let boot = format!(
+        "systemctl kill -s KILL kermanich-node; echo 1 > /sys/fs/cgroup/kermanich/{}/cgroup.kill",
+        a.copy
+    );
     sh(&boot);
     c.until("started again", 60, |s| (s.hellos >= 2).then_some(())).await;
     c.ready(&a.copy).await;
@@ -332,7 +375,11 @@ pub async fn secrets(c: &Arc<Core>) {
     b.secrets = vec![what.clone()];
     b.containers[0].env = vec![("X".into(), EnvValue::Secret { what: what.clone(), key: "nothing".into() })];
     c.assign(&b);
-    let s = c.until("no such key", 60, |s| s.copies.get(&b.copy).filter(|c| c.reason == "SecretsUnavailable").cloned()).await;
+    let s = c
+        .until("no such key", 60, |s| {
+            s.copies.get(&b.copy).filter(|c| c.reason == "SecretsUnavailable").cloned()
+        })
+        .await;
     assert!(s.text.contains("`nothing`"), "{}", s.text);
 }
 
@@ -343,8 +390,18 @@ pub async fn edge(c: &Arc<Core>) {
     let (sa, sb) = (c.ready(&a.copy).await, c.ready(&b.copy).await);
     let (ia, ib) = (Id::fresh(), Id::fresh());
     c.services(services(1, vec![service(&ia, "shop", 10, 80, &[&sa]), service(&ib, "api", 11, 80, &[&sb])]));
-    let rule = |path: &str, service: &Id| EdgeRule { path: path.into(), service: service.clone(), port: 80, timeout_ms: 5000 };
-    let host = |route: &str, name: &str, http, rules| EdgeHost { route: route.into(), hosts: vec![name.into()], http, rules };
+    let rule = |path: &str, service: &Id| EdgeRule {
+        path: path.into(),
+        service: service.clone(),
+        port: 80,
+        timeout_ms: 5000,
+    };
+    let host = |route: &str, name: &str, http, rules| EdgeHost {
+        route: route.into(),
+        hosts: vec![name.into()],
+        http,
+        rules,
+    };
     let config = |revision, hosts| Edge { revision, http_port: 80, https_port: 443, hosts };
     let good = vec![
         host("Route/shop", "shop.example.test", HttpMode::Redirect, vec![rule("/", &ia), rule("/api/", &ib)]),
@@ -354,8 +411,12 @@ pub async fn edge(c: &Arc<Core>) {
     c.until("the edge is in force", 200, |s| (s.applied.1 == 1).then_some(())).await;
     let ip = sh("ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1");
     let curl = |to: &str, url: &str, more: &str| {
-        let hosts = ["shop", "plain"].map(|h| format!("--resolve {h}.example.test:443:{to} --resolve {h}.example.test:80:{to}"));
-        sh(&format!("curl -s -m 5 --cacert /var/lib/kermanich-node/edge-ca.pem {} {more} {url}", hosts.join(" ")))
+        let hosts = ["shop", "plain"]
+            .map(|h| format!("--resolve {h}.example.test:443:{to} --resolve {h}.example.test:80:{to}"));
+        sh(&format!(
+            "curl -s -m 5 --cacert /var/lib/kermanich-node/edge-ca.pem {} {more} {url}",
+            hosts.join(" ")
+        ))
     };
     for to in [ip.as_str(), "127.0.0.1"] {
         assert_eq!(curl(to, "https://shop.example.test/", ""), "shop", "through {to}");
@@ -367,7 +428,9 @@ pub async fn edge(c: &Arc<Core>) {
     assert_eq!(curl(&ip, "http://shop.example.test/x", code), "301 https://shop.example.test/x");
     assert_eq!(curl(&ip, "https://shop.example.test/api/none", code), "404");
     assert!(c.logs(&b.copy, "main", 100).await.contains("/api/none"), "the rule leads to the other service");
-    let ca = sh("stat -c '%a' /var/lib/kermanich-node/edge-ca.pem; ls /var/lib/kermanich-node/edge/*.key | xargs stat -c %a | sort -u");
+    let ca = sh(
+        "stat -c '%a' /var/lib/kermanich-node/edge-ca.pem; ls /var/lib/kermanich-node/edge/*.key | xargs stat -c %a | sort -u",
+    );
     assert_eq!(ca, "644\n600");
     // Refused before and by Envoy. The old configuration stays.
     let mut bad = good.clone();

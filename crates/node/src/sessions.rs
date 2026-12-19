@@ -104,7 +104,8 @@ async fn show_logs(
         return Err(format!("there are no logs of copy {copy}"));
     }
     let err = |e: std::io::Error| e.to_string();
-    let say = |l: logs::Line| n.out.send(event(session, SessionEvent::Output { error: l.error, bytes: l.text }));
+    let say =
+        |l: logs::Line| n.out.send(event(session, SessionEvent::Output { error: l.error, bytes: l.text }));
     let (old, mut r) = logs::Reader::tail(&dir, container, tail).map_err(err)?;
     old.into_iter().for_each(say);
     while follow && dir.is_dir() {
@@ -138,8 +139,7 @@ fn terminal() -> std::io::Result<(OwnedFd, OwnedFd)> {
     unlockpt(&ours)?;
     tcsetwinsize(&ours, Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 })?;
     let name = ptsname(&ours, Vec::new())?;
-    let theirs =
-        rustix::fs::open(name, OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())?;
+    let theirs = rustix::fs::open(name, OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())?;
     Ok((ours, theirs))
 }
 async fn pass(n: &Arc<Node>, session: &Id, error: bool, mut r: impl AsyncRead + Unpin) {
@@ -165,10 +165,16 @@ async fn exec(
     let group = group.join(&sub);
     fs::create_dir(&group).map_err(|e| format!("control group of the session: {e}"))?;
     let group = Group(group);
-    let mut cmd: tokio::process::Command = n.runtime(copy).exec(container, &sub, with_terminal, command).into();
+    let mut cmd: tokio::process::Command =
+        n.runtime(copy).exec(container, &sub, with_terminal, command).into();
     cmd.kill_on_drop(true);
     let err = |e: std::io::Error| e.to_string();
-    let (mut child, mut input, out, errors): (_, Option<Box<dyn AsyncWrite + Send + Unpin>>, Box<dyn AsyncRead + Send + Unpin>, _);
+    let (mut child, mut input, out, errors): (
+        _,
+        Option<Box<dyn AsyncWrite + Send + Unpin>>,
+        Box<dyn AsyncRead + Send + Unpin>,
+        _,
+    );
     if with_terminal {
         let (ours, theirs) = terminal().map_err(err)?;
         cmd.stdin(theirs.try_clone().map_err(err)?).stdout(theirs.try_clone().map_err(err)?).stderr(theirs);
@@ -180,7 +186,8 @@ async fn exec(
         out = Box::new(tokio::fs::File::from_std(ours));
         errors = None;
     } else {
-        child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
+        child =
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
         input = child.stdin.take().map(|i| Box::new(i) as _);
         out = Box::new(child.stdout.take().ok_or("no output")?);
         errors = child.stderr.take();

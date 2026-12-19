@@ -10,9 +10,7 @@ use rustix::{
 use std::{
     fs, io,
     io::{Read, Write},
-    os::{
-        fd::{AsFd, AsRawFd, OwnedFd},
-    },
+    os::fd::{AsFd, AsRawFd, OwnedFd},
     path::Path,
     process::{Command, Stdio},
 };

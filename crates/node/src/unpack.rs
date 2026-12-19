@@ -90,7 +90,9 @@ impl<R: Read> Read for Zstd<R> {
                         io::copy(&mut (&mut rest).take(length.into()), &mut io::sink())?;
                     }
                     Err(e) => return Err(bad(format!("zstd: {e}"))),
-                    Ok(_) => return Err(bad("zstd layers with several data frames are not supported".into())),
+                    Ok(_) => {
+                        return Err(bad("zstd layers with several data frames are not supported".into()));
+                    }
                 }
             }
         }

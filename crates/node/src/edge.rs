@@ -91,7 +91,9 @@ impl EdgeProxy {
             role: Role::Main,
             after: vec![],
             image: self.image.clone(),
-            command: Some(["envoy", "-c", "/etc/edge/envoy.json", "--log-level", "warn"].map(String::from).into()),
+            command: Some(
+                ["envoy", "-c", "/etc/edge/envoy.json", "--log-level", "warn"].map(String::from).into(),
+            ),
             args: None,
             workdir: None,
             user: Some((USER, USER)),
@@ -237,7 +239,8 @@ impl EdgeProxy {
     async fn admin(&self, path: &str) -> io::Result<String> {
         let ask = async {
             let mut s = UnixStream::connect(self.admin.join("admin.sock")).await?;
-            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: edge\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: edge\r\nConnection: close\r\n\r\n").as_bytes())
+                .await?;
             let mut t = Vec::new();
             s.read_to_end(&mut t).await?;
             Ok::<_, io::Error>(t)
@@ -249,7 +252,8 @@ impl EdgeProxy {
     /// Writes what changed, and gives the time just before Envoy could see the last file.
     async fn write(&self, st: &mut State, e: &Edge, traffic: &Arc<Mutex<Traffic>>) -> Result<String, String> {
         let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        let mut put = |name: &str, v: Value| files.insert(name.into(), serde_json::to_vec(&v).unwrap_or_default());
+        let mut put =
+            |name: &str, v: Value| files.insert(name.into(), serde_json::to_vec(&v).unwrap_or_default());
         put("envoy.json", bootstrap());
         let mut all = clusters(e, traffic);
         for old in [&st.accepted, &st.before].into_iter().flatten() {
@@ -266,7 +270,10 @@ impl EdgeProxy {
             certificates.push(name);
         }
         files.insert("cds.json".into(), serde_json::to_vec(&cds(all.keys(), st.serial)).unwrap_or_default());
-        files.insert("lds.json".into(), serde_json::to_vec(&lds(e, &certificates, st.serial)).unwrap_or_default());
+        files.insert(
+            "lds.json".into(),
+            serde_json::to_vec(&lds(e, &certificates, st.serial)).unwrap_or_default(),
+        );
         // Files that others point to come first; `cds` before `lds`, which names the clusters.
         let last = |n: &str| match n {
             "cds.json" => 1,
@@ -286,7 +293,9 @@ impl EdgeProxy {
                 // Prepared elsewhere, so that Envoy only ever sees the finished file appear.
                 let tmp = self.admin.parent().unwrap_or(&self.admin).join("new");
                 fs::write(&tmp, &files[n])
-                    .and_then(|()| fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o400)))
+                    .and_then(|()| {
+                        fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o400))
+                    })
                     .and_then(|()| sys::chown(&tmp, owner, owner))
                     .and_then(|()| fs::rename(&tmp, self.config.join(n)))
                     .map_err(|e| format!("cannot write {n}: {e}"))?;
@@ -321,11 +330,13 @@ impl EdgeProxy {
         let (c, k) = (self.keep.join(format!("{id}.crt")), self.keep.join(format!("{id}.key")));
         let age = fs::metadata(&c).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
         if age.is_none_or(|a| a > Duration::from_secs(60 * 86_400)) || !k.exists() {
-            let (cert, key) = self.sign(hosts).map_err(|e| format!("certificate for {}: {e}", hosts.join(", ")))?;
+            let (cert, key) =
+                self.sign(hosts).map_err(|e| format!("certificate for {}: {e}", hosts.join(", ")))?;
             write_file(&k, key.as_bytes(), 0o600).map_err(|e| e.to_string())?;
             write_file(&c, cert.as_bytes(), 0o600).map_err(|e| e.to_string())?;
         }
-        let (cert, key) = (fs::read(&c).map_err(|e| e.to_string())?, fs::read(&k).map_err(|e| e.to_string())?);
+        let (cert, key) =
+            (fs::read(&c).map_err(|e| e.to_string())?, fs::read(&k).map_err(|e| e.to_string())?);
         // Envoy reads the files once, so another content needs another name.
         Ok((format!("cert-{}", &hex(&Sha256::digest(&cert))[..16]), cert, key))
     }
@@ -384,7 +395,9 @@ fn check(e: &Edge) -> Result<(), String> {
         for n in &h.hosts {
             let plain = n.strip_prefix("*.").unwrap_or(n);
             let ok = !plain.is_empty()
-                && plain.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+                && plain
+                    .split('.')
+                    .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
             if !ok {
                 return Err(format!("{}: `{n}` is not a host name", h.route));
             }
@@ -406,7 +419,10 @@ fn clusters(e: &Edge, traffic: &Arc<Mutex<Traffic>>) -> BTreeMap<String, BTreeSe
 /// Addresses of a cluster in the text of Envoy's `/clusters`.
 fn addresses(text: &str, cluster: &str) -> BTreeSet<(Ipv4Addr, u16)> {
     let lines = text.lines().filter_map(|l| l.strip_prefix(cluster)?.strip_prefix("::"));
-    lines.filter_map(|l| l.split("::").next()?.parse::<std::net::SocketAddrV4>().ok()).map(|a| (*a.ip(), a.port())).collect()
+    lines
+        .filter_map(|l| l.split("::").next()?.parse::<std::net::SocketAddrV4>().ok())
+        .map(|a| (*a.ip(), a.port()))
+        .collect()
 }
 /// Body of a complete answer with code 200, also when it came in chunks.
 fn body(answer: &[u8]) -> Option<String> {
@@ -463,7 +479,8 @@ fn refusal(dump: &str, since: &str) -> Option<String> {
     let mut out = Vec::new();
     find(&serde_json::from_str(dump).ok()?, since, &mut out);
     // Envoy prints the whole configuration first and the reason last.
-    out.iter_mut().for_each(|t| *t = t.split_once(": Proto constraint").map_or(t.clone(), |p| p.1.trim().to_owned()));
+    out.iter_mut()
+        .for_each(|t| *t = t.split_once(": Proto constraint").map_or(t.clone(), |p| p.1.trim().to_owned()));
     (!out.is_empty()).then(|| out.join("; "))
 }
 

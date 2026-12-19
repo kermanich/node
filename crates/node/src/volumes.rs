@@ -54,7 +54,8 @@ impl<D: Disks> Volumes<D> {
         Ok(Volumes { dir, disks })
     }
     fn known(&self, id: &Id) -> Result<Option<Known>, String> {
-        read_json(&self.dir.join(id.as_str())).map_err(|e| format!("cannot read what is known of the volume: {e}"))
+        read_json(&self.dir.join(id.as_str()))
+            .map_err(|e| format!("cannot read what is known of the volume: {e}"))
     }
     fn write(&self, k: &Known) -> Result<(), String> {
         write_json(&self.dir.join(k.order.volume.as_str()), k, 0o600).map_err(|e| e.to_string())
@@ -66,12 +67,8 @@ impl<D: Disks> Volumes<D> {
 
     /// Writes the order down, then carries it out. Safe to repeat.
     pub fn order(&mut self, o: VolumeOrder) -> VolumeState {
-        let state = |state, text: String| VolumeState {
-            volume: o.volume.clone(),
-            revision: o.revision,
-            state,
-            text,
-        };
+        let state =
+            |state, text: String| VolumeState { volume: o.volume.clone(), revision: o.revision, state, text };
         let mut k = match self.known(&o.volume) {
             Ok(Some(k)) if k.order.revision > o.revision => return self.state(&o.volume),
             Ok(Some(k)) => k,
@@ -118,7 +115,10 @@ impl<D: Disks> Volumes<D> {
                         log!("volume {id} is back from the trash");
                     }
                     (None, _) if k.existed || k.trashed || k.destroyed || !first => {
-                        return Ok((VolumeIs::Missing, "the volume existed and cannot be found on this node".into()));
+                        return Ok((
+                            VolumeIs::Missing,
+                            "the volume existed and cannot be found on this node".into(),
+                        ));
                     }
                     (None, _) => {
                         self.disks.create(&vol, bytes, &filesystem)?;

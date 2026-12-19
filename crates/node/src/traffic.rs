@@ -117,7 +117,13 @@ pub fn ruleset(
         false => format!("elements = {{ {} }};", l.join(", ")),
     };
     let edge = edge.map_or(String::new(), |e| {
-        let one = |from: u16, to: u16| format!("\t\tfib daddr type local ip daddr != {} tcp dport {from} dnat ip to {}:{to}\n", net::RESOLVER, e.address);
+        let one = |from: u16, to: u16| {
+            format!(
+                "\t\tfib daddr type local ip daddr != {} tcp dport {from} dnat ip to {}:{to}\n",
+                net::RESOLVER,
+                e.address
+            )
+        };
         let mut s = String::new();
         if e.http > 0 {
             s += &one(e.http, crate::edge::HTTP);
@@ -183,7 +189,12 @@ struct Saved {
 }
 
 impl Traffic {
-    pub fn new(data: &std::path::Path, run: &std::path::Path, hosts: PathBuf, names: Names) -> io::Result<Traffic> {
+    pub fn new(
+        data: &std::path::Path,
+        run: &std::path::Path,
+        hosts: PathBuf,
+        names: Names,
+    ) -> io::Result<Traffic> {
         let file = data.join("services");
         // A damaged file is an error in the log, and the rules in the kernel stay as they are.
         let saved: Saved = read_json(&file)?.unwrap_or_default();
@@ -350,11 +361,8 @@ mod tests {
         Id::from_parts(9, n)
     }
     fn service(n: u8, targets: &[u8]) -> Service {
-        let target = |t: &u8| Target {
-            copy: id((*t).into()),
-            address: Ipv4Addr::new(100, 64, 0, *t),
-            port: 8080,
-        };
+        let target =
+            |t: &u8| Target { copy: id((*t).into()), address: Ipv4Addr::new(100, 64, 0, *t), port: 8080 };
         Service {
             id: id(u128::from(n) + 1000),
             names: vec![format!("s{n}.laptop.internal")],

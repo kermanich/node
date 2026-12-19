@@ -1,6 +1,6 @@
 # node, build 1: run real containers on one Linux machine
 
-Status: ready to build, 2026-12-19. Nothing here exists yet. Numbers marked *(estimate)* are ours.
+Status: built, 2026-12-19. What was left out is in [`CUT1.md`](CUT1.md). Numbers marked *(estimate)* are ours.
 
 `kermanich-node` is the agent on every machine. It makes copies of workloads run, keeps them running without the core, and gives them an address, files, disks and names. Linux 6.12 or newer, x86-64 and ARM64.
 
@@ -20,7 +20,7 @@ In build 1 every copy on the machine can reach every other one. `kermanich statu
 |---|---|---|
 | `kermanich-node` | machine | decides and arranges. May be killed or upgraded at any time |
 | `kermanich-hold` | copy | parent of the containers: keeps logs, exit codes, process handles, and restarts. About 1 MiB *(estimate)* |
-| Envoy | machine, when it has a `Route` | edge proxy, configured over a Unix socket |
+| Envoy | machine, when it has a `Route` | edge proxy, configured through files that are replaced by rename, and asked over a Unix socket whether it took them |
 
 The holder is a small program without async runtime or network, because it has to live for months. It follows conmon-rs in purpose, not in code.
 
@@ -52,7 +52,7 @@ images/                     content by digest
 
 1. Write the assignment. 2. Image. 3. User range, control group, network namespace, address. 4. Volumes. 5. Fetch the envelope from the courier, store it, decrypt it into a `tmpfs` with `noswap`. 6. Start the holder. 7. Start containers in their `after` order.
 
-- **Low-level start:** the `libcontainer` crate from youki (Apache-2.0, 0.8.0), behind our trait `Runtime`. No other file may use it, so it can be replaced.
+- **Low-level start:** the program `crun` (1.21, Debian package), behind our trait `Runtime` in `crates/hold/src/runtime.rs`. No other file knows it, so it can be replaced. The crate `libcontainer` 0.8.0 from youki was planned and did not work out: it links `pathrs` (MPL-2.0 or LGPL-3.0), and with a user namespace it always takes the systemd control group manager, while ours are plain folders. `crun` is GPL-2.0 and only run as a program, never linked.
 - **Always on:** user namespace, read-only root, no capabilities, `no_new_privs`, seccomp filter, masked `/proc` and `/sys`, process limit, control group v2. The `relax` entries of `pod.md` are the only way out. `root-user` and `writable-root` are supported in build 1, the others are refused.
 - `memory` becomes `memory.max` with `memory.oom.group = 1`. `cpu` becomes `cpu.weight`, and `cpu.max` only with `cpuMax`.
 - The agent and system services have their own control group with guaranteed memory, so that programs cannot starve them.
@@ -67,6 +67,8 @@ images/                     content by digest
 - **Service address:** each `Service` with ports has a fixed virtual address. An nftables map sends new connections to a ready copy chosen at random.
 - All rules live in our own table, with the flags `owner` and `persist`, and are replaced in one transaction. Other tables are never touched. Our rules stay when the agent stops.
 - A service without ready copies answers "refused" at once instead of timing out.
+- Links get their hardware addresses when they are created. Set later, udev may replace them.
+- The rules are owned by one long-lived `nft` process. A table made by a process that ends at once loses its owner, and then `nft flush ruleset` deletes it.
 - **An update with no copies is accepted only** if it says "scaled to zero" or "deleted". Otherwise the last list stays.
 - When a copy leaves, its UDP entries in connection tracking are deleted. Its address is not reused for 10 minutes.
 - Traffic to the outside uses the node's address.
@@ -74,7 +76,7 @@ images/                     content by digest
 
 ## 7. Edge for `Route`
 
-Envoy, pinned by digest and started as a copy of ours, listens on ports 80 and 443 of the machine. The agent feeds it over xDS from `Services` and `Route` data. It survives restarts of the agent. Certificates come from the installation's local CA in build 1.
+Envoy, pinned by digest and started as a copy of ours, listens on ports 80 and 443 of the machine. The agent writes its listeners, clusters and endpoints as files from `Services` and `Route` data, so Envoy also starts without the agent. It survives restarts of the agent. Certificates come from the installation's local CA in build 1.
 
 A configuration that Envoy rejects keeps the previous one and is reported on the `Route`.
 
@@ -106,16 +108,21 @@ A configuration that Envoy rejects keeps the previous one and is reported on the
 
 | Source | Take | Do differently |
 |---|---|---|
-| Kubernetes `1218fe6f`: `pkg/kubelet/pod_workers.go` | a copy's life only goes forward; one worker per copy | the assignment comes from disk first |
+| Kubernetes `1218fe6f`: `pkg/kubelet/pod_workers.go` | lines 60–130: a copy's life only goes forward; one worker per copy | the assignment comes from disk first |
 | same: `pkg/kubelet/images/image_gc_manager.go:96-103` | high and low mark, minimum age | images in use by stopped copies are protected too |
-| same: `pkg/proxy/nftables/proxier.go` | maps per service, one transaction | – |
-| same: `pkg/kubelet/pleg/generic.go` | do not trust events alone: compare with reality regularly | every 10 s from control groups, which is cheap |
-| youki `76d2687`: `crates/libcontainer/src/container/init_builder.rs`, `tenant_builder.rs` | used as a library | only behind `Runtime` |
-| conmon-rs `1605b2c` | one monitor per Pod, sockets handed over after a restart | no async runtime, no RPC framework |
+| same: `pkg/proxy/nftables/proxier.go` | searched for masquerading, hairpin and services without endpoints: maps per service, one transaction | one table with an owner; a program that calls itself through its service is found by a set of address pairs |
+| youki `76d2687`: `crates/libcontainer/src/container/init_builder.rs`, `tenant_builder.rs`, `builder.rs`, `workload/mod.rs` | how namespaces are joined and a command enters a container; which control group manager is taken | not used, see section 5 |
+| conmon-rs `1605b2c` | `conmon-rs/server/src/child_reaper.rs`, first part: collect every child, also unknown ones; one monitor per Pod | no async runtime, no RPC framework |
+| `oci-client` 0.20.0, source of the crate | used as a library for pulls by digest | unpacking is ours, in a process without network |
+| Envoy 1.40, observed behaviour | a refused listener keeps the old one. For files Envoy does not name the refused version, only the time, and it may read listeners before clusters | listeners are written after Envoy has confirmed the clusters |
+
+The idea to compare with reality every 10 s comes from `pkg/kubelet/pleg/generic.go`, which was not read for this build.
 
 ## 12. Tests
 
-- **Unit and simulated:** start and stop order, restarts, recovery from every state on disk. The agent logic runs in the `sdk` simulator with a fake `Runtime`.
+`cargo test` runs the first kind anywhere. `tests/vm.sh` runs the others inside a VM that may break.
+
+- **Unit and simulated:** start and stop order, restarts, recovery from every state on disk. The agent logic runs against a simulated machine (trait `Host`) with simulated time, and the real rules of the holder.
 - **In a VM, as root:** 30 copies; `kill -9` of the agent 100 times during changes; `kill -9` of holders; reboot with the core switched off; a full disk; an image with hostile paths.
 - **Containment:** from inside a copy, try to write to the host, see other processes, gain capabilities, open raw sockets, and reach the sockets of the agent. All must fail.
 - **No connection lost** during 20 replacements of a service under 200 requests a second.

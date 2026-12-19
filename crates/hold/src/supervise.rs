@@ -231,8 +231,12 @@ mod tests {
     use super::*;
 
     fn plan(job: Option<u32>, roles: &[(&str, Role)]) -> Supervisor {
-        let item =
-            |(n, r): &(&str, Role)| Item { name: (*n).into(), role: *r, bundle: "/b".into(), stop_signal: 15 };
+        let item = |(n, r): &(&str, Role)| Item {
+            name: (*n).into(),
+            role: *r,
+            bundle: "/b".into(),
+            stop_signal: 15,
+        };
         Supervisor::new(
             Plan {
                 copy: "c".into(),

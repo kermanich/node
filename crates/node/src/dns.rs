@@ -24,7 +24,8 @@ pub fn answer(q: &[u8], names: &Names, zone: &str) -> Option<Vec<u8>> {
     let name = query.name().to_ascii().trim_end_matches('.').to_ascii_lowercase();
     // The machine may know other names that end in `.internal`, such as those of its cloud.
     let found = names.read().unwrap().get(&name).copied();
-    let ours = found.is_some() || name.strip_suffix(zone).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+    let ours =
+        found.is_some() || name.strip_suffix(zone).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
     if !ours {
         return None;
     }

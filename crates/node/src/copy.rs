@@ -63,12 +63,23 @@ pub trait Host: Send + Sync + 'static {
     fn build(&self, a: &Arc<Assignment>, slot: u8) -> impl Future<Output = Result<(), Trouble>> + Send;
     fn hold(&self, copy: &Id) -> impl Future<Output = Option<Held>> + Send;
     /// Kills, unmounts, and reads back that nothing is left. `all`: also scratch space.
-    fn take_apart(&self, copy: &Id, slot: Option<u8>, all: bool) -> impl Future<Output = Result<(), String>> + Send;
+    fn take_apart(
+        &self,
+        copy: &Id,
+        slot: Option<u8>,
+        all: bool,
+    ) -> impl Future<Output = Result<(), String>> + Send;
     /// Removes the copy's folder and remembers that it has gone.
     fn forget(&self, s: &CopyState, slot: Option<u8>) -> impl Future<Output = ()> + Send;
     /// Changes the service rules, and returns when they are in force.
     fn traffic(&self, copy: &Id, ready: Option<bool>) -> impl Future<Output = ()> + Send;
-    fn probe(&self, a: &Assignment, c: &Container, p: &Probe, limit: Duration) -> impl Future<Output = Result<(), String>> + Send;
+    fn probe(
+        &self,
+        a: &Assignment,
+        c: &Container,
+        p: &Probe,
+        limit: Duration,
+    ) -> impl Future<Output = Result<(), String>> + Send;
     fn machine_is_short(&self) -> bool;
     fn last_output(&self, copy: &Id, container: &str) -> String;
     fn report(&self, s: CopyState);
@@ -90,7 +101,10 @@ pub struct Worker<H> {
 enum Next {
     Stop(Option<Held>),
     /// Build it again, possibly with empty scratch space, after a pause.
-    Again { fresh: bool, pause: Duration },
+    Again {
+        fresh: bool,
+        pause: Duration,
+    },
     Finished,
 }
 
@@ -186,7 +200,8 @@ impl<H: Host> Worker<H> {
                     Err((reason, text)) => {
                         failures += 1;
                         self.say(Phase::Waiting, reason, &text);
-                        if self.pause(Duration::from_secs(1 << (failures - 1).min(6)).min(MINUTE), true).await {
+                        if self.pause(Duration::from_secs(1 << (failures - 1).min(6)).min(MINUTE), true).await
+                        {
                             self.step(Step::Stopping).await;
                         }
                         continue;
@@ -344,8 +359,8 @@ impl<H: Host> Worker<H> {
             }
             self.k.restarts = self.earlier + starts;
             let mut lasting = a.containers.iter().filter(|c| c.role != Role::Setup);
-            let all_ready = !status.containers.is_empty()
-                && lasting.clone().all(|c| ready.get(&c.name) == Some(&true));
+            let all_ready =
+                !status.containers.is_empty() && lasting.clone().all(|c| ready.get(&c.name) == Some(&true));
             if all_ready != self.k.ready && !status.containers.is_empty() {
                 self.k.ready = all_ready;
                 self.save().await;
@@ -491,7 +506,11 @@ impl<H: Host> Worker<H> {
                 return self.gone().await;
             }
         }
-        let job = self.k.job.clone().unwrap_or(kermanich_hold::plan::JobEnd { exit: None, reason: "Interrupted".into() });
+        let job = self
+            .k
+            .job
+            .clone()
+            .unwrap_or(kermanich_hold::plan::JobEnd { exit: None, reason: "Interrupted".into() });
         self.said.exit_code = job.exit;
         if job.exit != Some(0)
             && let Some(m) = self.a.containers.iter().find(|c| c.role == Role::Main)
@@ -528,3 +547,7 @@ impl Drop for Watch {
         self.1.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "copy_tests.rs"]
+mod tests;

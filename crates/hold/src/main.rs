@@ -100,7 +100,9 @@ impl Hold {
             let wait = self.sup.next().map(|t| t.saturating_sub(clock()));
             let ready = self.wait(listener, wait)?;
             let (clients, pipes) = (self.clients.len(), self.pipes.len());
-            if ready[0] && let Ok((s, _)) = listener.accept() {
+            if ready[0]
+                && let Ok((s, _)) = listener.accept()
+            {
                 s.set_nonblocking(true)?;
                 let mut c = Client { s, half: vec![] };
                 if tell(&mut c, &self.sup.status()) {

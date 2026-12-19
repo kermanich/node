@@ -18,7 +18,8 @@ use tokio::{
 pub async fn get(to: (Ipv4Addr, u16), host: &str, path: &str) -> io::Result<String> {
     let ask = async {
         let mut s = TcpStream::connect(SocketAddr::from(to)).await?;
-        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes())
+            .await?;
         let mut t = Vec::new();
         s.read_to_end(&mut t).await?;
         let t = String::from_utf8_lossy(&t).into_owned();

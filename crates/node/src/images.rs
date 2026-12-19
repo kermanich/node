@@ -187,7 +187,12 @@ impl Images {
 
     /// Removes images that no copy on this node uses, oldest first, until `enough` says so.
     /// `used` must be complete: the caller gives up when it could not read every assignment.
-    pub fn clean(&self, used: &BTreeSet<String>, min_age: Duration, enough: impl Fn() -> bool) -> io::Result<()> {
+    pub fn clean(
+        &self,
+        used: &BTreeSet<String>,
+        min_age: Duration,
+        enough: impl Fn() -> bool,
+    ) -> io::Result<()> {
         let mut all: Vec<(SystemTime, String, Option<Image>)> = Vec::new();
         for e in fs::read_dir(self.dir.join("ready"))? {
             let e = e?;

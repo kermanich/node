@@ -83,6 +83,8 @@ pub struct Node {
     revisions: Mutex<BTreeMap<Id, u64>>,
     /// Copies whose folder cannot be read. They keep running and are only reported.
     damaged: Mutex<BTreeSet<Id>>,
+    /// Assignments that could not be written down, and so were not started.
+    unwritten: Mutex<BTreeMap<Id, Assignment>>,
     counter: AtomicU64,
 }
 
@@ -114,6 +116,7 @@ impl Node {
             workers: Mutex::default(),
             revisions: Mutex::default(),
             damaged: Mutex::default(),
+            unwritten: Mutex::default(),
             counter: AtomicU64::new(0),
             s,
         }))
@@ -123,7 +126,7 @@ impl Node {
     }
     pub fn sandbox(&self, copy: &Id) -> Sandbox {
         let run = self.s.run.join("copies").join(copy.as_str());
-        Sandbox { copy: copy.to_string(), run, keep: self.keep(copy) }
+        Sandbox { node_name: self.s.name.clone(), copy: copy.to_string(), run, keep: self.keep(copy) }
     }
     /// A control group name below a container for one check or session.
     pub fn sub_group(&self) -> String {
@@ -195,9 +198,10 @@ impl Node {
         }
         let gone = fs::read_dir(self.s.data.join("gone")).into_iter().flatten().flatten();
         for e in gone {
-            let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| {
-                t.elapsed().is_ok_and(|a| a > Duration::from_secs(7 * 86_400))
-            });
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(7 * 86_400)));
             if old {
                 let _ = fs::remove_file(e.path());
             } else if let Ok(Some(s)) = read_json::<CopyState>(&e.path()) {
@@ -275,8 +279,10 @@ impl Node {
             let mut s = blank(&copy, a.revision, Phase::Waiting, self.now());
             s.reason = "DiskProblem".into();
             s.text = format!("cannot write down the assignment, so it is not started: {e}");
-            return self.out.send(FromNode::Copy(s));
+            self.unwritten.lock().unwrap().insert(copy, a);
+            return self.report(s);
         }
+        self.unwritten.lock().unwrap().remove(&copy);
         if known.is_some() {
             self.revisions.lock().unwrap().insert(copy.clone(), a.revision);
             self.tell(&copy, Msg::Assign(Arc::new(a)));
@@ -290,6 +296,7 @@ impl Node {
     }
     pub async fn stop(self: &Arc<Self>, copy: Id, reason: String) {
         log!("copy {copy}: stop, {reason}");
+        self.unwritten.lock().unwrap().remove(&copy);
         let dir = self.keep(&copy);
         if dir.exists()
             && let Err(e) = sys::blocking(move || write_file(&dir.join("stop"), b"", 0o600)).await
@@ -303,17 +310,23 @@ impl Node {
         let known = self.out.copies.lock().unwrap().get(&copy).cloned();
         let mut s = known.unwrap_or_else(|| blank(&copy, 0, Phase::Gone, self.now()));
         let slot = self.slots.lock().unwrap().used.iter().find(|u| *u.1 == copy).map(|u| *u.0);
-        match self.take_apart(&copy, slot, true).await {
-            Ok(()) => {
-                (s.phase, s.ready, s.at) = (Phase::Gone, false, self.now());
-                self.damaged.lock().unwrap().remove(&copy);
-                self.report(s.clone());
-                self.forget(&s, slot).await;
-            }
-            Err(e) => {
+        while let Err(e) = self.take_apart(&copy, slot, true).await {
+            if s.text != e {
                 (s.phase, s.reason, s.text) = (Phase::Leaving, "StillBusy".into(), e);
-                self.report(s);
+                self.report(s.clone());
             }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        (s.phase, s.ready, s.at) = (Phase::Gone, false, self.now());
+        (s.reason, s.text) = Default::default();
+        self.damaged.lock().unwrap().remove(&copy);
+        self.report(s.clone());
+        self.forget(&s, slot).await;
+    }
+    async fn try_unwritten(self: &Arc<Self>) {
+        let all: Vec<Assignment> = self.unwritten.lock().unwrap().values().cloned().collect();
+        for a in all {
+            self.assign(a).await;
         }
     }
     pub async fn volume(self: &Arc<Self>, o: VolumeOrder) {
@@ -373,7 +386,8 @@ impl Node {
         let bx = self.sandbox(&a.copy);
         let mut list = Vec::new();
         for c in &a.containers {
-            let i = self.images.ready(&c.image).ok_or(("ImageUnavailable", format!("{} has gone", c.image)))?;
+            let i =
+                self.images.ready(&c.image).ok_or(("ImageUnavailable", format!("{} has gone", c.image)))?;
             let layers = i.layers.iter().map(|l| self.images.layer(l)).collect();
             list.push((i, layers));
         }
@@ -386,7 +400,7 @@ impl Node {
             mounts.insert(v.to_string(), self.volumes.lock().unwrap().attach(v, &a.copy)?);
         }
         let extra = if a.copy == edge::copy_id() { self.edge.folders() } else { vec![] };
-        bx.build(a, slot, &list, &opened, &mounts, &self.s.name, &extra)
+        bx.build(a, slot, &list, &opened, &mounts, &extra)
     }
     /// Opens the envelope on disk and checks that it has every version that is asked for.
     fn envelope(&self, a: &Assignment) -> Result<Opened, String> {
@@ -402,7 +416,10 @@ impl Node {
                 if let EnvValue::Secret { what, key } = v
                     && find(&o, what, key).is_none()
                 {
-                    return Err(format!("secret {} version {} has no key `{key}`", what.secret, what.version));
+                    return Err(format!(
+                        "secret {} version {} has no key `{key}`",
+                        what.secret, what.version
+                    ));
                 }
             }
         }
@@ -469,11 +486,15 @@ impl Host for Node {
         let mut s = self.slots.lock().unwrap();
         let count = u16::from(LAST_SLOT - FIRST_SLOT) + 1;
         let after = u16::from(s.last.max(FIRST_SLOT - 1) - (FIRST_SLOT - 1));
-        let free = (0..count).map(|i| FIRST_SLOT + ((after + i) % count) as u8).find(|n| {
-            // A clock that went back does not block an address for longer than the rest.
-            let rests = s.freed.get(n).is_some_and(|t| now.abs_diff(*t) < REST_MS);
-            !s.used.contains_key(n) && !rests
-        })?;
+        let all = (0..count).map(|i| FIRST_SLOT + ((after + i) % count) as u8);
+        // A link without an owner belongs to a copy whose notes cannot be read. It still runs.
+        let link = |n: &u8| std::path::Path::new("/sys/class/net").join(Slot(*n).link()).exists();
+        let mut able: Vec<u8> = all.filter(|n| !s.used.contains_key(n) && !link(n)).collect();
+        // A clock that went back does not block an address for longer than the rest.
+        let rested = |n: &u8| s.freed.get(n).map_or(u64::MAX, |t| now.abs_diff(*t));
+        // Without a rested one, the one that has rested longest.
+        able.sort_by_key(|n| std::cmp::Reverse(rested(n).min(REST_MS)));
+        let free = *able.first()?;
         s.used.insert(free, copy.clone());
         s.last = free;
         Some(free)
@@ -546,7 +567,8 @@ impl Host for Node {
         let address = {
             let s = self.slots.lock().unwrap();
             let own = s.used.iter().find(|u| *u.1 == a.copy).map(|u| *u.0);
-            Slot(if a.copy == edge::copy_id() { edge::SLOT } else { own.ok_or("the copy has no address")? }).address()
+            Slot(if a.copy == edge::copy_id() { edge::SLOT } else { own.ok_or("the copy has no address")? })
+                .address()
         };
         match p {
             Probe::Running { .. } => Ok(()),
@@ -633,11 +655,12 @@ pub async fn look_after(n: Arc<Node>) {
         if let Err(e) = r.await {
             log!("network: {e}");
         }
-        n.look_at_volumes(round % 30 == 0).await;
-        if round % 6 == 0 {
+        n.look_at_volumes(round.is_multiple_of(30)).await;
+        if round.is_multiple_of(6) {
             let n = n.clone();
             sys::blocking(move || clean_images(&n)).await;
         }
+        n.try_unwritten().await;
         n.edge.look_after(&n).await;
         round += 1;
         tokio::time::sleep(Duration::from_secs(10)).await;

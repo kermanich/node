@@ -1,6 +1,8 @@
 //! Plays the core and the courier for one node: keeps what is wanted, replays it after each
 //! connection, and remembers what the node says.
-use hpke::{Deserializable, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256 as Kem};
+use hpke::{
+    Deserializable, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256 as Kem,
+};
 use kermanich_model::Id;
 use kermanich_proto::{
     Fault,
@@ -18,6 +20,8 @@ use tokio::{net::UnixListener, sync::mpsc};
 
 pub const INSTALLATION: &str = "laptop";
 
+/// Exit code and reason.
+type End = (Option<i32>, String);
 #[derive(Default)]
 pub struct Seen {
     pub copies: BTreeMap<Id, CopyState>,
@@ -28,7 +32,7 @@ pub struct Seen {
     pub hellos: u32,
     pub applied: (u64, u64),
     pub refused: BTreeMap<u64, String>,
-    pub output: BTreeMap<Id, (Vec<u8>, Option<(Option<i32>, String)>)>,
+    pub output: BTreeMap<Id, (Vec<u8>, Option<End>)>,
 }
 #[derive(Default)]
 struct Wanted {
@@ -145,9 +149,11 @@ impl Core {
             },
             Request::Envelope { copy, node } => {
                 let a = w.copies.get(&copy).ok_or_else(|| Fault::new("Unknown", "no such copy"))?;
-                let key = w.node_key.as_ref().ok_or_else(|| Fault::new("NoKey", "the node has no key yet"))?;
+                let key =
+                    w.node_key.as_ref().ok_or_else(|| Fault::new("NoKey", "the node has no key yet"))?;
                 let hide = |v: &VersionRef| {
-                    let l = w.secrets[v].iter().map(|(k, v)| (k.clone(), Hidden::new(v.clone().into_bytes())));
+                    let l =
+                        w.secrets[v].iter().map(|(k, v)| (k.clone(), Hidden::new(v.clone().into_bytes())));
                     (v.clone(), l.collect())
                 };
                 let o = Opened { values: a.secrets.iter().map(hide).collect() };
@@ -218,7 +224,13 @@ impl Core {
         self.until("the node says what it holds", 60, |s| s.holding.as_ref().map(|_| ())).await;
     }
     /// Runs a command in a copy and gives its output and exit code.
-    pub async fn exec(&self, copy: &Id, command: &[&str], input: Option<&[u8]>, terminal: bool) -> (String, Option<i32>) {
+    pub async fn exec(
+        &self,
+        copy: &Id,
+        command: &[&str],
+        input: Option<&[u8]>,
+        terminal: bool,
+    ) -> (String, Option<i32>) {
         let session = Id::fresh();
         let command = command.iter().map(|s| (*s).to_string()).collect();
         let order = SessionOrder::Exec { copy: copy.clone(), container: "main".into(), command, terminal };
@@ -232,7 +244,8 @@ impl Core {
     }
     pub async fn logs(&self, copy: &Id, container: &str, tail: u32) -> String {
         let session = Id::fresh();
-        let order = SessionOrder::Logs { copy: copy.clone(), container: container.into(), tail, follow: false };
+        let order =
+            SessionOrder::Logs { copy: copy.clone(), container: container.into(), tail, follow: false };
         self.send(ToNode::Session { session: session.clone(), order });
         self.ended(&session).await.0
     }

@@ -242,7 +242,8 @@ mod tests {
         out.clear();
         c.add(3, true, &[b'x'; LINE + 100], &mut out);
         c.add(3, true, b"\n", &mut out);
-        let got: Vec<u8> = out.split_inclusive(|b| *b == b'\n').flat_map(|l| parse(l).unwrap().text).collect();
+        let got: Vec<u8> =
+            out.split_inclusive(|b| *b == b'\n').flat_map(|l| parse(l).unwrap().text).collect();
         assert_eq!(got.len(), LINE + 101);
         out.clear();
         c.add(4, false, b"no end", &mut out);

@@ -47,6 +47,8 @@ impl Slot {
 }
 
 pub struct Sandbox {
+    /// Name of the machine, for programs that ask.
+    pub node_name: String,
     pub copy: String,
     pub run: PathBuf,
     pub keep: PathBuf,
@@ -78,7 +80,6 @@ impl Sandbox {
         images: &[(Image, Vec<PathBuf>)],
         opened: &Opened,
         volumes: &BTreeMap<String, PathBuf>,
-        node_name: &str,
         extra: &Extra,
     ) -> Result<(), (&'static str, String)> {
         let io = |e: io::Error| ("StartProblem", e.to_string());
@@ -96,9 +97,9 @@ impl Sandbox {
             slot.address(),
             a.search_domain
         );
-        let resolv =
-            format!("nameserver {}\nsearch {}\noptions ndots:1\n", net::RESOLVER, a.search_domain);
-        for (name, text) in [("hosts", hosts), ("resolv.conf", resolv), ("hostname", format!("{hostname}\n"))] {
+        let resolv = format!("nameserver {}\nsearch {}\noptions ndots:1\n", net::RESOLVER, a.search_domain);
+        for (name, text) in [("hosts", hosts), ("resolv.conf", resolv), ("hostname", format!("{hostname}\n"))]
+        {
             self.file(&self.run.join(name), text.as_bytes(), 0o444, (first, first)).map_err(io)?;
         }
         for (volume, from) in volumes {
@@ -144,7 +145,7 @@ impl Sandbox {
                 self.file(&at, bytes, 0o400, owner).map_err(io)?;
                 binds.push((at, f.path.clone(), true));
             }
-            let env = env(a, c, &image.config.env, slot, node_name, opened)?;
+            let env = env(a, c, &image.config.env, slot, &self.node_name, opened)?;
             let place = Place {
                 copy: &self.copy,
                 hostname: &hostname,
@@ -355,7 +356,8 @@ fn value<'a>(
     key: &str,
 ) -> Result<&'a [u8], (&'static str, String)> {
     find(o, what, key).map(|h| h.reveal()).ok_or_else(|| {
-        let text = format!("the envelope has no key `{key}` of secret {} version {}", what.secret, what.version);
+        let text =
+            format!("the envelope has no key `{key}` of secret {} version {}", what.secret, what.version);
         ("SecretsUnavailable", text)
     })
 }

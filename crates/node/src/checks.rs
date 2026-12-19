@@ -106,13 +106,7 @@ pub async fn watch<H: Host>(
     };
     tokio::join!(ready, stuck);
 }
-async fn one<H: Host>(
-    h: &H,
-    a: &Assignment,
-    c: &Container,
-    k: &Check,
-    begin: Instant,
-) -> Result<(), String> {
+async fn one<H: Host>(h: &H, a: &Assignment, c: &Container, k: &Check, begin: Instant) -> Result<(), String> {
     if let Probe::Running { ms } = k.probe {
         let left = Duration::from_millis(ms.into()).saturating_sub(begin.elapsed());
         sleep(left).await;
