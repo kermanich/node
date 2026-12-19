@@ -68,7 +68,7 @@ pub fn http_check(path: &str) -> Check {
 }
 /// A small web server that answers with `text`.
 pub fn web(name: &str, text: &str) -> Assignment {
-    let mut c = container("main", Role::Main, &["busybox", "httpd", "-f", "-v", "-p", "8080", "-h", "/www"]);
+    let mut c = container("main", Role::Main, &["busybox", "httpd", "-f", "-vv", "-p", "8080", "-h", "/www"]);
     c.files = vec![File { path: "/www/index.html".into(), content: FileContent::Plain(text.as_bytes().into()) }];
     c.ports = vec![Port { name: "http".into(), number: 8080, udp: false }];
     c.ready = Some(http_check("/index.html"));
@@ -168,7 +168,8 @@ impl Registry {
                 tokio::spawn(async move {
                     let mut q = Vec::new();
                     while !q.windows(4).any(|w| w == b"\r\n\r\n") {
-                        if s.read_buf(&mut q).await.unwrap_or(0) == 0 {
+                        // Somebody who speaks TLS is sent away.
+                        if s.read_buf(&mut q).await.unwrap_or(0) == 0 || q[0] == 0x16 {
                             return;
                         }
                     }

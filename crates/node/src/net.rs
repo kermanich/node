@@ -56,16 +56,18 @@ pub fn connect(slot: Slot, net_ns: &Path) -> Result<(), String> {
     let (link, address) = (slot.link(), slot.address());
     let mac = format!("02:6b:01:00:00:{:02x}", slot.0);
     let err = |e: std::io::Error| e.to_string();
-    sys::run(
-        "ip",
-        &["link", "add", &link, "type", "veth", "peer", "name", "eth0", "netns", &net_ns.to_string_lossy()],
-    )?;
+    // Both addresses are given at creation. udev replaces one that the kernel made up, at any
+    // moment later, also after we have set ours.
+    let ns = net_ns.to_string_lossy();
+    let near = ["link", "add", &link, "address", NODE_MAC, "type", "veth"];
+    let far = ["peer", "name", "eth0", "address", &mac, "netns", &ns];
+    sys::run("ip", &[near, far].concat())?;
     let conf = |k: &str| format!("net/ipv4/conf/{link}/{k}");
     sys::sysctl(&format!("net/ipv6/conf/{link}/disable_ipv6"), "1").map_err(err)?;
     // Needed for programs on the machine that call the edge proxy on `localhost`.
     sys::sysctl(&conf("route_localnet"), "1").map_err(err)?;
     batch(&format!(
-        "link set {link} address {NODE_MAC} up\n\
+        "link set {link} up\n\
          neigh replace {address} lladdr {mac} dev {link} nud permanent\n\
          route replace {address}/32 dev {link} src {NODE_ADDRESS}\n"
     ))?;
@@ -84,7 +86,7 @@ pub fn connect(slot: Slot, net_ns: &Path) -> Result<(), String> {
         }
         batch(&format!(
             "link set lo up\n\
-             link set eth0 address {mac} up\n\
+             link set eth0 up\n\
              address add {address}/32 dev eth0\n\
              neigh replace {RESOLVER} lladdr {NODE_MAC} dev eth0 nud permanent\n\
              route add {RESOLVER}/32 dev eth0 scope link src {address}\n\

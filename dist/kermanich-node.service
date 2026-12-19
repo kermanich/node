@@ -3,11 +3,13 @@ Description=kermanich node agent
 Documentation=https://github.com/kermanich/node
 After=network-online.target local-fs.target
 Wants=network-online.target
+# Never give up, however often it ends.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/bin/kermanich-node
 Restart=always
-RestartSec=1
+RestartSec=200ms
 # The agent can end at any time. Holders and copies live in a control group of their own.
 KillMode=process
 OOMScoreAdjust=-900

@@ -220,7 +220,8 @@ impl Lvm {
         self.group.as_deref().unwrap_or(LOOP_GROUP)
     }
     fn device(&self, name: &str) -> String {
-        format!("/dev/{}/{name}", self.group())
+        // The name under which the kernel lists mounts. LVM compares exactly this one.
+        format!("/dev/mapper/{}-{}", self.group().replace('-', "--"), name.replace('-', "--"))
     }
     fn prepare(&mut self) -> Result<(), String> {
         if self.checked {
@@ -266,6 +267,14 @@ impl Lvm {
         }
         Ok(())
     }
+    /// Lets the file system use the whole volume. Only while mounted, where it is safe at any time;
+    /// otherwise the next mount does it.
+    fn fill(&self, name: &str) -> Result<(), String> {
+        match sys::mounts_below(&self.at(name)).map_err(|e| e.to_string())?.is_empty() {
+            true => Ok(()),
+            false => sys::run("resize2fs", &[&self.device(name)]).map(drop),
+        }
+    }
     fn at(&self, name: &str) -> PathBuf {
         self.mounts.join(name)
     }
@@ -296,7 +305,8 @@ impl Disks for Lvm {
     }
     fn grow(&mut self, name: &str, bytes: u64, _filesystem: &str) -> Result<(), String> {
         let (size, v) = (format!("{bytes}b"), format!("{}/{name}", self.group()));
-        sys::run("lvextend", &["--resizefs", "-L", &size, &v]).map(drop)
+        sys::run("lvextend", &["-L", &size, &v])?;
+        self.fill(name)
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
         sys::run("lvrename", &[self.group(), from, to]).map(drop)
@@ -318,6 +328,7 @@ impl Disks for Lvm {
             let o = [("source", device.as_str())];
             sys::mount_new(filesystem, &at, &o, M::MOUNT_ATTR_NOSUID | M::MOUNT_ATTR_NODEV)
                 .map_err(|e| e.to_string())?;
+            self.fill(name)?;
         }
         Ok(at)
     }

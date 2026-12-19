@@ -257,7 +257,7 @@ pub async fn volumes(c: &Arc<Core>) {
     // Larger, while it is used.
     c.volume(exists(2, 128 << 20, false));
     is(VolumeIs::Ready, 2).await;
-    let (out, _) = c.exec(&b.copy, &["df", "-m", "/data"], None, false).await;
+    let (out, _) = c.exec(&b.copy, &["df", "-Pm", "/data"], None, false).await;
     let size: u64 = out.lines().last().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
     assert!(size > 100, "{out}");
     // Into the trash only when nobody uses it, and back.
@@ -365,7 +365,7 @@ pub async fn edge(c: &Arc<Core>) {
     let code = "-o /dev/null -w '%{http_code} %{redirect_url}'";
     assert_eq!(curl(&ip, "http://plain.example.test/", ""), "shop");
     assert_eq!(curl(&ip, "http://shop.example.test/x", code), "301 https://shop.example.test/x");
-    assert_eq!(curl(&ip, "https://shop.example.test/api/none", code), "404 ");
+    assert_eq!(curl(&ip, "https://shop.example.test/api/none", code), "404");
     assert!(c.logs(&b.copy, "main", 100).await.contains("/api/none"), "the rule leads to the other service");
     let ca = sh("stat -c '%a' /var/lib/kermanich-node/edge-ca.pem; ls /var/lib/kermanich-node/edge/*.key | xargs stat -c %a | sort -u");
     assert_eq!(ca, "644\n600");
@@ -375,7 +375,7 @@ pub async fn edge(c: &Arc<Core>) {
     c.edge(config(2, bad));
     c.until("refused by us", 30, |s| s.refused.get(&2).cloned()).await;
     let mut bad = good.clone();
-    bad[1].rules = vec![rule("no-slash/", &ia)];
+    bad[1].rules = vec![rule("/a//", &ia)];
     c.edge(config(3, bad));
     let why = c.until("refused by Envoy", 60, |s| s.refused.get(&3).cloned()).await;
     println!("Envoy says: {why}");
@@ -391,6 +391,6 @@ pub async fn edge(c: &Arc<Core>) {
     // No route is left: the ports are free again.
     c.edge(config(5, vec![]));
     c.until("no routes", 60, |s| (s.applied.1 == 5).then_some(())).await;
-    assert_eq!(curl(&ip, "https://shop.example.test/", code), "000 ");
+    assert_eq!(curl(&ip, "https://shop.example.test/", code), "000");
     c.forget_edge();
 }

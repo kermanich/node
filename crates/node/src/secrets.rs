@@ -51,6 +51,8 @@ impl Secrets {
         wire::call::<_, Reply>(&self.courier, &q).await.map(drop).map_err(|f| f.text)
     }
     pub async fn fetch(&self, copy: &Id) -> Result<Sealed, String> {
+        // The courier may have started after us, or from an empty disk.
+        self.register().await?;
         let q = Request::Envelope { copy: copy.clone(), node: self.node.clone() };
         match wire::call(&self.courier, &q).await {
             Ok(Reply::Envelope(s)) => Ok(s),

@@ -53,6 +53,8 @@ pub struct EdgeProxy {
 #[derive(Default)]
 struct State {
     accepted: Option<Edge>,
+    /// The one before. Its clusters stay, for requests on connections that are still open.
+    before: Option<Edge>,
     loaded: bool,
     serial: u64,
     /// Files as last written, to leave unchanged ones alone.
@@ -136,7 +138,7 @@ impl EdgeProxy {
         }
         st.serial = kermanich_hold::logs::now_ms();
         let e = st.accepted.clone().expect("just set");
-        if let Err(e) = self.write(&mut st, &e, traffic) {
+        if let Err(e) = self.write(&mut st, &e, traffic).await {
             log!("edge proxy: {e}");
         }
         if let Err(e) = set_ports(traffic, &e).await {
@@ -149,14 +151,14 @@ impl EdgeProxy {
         let mut st = self.one.lock().await;
         check(&new)?;
         st.serial = st.serial.max(kermanich_hold::logs::now_ms()) + 1;
-        self.write(&mut st, &new, &n.traffic)?;
+        let since = self.write(&mut st, &new, &n.traffic).await?;
         let version = st.serial;
         if new.hosts.is_empty() && st.accepted.is_none() {
             // Nothing to serve and nothing to take back, so no proxy is needed.
             return Ok(());
         }
         n.assign(self.assignment()).await;
-        let r = self.confirm(version).await;
+        let r = self.confirm(version, &since).await;
         let r = match r {
             Ok(()) => set_ports(&n.traffic, &new).await,
             e => e,
@@ -164,19 +166,22 @@ impl EdgeProxy {
         if let Err(why) = r {
             let back = st.accepted.clone().unwrap_or(Edge { hosts: vec![], ..new });
             st.serial += 1;
-            self.write(&mut st, &back, &n.traffic)?;
+            self.write(&mut st, &back, &n.traffic).await?;
             return Err(why);
         }
         write_json(&self.keep.join("accepted"), &new, 0o600).map_err(|e| e.to_string())?;
-        st.accepted = Some(new);
-        Ok(())
+        st.before = st.accepted.replace(new.clone());
+        // Copies may have come or gone while nobody could follow them.
+        self.write(&mut st, &new, &n.traffic).await.map(drop)
     }
     /// Takes over changed targets, and returns when Envoy uses them.
     pub async fn follow(&self, traffic: &Arc<Mutex<Traffic>>) {
-        let mut st = self.one.lock().await;
+        // A copy never waits long for a configuration that Envoy has not confirmed. Whoever holds
+        // the lock looks at the targets again at the end.
+        let Ok(mut st) = tokio::time::timeout(Duration::from_secs(3), self.one.lock()).await else { return };
         let Some(e) = st.accepted.clone() else { return };
         let before = st.files.clone();
-        if let Err(e) = self.write(&mut st, &e, traffic) {
+        if let Err(e) = self.write(&mut st, &e, traffic).await {
             return log!("edge proxy: {e}");
         }
         if st.files == before {
@@ -209,17 +214,15 @@ impl EdgeProxy {
     }
 
     /// Waits until Envoy says that it uses this version, or that it refused it.
-    async fn confirm(&self, version: u64) -> Result<(), String> {
-        let want = format!("\"{version}\"");
+    async fn confirm(&self, version: u64, since: &str) -> Result<(), String> {
         let begin = tokio::time::Instant::now();
         loop {
             if let Ok(t) = self.admin("/stats?filter=version_text").await {
-                let at = |n: &str| t.lines().find_map(|l| l.strip_prefix(n)).is_some_and(|l| l.contains(&want));
-                if at("cluster_manager.cds.version_text") && at("listener_manager.lds.version_text") {
+                if uses(&t, "cluster_manager.cds", version) && uses(&t, "listener_manager.lds", version) {
                     return Ok(());
                 }
                 if let Ok(d) = self.admin("/config_dump").await
-                    && let Some(why) = refusal(&d, version)
+                    && let Some(why) = refusal(&d, since)
                 {
                     return Err(why);
                 }
@@ -234,21 +237,26 @@ impl EdgeProxy {
     async fn admin(&self, path: &str) -> io::Result<String> {
         let ask = async {
             let mut s = UnixStream::connect(self.admin.join("admin.sock")).await?;
-            s.write_all(format!("GET {path} HTTP/1.0\r\nHost: edge\r\n\r\n").as_bytes()).await?;
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: edge\r\nConnection: close\r\n\r\n").as_bytes()).await?;
             let mut t = Vec::new();
             s.read_to_end(&mut t).await?;
-            Ok::<_, io::Error>(String::from_utf8_lossy(&t).into_owned())
+            Ok::<_, io::Error>(t)
         };
-        let t = tokio::time::timeout(Duration::from_secs(2), ask).await??;
-        Ok(t.split_once("\r\n\r\n").map(|b| b.1.to_owned()).unwrap_or_default())
+        body(&tokio::time::timeout(Duration::from_secs(2), ask).await??)
+            .ok_or_else(|| io::Error::other("the edge proxy gave no readable answer"))
     }
 
-    fn write(&self, st: &mut State, e: &Edge, traffic: &Arc<Mutex<Traffic>>) -> Result<(), String> {
+    /// Writes what changed, and gives the time just before Envoy could see the last file.
+    async fn write(&self, st: &mut State, e: &Edge, traffic: &Arc<Mutex<Traffic>>) -> Result<String, String> {
         let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut put = |name: &str, v: Value| files.insert(name.into(), serde_json::to_vec(&v).unwrap_or_default());
         put("envoy.json", bootstrap());
-        for (c, to) in clusters(e, traffic) {
-            put(&format!("{c}.json"), endpoints(&c, &to));
+        let mut all = clusters(e, traffic);
+        for old in [&st.accepted, &st.before].into_iter().flatten() {
+            all.extend(clusters(old, traffic));
+        }
+        for (c, to) in &all {
+            put(&format!("{c}.json"), endpoints(c, to));
         }
         let mut certificates = Vec::new();
         for h in &e.hosts {
@@ -257,7 +265,7 @@ impl EdgeProxy {
             files.insert(format!("{name}.key"), key);
             certificates.push(name);
         }
-        files.insert("cds.json".into(), serde_json::to_vec(&cds(e, st.serial)).unwrap_or_default());
+        files.insert("cds.json".into(), serde_json::to_vec(&cds(all.keys(), st.serial)).unwrap_or_default());
         files.insert("lds.json".into(), serde_json::to_vec(&lds(e, &certificates, st.serial)).unwrap_or_default());
         // Files that others point to come first; `cds` before `lds`, which names the clusters.
         let last = |n: &str| match n {
@@ -268,7 +276,12 @@ impl EdgeProxy {
         let mut names: Vec<&String> = files.keys().collect();
         names.sort_by_key(|n| last(n));
         let owner = Slot(SLOT).first_id() + USER;
+        let mut since = timestamp();
         for n in names {
+            if n == "lds.json" {
+                self.clusters_known(st.serial).await;
+                since = timestamp();
+            }
             if st.files.get(n) != Some(&files[n]) {
                 // Prepared elsewhere, so that Envoy only ever sees the finished file appear.
                 let tmp = self.admin.parent().unwrap_or(&self.admin).join("new");
@@ -279,8 +292,25 @@ impl EdgeProxy {
                     .map_err(|e| format!("cannot write {n}: {e}"))?;
             }
         }
+        for f in fs::read_dir(&self.config).map_err(|e| e.to_string())?.flatten() {
+            if !files.contains_key(&*f.file_name().to_string_lossy()) {
+                let _ = fs::remove_file(f.path());
+            }
+        }
         st.files = files;
-        Ok(())
+        Ok(since)
+    }
+    /// Routes come after the clusters they lead to. Short, because a proxy that does not run yet
+    /// reads both in the right order by itself.
+    async fn clusters_known(&self, version: u64) {
+        for _ in 0..50 {
+            match self.admin("/stats?filter=version_text").await {
+                Ok(t) if !uses(&t, "cluster_manager.cds", version) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                _ => return,
+            }
+        }
     }
 
     // ---- certificates ----
@@ -347,6 +377,10 @@ fn check(e: &Edge) -> Result<(), String> {
         if h.hosts.is_empty() {
             return Err(format!("{} names no host", h.route));
         }
+        // Envoy takes these, but they would never fit a request.
+        if let Some(r) = h.rules.iter().find(|r| !r.path.starts_with('/') || r.path.contains(['?', '#'])) {
+            return Err(format!("{}: `{}` is not a path", h.route, r.path));
+        }
         for n in &h.hosts {
             let plain = n.strip_prefix("*.").unwrap_or(n);
             let ok = !plain.is_empty()
@@ -374,24 +408,62 @@ fn addresses(text: &str, cluster: &str) -> BTreeSet<(Ipv4Addr, u16)> {
     let lines = text.lines().filter_map(|l| l.strip_prefix(cluster)?.strip_prefix("::"));
     lines.filter_map(|l| l.split("::").next()?.parse::<std::net::SocketAddrV4>().ok()).map(|a| (*a.ip(), a.port())).collect()
 }
-/// The reason in `/config_dump`, if this version was refused.
-fn refusal(dump: &str, version: u64) -> Option<String> {
-    fn find(v: &Value, version: &str, out: &mut Vec<String>) {
+/// Body of a complete answer with code 200, also when it came in chunks.
+fn body(answer: &[u8]) -> Option<String> {
+    let end = answer.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&answer[..end]).to_ascii_lowercase();
+    let mut rest = &answer[end + 4..];
+    if head.split(' ').nth(1) != Some("200") {
+        return None;
+    }
+    if !head.contains("transfer-encoding: chunked") {
+        return Some(String::from_utf8_lossy(rest).into_owned());
+    }
+    let mut out = Vec::new();
+    loop {
+        let n = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size = usize::from_str_radix(std::str::from_utf8(&rest[..n]).ok()?.trim(), 16).ok()?;
+        rest = &rest[n + 2..];
+        if size == 0 {
+            return Some(String::from_utf8_lossy(&out).into_owned());
+        }
+        out.extend_from_slice(rest.get(..size)?);
+        rest = rest.get(size + 2..)?;
+    }
+}
+/// Whether Envoy's statistics name this version as the one in use.
+fn uses(stats: &str, what: &str, version: u64) -> bool {
+    stats.lines().any(|l| l == format!("{what}.version_text: \"{version}\""))
+}
+/// Now, as Envoy writes it, without the `Z`. Such texts sort by time.
+fn timestamp() -> String {
+    let t = time::OffsetDateTime::now_utc();
+    let (h, m, s, ms) = t.time().as_hms_milli();
+    format!("{}T{h:02}:{m:02}:{s:02}.{ms:03}", t.date())
+}
+/// The reasons in `/config_dump` for everything that was refused since then. For files Envoy does
+/// not say which version it refused, only when.
+fn refusal(dump: &str, since: &str) -> Option<String> {
+    fn find(v: &Value, since: &str, out: &mut Vec<String>) {
         match v {
             Value::Object(m) => {
                 if let Some(e) = m.get("error_state")
-                    && e.get("version_info").and_then(Value::as_str) == Some(version)
+                    && e.get("last_update_attempt")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.trim_end_matches('Z') >= since)
                 {
                     out.extend(e.get("details").and_then(Value::as_str).map(str::to_owned));
                 }
-                m.values().for_each(|v| find(v, version, out));
+                m.values().for_each(|v| find(v, since, out));
             }
-            Value::Array(l) => l.iter().for_each(|v| find(v, version, out)),
+            Value::Array(l) => l.iter().for_each(|v| find(v, since, out)),
             _ => {}
         }
     }
     let mut out = Vec::new();
-    find(&serde_json::from_str(dump).ok()?, &version.to_string(), &mut out);
+    find(&serde_json::from_str(dump).ok()?, since, &mut out);
+    // Envoy prints the whole configuration first and the reason last.
+    out.iter_mut().for_each(|t| *t = t.split_once(": Proto constraint").map_or(t.clone(), |p| p.1.trim().to_owned()));
     (!out.is_empty()).then(|| out.join("; "))
 }
 
@@ -422,8 +494,7 @@ fn endpoints(cluster: &str, to: &BTreeSet<(Ipv4Addr, u16)>) -> Value {
         "endpoints": [{"lb_endpoints": to.iter().map(one).collect::<Vec<_>>()}],
     }]})
 }
-fn cds(e: &Edge, serial: u64) -> Value {
-    let names: BTreeSet<String> = e.hosts.iter().flat_map(|h| &h.rules).map(cluster).collect();
+fn cds<'a>(names: impl Iterator<Item = &'a String>, serial: u64) -> Value {
     let one = |c: &String| {
         json!({
             "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
@@ -432,7 +503,7 @@ fn cds(e: &Edge, serial: u64) -> Value {
             "common_lb_config": {"healthy_panic_threshold": {"value": 0}},
         })
     };
-    json!({"version_info": serial.to_string(), "resources": names.iter().map(one).collect::<Vec<_>>()})
+    json!({"version_info": serial.to_string(), "resources": names.map(one).collect::<Vec<_>>()})
 }
 fn routes(h: &EdgeHost) -> Value {
     let mut rules: Vec<&EdgeRule> = h.rules.iter().collect();
@@ -466,7 +537,8 @@ fn manager(name: &str, hosts: Vec<Value>, https: bool) -> Value {
         "common_http_protocol_options": {"idle_timeout": "300s", "headers_with_underscores_action": "REJECT_REQUEST"},
         "request_headers_timeout": "10s",
         "upgrade_configs": [{"upgrade_type": "websocket"}],
-        "route_config": {"name": name, "virtual_hosts": hosts},
+        // We keep the order ourselves. A route without its cluster answers 503 and refuses nothing.
+        "route_config": {"name": name, "virtual_hosts": hosts, "validate_clusters": false},
         "http_filters": [{"name": "router", "typed_config": {
             "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"}}],
         "codec_type": if https { "AUTO" } else { "HTTP1" },
@@ -480,7 +552,11 @@ fn lds(e: &Edge, certificates: &[String], serial: u64) -> Value {
         .map(|h| {
             let routes = match h.http {
                 HttpMode::Redirect => {
-                    json!([{"match": {"prefix": "/"}, "redirect": {"https_redirect": true, "port_redirect": e.https_port}}])
+                    let mut to = json!({"https_redirect": true});
+                    if e.https_port != 443 {
+                        to["port_redirect"] = e.https_port.into();
+                    }
+                    json!([{"match": {"prefix": "/"}, "redirect": to}])
                 }
                 _ => routes(h),
             };
@@ -553,6 +629,7 @@ mod tests {
     fn refuses_double_and_wrong_hosts() {
         assert!(check(&edge(vec![host("a", &["x.y", "*.z.y"], &["/"])])).is_ok());
         assert!(check(&edge(vec![host("a", &["x.y"], &[]), host("b", &["X.y"], &[])])).is_err());
+        assert!(check(&edge(vec![host("a", &["x.y"], &["/ok", "wrong"])])).is_err());
         for bad in ["", "*", "a..b", "a b", "*.*.b"] {
             assert!(check(&edge(vec![host("a", &[bad], &[])])).is_err(), "{bad}");
         }
@@ -574,10 +651,16 @@ mod tests {
     }
     #[test]
     fn reads_what_envoy_says() {
+        let whole = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        assert_eq!(body(whole).as_deref(), Some("abcde"));
+        assert_eq!(body(&whole[..whole.len() - 12]), None);
+        assert_eq!(body(b"HTTP/1.1 426 Upgrade\r\n\r\nx"), None);
         let t = "s-a-80::observability_name::s-a-80\ns-a-80::100.64.0.5:8080::cx_active::0\ns-a-80::100.64.0.5:8080::weight::1\n";
         assert_eq!(addresses(t, "s-a-80"), BTreeSet::from([(Ipv4Addr::new(100, 64, 0, 5), 8080)]));
-        let d = r#"{"configs":[{"dynamic_listeners":[{"name":"http","error_state":{"version_info":"7","details":"no"}}]}]}"#;
-        assert_eq!(refusal(d, 7), Some("no".into()));
-        assert_eq!(refusal(d, 8), None);
+        let d = r#"{"configs":[{"dynamic_listeners":[{"name":"http","error_state":{"last_update_attempt":"2026-12-19T19:46:04.680Z","details":"no"}}]}]}"#;
+        assert_eq!(refusal(d, "2026-12-19T19:46:04.679"), Some("no".into()));
+        assert_eq!(refusal(d, "2026-12-19T19:46:04.681"), None);
+        assert!(timestamp().as_str() > "2026-01-01T" && timestamp().len() == 23);
+        assert!(uses("a.version_text: \"12\"\n", "a", 12) && !uses("a.version_text: \"123\"\n", "a", 12));
     }
 }
