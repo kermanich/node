@@ -588,16 +588,20 @@ impl Host for Node {
                 let sub = self.sub_group();
                 let g = self.sandbox(&a.copy).group().join(&c.name).join(&sub);
                 fs::create_dir(&g).map_err(|e| format!("control group of the check: {e}"))?;
-                let _end = Group(g);
+                let end = Group(g);
                 let mut cmd: tokio::process::Command =
                     self.runtime(&a.copy).exec(&c.name, &sub, false, command).into();
                 cmd.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
                 cmd.stdout(std::process::Stdio::null()).kill_on_drop(true);
-                match tokio::time::timeout(limit, cmd.status()).await {
+                let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+                match tokio::time::timeout(limit, child.wait()).await {
                     Ok(Ok(s)) if s.success() => Ok(()),
                     Ok(Ok(s)) => Err(format!("the command ended with code {}", s.code().unwrap_or(-1))),
                     Ok(Err(e)) => Err(e.to_string()),
-                    Err(_) => Err(format!("the command did not end in {} ms", limit.as_millis())),
+                    Err(_) => {
+                        end.close().await;
+                        Err(format!("the command did not end in {} ms", limit.as_millis()))
+                    }
                 }
             }
         }
@@ -635,6 +639,13 @@ impl Host for Node {
 }
 /// Control group of one command. Whatever the command left behind is killed with it.
 pub struct Group(pub PathBuf);
+impl Group {
+    /// The gentle way, as long as the runtime that started the command still lives.
+    pub async fn close(&self) {
+        let g = self.0.clone();
+        sys::blocking(move || cgroup::kill_children(&g)).await;
+    }
+}
 impl Drop for Group {
     fn drop(&mut self) {
         cgroup::kill(&self.0);

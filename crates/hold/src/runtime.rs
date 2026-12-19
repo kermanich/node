@@ -108,6 +108,31 @@ pub mod cgroup {
     pub fn kill(dir: &Path) {
         let _ = fs::write(dir.join("cgroup.kill"), "1");
     }
+    /// Ends a command from its last children up, while their parents still live and collect them. If all
+    /// are killed at once, the children fall to process 1 of the container. Postgres is such a process
+    /// 1: a child that it does not know and that died from a signal makes it restart the database.
+    /// Something that nobody collects within half a second is left to `kill`.
+    pub fn kill_children(dir: &Path) {
+        for _ in 0..50 {
+            let all = fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
+            let pids: Vec<i32> = all.lines().filter_map(|l| l.parse().ok()).collect();
+            let mut under = Vec::new();
+            for p in &pids {
+                let c = fs::read_to_string(format!("/proc/{p}/task/{p}/children")).unwrap_or_default();
+                under.extend(c.split_whitespace().filter_map(|c| c.parse::<i32>().ok()).map(|c| (*p, c)));
+            }
+            if under.is_empty() {
+                return;
+            }
+            for (_, c) in under.iter().filter(|(_, c)| pids.contains(c) && !under.iter().any(|(p, _)| p == c))
+            {
+                if let Some(c) = rustix::process::Pid::from_raw(*c) {
+                    let _ = rustix::process::kill_process(c, rustix::process::Signal::KILL);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     /// Removes an empty group with everything below it.
     pub fn remove(dir: &Path) -> io::Result<()> {
         let Ok(below) = fs::read_dir(dir) else { return Ok(()) };

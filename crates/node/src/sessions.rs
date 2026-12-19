@@ -26,6 +26,7 @@ use tokio::{
 };
 
 const LIMIT: Duration = Duration::from_secs(12 * 3600);
+const OVER: &str = "the time limit of 12 hours is over";
 const MOST: usize = 100;
 /// Orders that wait because the program takes no input. One more ends the session.
 const QUEUE: usize = 1024;
@@ -104,10 +105,10 @@ pub fn order(n: &Arc<Node>, session: Id, o: SessionOrder) {
                 _ => Err("this session does not exist".into()),
             }
         };
-        let (exit_code, why) = match timeout(LIMIT, work).await {
+        let (exit_code, why) = match timeout(LIMIT + Duration::from_secs(5), work).await {
             Ok(Ok(e)) => e,
             Ok(Err(why)) => (None, why),
-            Err(_) => (None, "the time limit of 12 hours is over".into()),
+            Err(_) => (None, OVER.into()),
         };
         n.sessions.0.lock().unwrap().remove(&session);
         n.out.send(event(&session, SessionEvent::Ended { exit_code, why }));
@@ -299,7 +300,11 @@ async fn exec(
     let r = tokio::select! {
         s = work => s.map(|s| (s.code(), String::new())),
         () = feed => Ok((None, "closed".into())),
+        () = sleep(LIMIT) => Err(OVER.into()),
     };
+    group.close().await;
     drop(group);
+    // The runtime collects the command itself.
+    let _ = timeout(Duration::from_millis(500), child.wait()).await;
     r
 }
