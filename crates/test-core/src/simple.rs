@@ -457,3 +457,89 @@ pub async fn edge(c: &Arc<Core>) {
     assert_eq!(curl(&ip, "https://shop.example.test/", code), "000");
     c.forget_edge();
 }
+
+/// A person at a terminal: types, changes the window, stops reading, and leaves.
+pub async fn sessions(c: &Arc<Core>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let a = web("shop", "shop");
+    c.assign(&a);
+    c.ready(&a.copy).await;
+    let open = |command: &[&str]| {
+        let session = Id::fresh();
+        let command = command.iter().map(|s| (*s).to_string()).collect();
+        let (copy, container) = (a.copy.clone(), "main".to_string());
+        let size = Some(Size { rows: 31, cols: 97 });
+        c.session(&session, SessionOrder::Exec { copy, container, command, terminal: true, size });
+        session
+    };
+    let says = async |s: &Id, what: &str| {
+        c.until(what, 20, |x| {
+            let out = String::from_utf8_lossy(&x.output.get(s)?.0).into_owned();
+            out.contains(what).then_some(out)
+        })
+        .await
+    };
+    let s = open(&["sh"]);
+    c.session(&s, SessionOrder::Input(b"stty size\r".to_vec()));
+    says(&s, "31 97").await;
+    c.session(&s, SessionOrder::Size(Size { rows: 12, cols: 44 }));
+    sleep(Duration::from_millis(300)).await;
+    c.session(&s, SessionOrder::Input(b"stty size\r".to_vec()));
+    says(&s, "12 44").await;
+    // Ctrl-C reaches the program, and the shell goes on.
+    c.session(&s, SessionOrder::Input(b"sleep 1000\r".to_vec()));
+    sleep(Duration::from_millis(500)).await;
+    c.session(&s, SessionOrder::Input(b"\x03".to_vec()));
+    c.session(&s, SessionOrder::Input(b"echo still-$((40 + 2))\r".to_vec()));
+    says(&s, "still-42").await;
+    // Somebody who leaves takes everything along that they started.
+    c.session(&s, SessionOrder::Input(b"sleep 4321 & sleep 4321\r".to_vec()));
+    let count = || sh("pgrep -fc '^sleep 4321'");
+    for _ in 0..50 {
+        if count() == "2" {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(count(), "2");
+    c.session(&s, SessionOrder::Close);
+    for _ in 0..100 {
+        if count() == "0" {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(count(), "0", "nothing stays behind");
+
+    // A program that writes without end to somebody who does not read.
+    c.slow.store(true, Relaxed);
+    let y = open(&["yes"]);
+    sleep(Duration::from_secs(3)).await;
+    let got = c.seen.lock().unwrap().output[&y].0.len() as u64;
+    assert!(got > 0 && got <= WINDOW, "{got} bytes were sent to somebody who does not read");
+    // Meanwhile the node still hears its orders.
+    let b = web("other", "x");
+    c.assign(&b);
+    c.ready(&b.copy).await;
+    c.session(&y, SessionOrder::Close);
+    c.slow.store(false, Relaxed);
+
+    // One that takes no input does not hold up anything either.
+    let d = open(&["sleep", "1000"]);
+    for _ in 0..40 {
+        c.session(&d, SessionOrder::Input(vec![b'x'; 16 << 10]));
+    }
+    let (out, _) = c.exec(&a.copy, &["echo", "fine"], None, false).await;
+    assert_eq!(out, "fine\n");
+    c.session(&d, SessionOrder::Close);
+
+    // What it costs, from the control groups.
+    let p = c
+        .until("usage of the copy", 30, |x| {
+            x.pulse.clone().filter(|p| p.copies.iter().any(|u| u.copy == a.copy))
+        })
+        .await;
+    let u = p.copies.iter().find(|u| u.copy == a.copy).unwrap();
+    assert!(u.memory > 10_000 && u.memory < 200 << 20 && u.cpu_usec > 0, "{u:?}");
+    assert!(p.cpu_usec > 1_000_000 && p.memory_free > 0);
+}

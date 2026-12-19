@@ -54,6 +54,7 @@ async fn main() {
         "volumes" => simple::volumes(&c).await,
         "secrets" => simple::secrets(&c).await,
         "edge" => simple::edge(&c).await,
+        "sessions" => simple::sessions(&c).await,
         "containment" => hard::containment(&c).await,
         "hostile" => hard::hostile(&c).await,
         "thirty" => hard::thirty(&c).await,

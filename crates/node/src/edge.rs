@@ -236,6 +236,14 @@ impl EdgeProxy {
         }
     }
 
+    /// What the proxy has counted for each address. `None` while it serves nothing.
+    pub async fn counters(&self) -> Option<String> {
+        if self.revision() == 0 {
+            return None;
+        }
+        self.admin("/clusters").await.ok()
+    }
+
     /// Waits until Envoy says that it uses this version, or that it refused it.
     async fn confirm(&self, version: u64, since: &str) -> Result<(), String> {
         let begin = tokio::time::Instant::now();

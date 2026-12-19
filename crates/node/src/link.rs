@@ -1,9 +1,9 @@
 //! The connection to the core. We dial, say what we hold, and take orders. Nothing here is needed
 //! for what already runs.
-use crate::{log, net, node::Node, sessions, sys};
+use crate::{log, net, node::Node, sessions, sys, usage};
 use kermanich_proto::{node::*, wire::Link};
 use std::{fs, sync::Arc, time::Duration};
-use tokio::{net::UnixStream, sync::mpsc, time::interval};
+use tokio::{net::UnixStream, sync::mpsc};
 
 /// Orders that are carried out one after the other, each kind in a queue of its own: the first
 /// start of the proxy may take minutes, and the rules must not wait for it.
@@ -73,16 +73,10 @@ async fn talk(n: &Arc<Node>, s: UnixStream) -> Result<(), String> {
         (to, Abort(tokio::spawn(in_order(n.clone(), orders)).abort_handle()))
     };
     let (rules, proxy) = (queue(), queue());
-    let mut pulse = interval(Duration::from_secs(5));
+    let _pulse = Abort(tokio::spawn(usage::keep_telling(n.clone())).abort_handle());
     loop {
         tokio::select! {
             Some(m) = from.recv() => link.out.send(m).await.map_err(closed)?,
-            _ = pulse.tick() => {
-                let (disk_free, disk_size) = sys::disk(&n.s.data);
-                let (memory_free, clock) = (sys::meminfo("MemAvailable"), kermanich_hold::logs::now_ms());
-                let p = Pulse { memory_free, disk_free, disk_size, clock };
-                link.out.send(FromNode::Pulse(p)).await.map_err(closed)?;
-            }
             m = link.inn.recv() => match m {
                 None => return Ok(()),
                 Some(m) => order(n, m, &rules.0, &proxy.0).await?,
@@ -123,7 +117,7 @@ async fn order(n: &Arc<Node>, m: ToNode, rules: &Queue, proxy: &Queue) -> Result
         }
         ToNode::Services(s) => drop(rules.send(Lane::Services(s))),
         ToNode::Edge(e) => drop(proxy.send(Lane::Edge(e))),
-        ToNode::Session { session, order } => sessions::order(n, session, order).await,
+        ToNode::Session { session, order } => sessions::order(n, session, order),
         ToNode::Refused { why } => return Err(format!("the core refused this node: {why}")),
         ToNode::Keep { .. } | ToNode::AllSent { .. } => {}
     }

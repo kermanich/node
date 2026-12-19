@@ -17,6 +17,7 @@ mod settings;
 mod sys;
 mod traffic;
 mod unpack;
+mod usage;
 mod volumes;
 
 use std::{path::Path, time::Duration};

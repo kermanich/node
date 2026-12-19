@@ -13,20 +13,48 @@ use std::{
     io::Write,
     os::fd::OwnedFd,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
     time::{sleep, timeout},
 };
 
-const LIMIT: Duration = Duration::from_secs(3600);
+const LIMIT: Duration = Duration::from_secs(12 * 3600);
 const MOST: usize = 100;
+/// Orders that wait because the program takes no input. One more ends the session.
+const QUEUE: usize = 1024;
 
 #[derive(Default)]
-pub struct Sessions(Mutex<HashMap<Id, mpsc::Sender<SessionOrder>>>);
+pub struct Sessions(Mutex<HashMap<Id, Known>>);
+struct Known {
+    to: mpsc::Sender<SessionOrder>,
+    room: Arc<Room>,
+}
+/// How much output may still be sent before the caller confirms some.
+struct Room {
+    free: Semaphore,
+    waiting: AtomicUsize,
+}
+impl Room {
+    async fn take(&self, bytes: usize) {
+        let bytes = cost(bytes);
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        if let Ok(p) = self.free.acquire_many(bytes as u32).await {
+            p.forget();
+        }
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+    fn give(&self, cost: u64) {
+        let full = (WINDOW as usize).saturating_sub(self.free.available_permits());
+        self.free.add_permits((cost as usize).min(full));
+    }
+}
 
 type Ended = (Option<i32>, String);
 
@@ -36,35 +64,42 @@ impl Sessions {
         self.0.lock().unwrap().clear();
     }
 }
-pub async fn order(n: &Arc<Node>, session: Id, o: SessionOrder) {
-    let known = n.sessions.0.lock().unwrap().get(&session).cloned();
-    if let Some(s) = known {
-        if matches!(o, SessionOrder::Close) {
-            n.sessions.0.lock().unwrap().remove(&session);
-        } else {
-            let _ = timeout(Duration::from_secs(5), s.send(o)).await;
-        }
-        return;
-    }
-    let (to, from) = mpsc::channel(64);
+/// Never waits: the same task also hears orders to start and stop copies.
+pub fn order(n: &Arc<Node>, session: Id, o: SessionOrder) {
+    let room = Arc::new(Room { free: Semaphore::new(WINDOW as usize), waiting: AtomicUsize::new(0) });
+    let (to, from) = mpsc::channel(QUEUE);
     {
         let mut all = n.sessions.0.lock().unwrap();
+        if let Some(s) = all.get(&session) {
+            // Past the queue: the program may wait for this before it takes more input.
+            if let SessionOrder::Taken(cost) = o {
+                return s.room.give(cost);
+            }
+            if matches!(o, SessionOrder::Close) || s.to.try_send(o).is_err() {
+                all.remove(&session);
+            }
+            return;
+        }
+        if !matches!(o, SessionOrder::Logs { .. } | SessionOrder::Exec { .. }) {
+            return; // Too late: it ended already.
+        }
         if all.len() >= MOST {
             let why = "too many sessions are open on this node".into();
             return n.out.send(event(&session, SessionEvent::Ended { exit_code: None, why }));
         }
-        all.insert(session.clone(), to);
+        all.insert(session.clone(), Known { to, room: room.clone() });
     }
     let n = n.clone();
     tokio::spawn(async move {
         let work = async {
             match o {
                 SessionOrder::Logs { copy, container, tail, follow } => {
-                    show_logs(&n, &session, &copy, &container, tail as usize, follow, from).await
+                    show_logs(&n, &session, &copy, &container, tail as usize, follow, &room, from).await
                 }
-                SessionOrder::Exec { copy, container, command, terminal } => {
+                SessionOrder::Exec { copy, container, command, terminal, size } => {
                     audit(&n, &session, &copy, &container, &command);
-                    exec(&n, &session, &copy, &container, &command, terminal, from).await
+                    let size = terminal.then(|| size.unwrap_or(Size { rows: 24, cols: 80 }));
+                    exec(&n, &session, &copy, &container, &command, size, &room, from).await
                 }
                 _ => Err("this session does not exist".into()),
             }
@@ -72,7 +107,7 @@ pub async fn order(n: &Arc<Node>, session: Id, o: SessionOrder) {
         let (exit_code, why) = match timeout(LIMIT, work).await {
             Ok(Ok(e)) => e,
             Ok(Err(why)) => (None, why),
-            Err(_) => (None, "the time limit of 1 hour is over".into()),
+            Err(_) => (None, "the time limit of 12 hours is over".into()),
         };
         n.sessions.0.lock().unwrap().remove(&session);
         n.out.send(event(&session, SessionEvent::Ended { exit_code, why }));
@@ -90,6 +125,7 @@ fn audit(n: &Node, session: &Id, copy: &Id, container: &str, command: &[String])
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn show_logs(
     n: &Arc<Node>,
     session: &Id,
@@ -97,6 +133,7 @@ async fn show_logs(
     container: &str,
     tail: usize,
     follow: bool,
+    room: &Room,
     mut from: mpsc::Receiver<SessionOrder>,
 ) -> Result<Ended, String> {
     let dir = n.keep(copy).join("logs");
@@ -104,57 +141,72 @@ async fn show_logs(
         return Err(format!("there are no logs of copy {copy}"));
     }
     let err = |e: std::io::Error| e.to_string();
-    let say =
-        |l: logs::Line| n.out.send(event(session, SessionEvent::Output { error: l.error, bytes: l.text }));
-    let (old, mut r) = logs::Reader::tail(&dir, container, tail).map_err(err)?;
-    old.into_iter().for_each(say);
-    while follow && dir.is_dir() {
-        let mut quiet = true;
-        for _ in 0..1000 {
-            match r.next_line().map_err(err)? {
-                Some(l) => {
-                    say(l);
-                    quiet = false;
+    let say = async |l: logs::Line| {
+        room.take(l.text.len()).await;
+        n.out.send(event(session, SessionEvent::Output { error: l.error, bytes: l.text, at: l.at }));
+    };
+    let show = async {
+        let (old, mut r) = logs::Reader::tail(&dir, container, tail).map_err(err)?;
+        for l in old {
+            say(l).await;
+        }
+        while follow && dir.is_dir() {
+            let mut quiet = true;
+            for _ in 0..1000 {
+                match r.next_line().map_err(err)? {
+                    Some(l) => {
+                        say(l).await;
+                        quiet = false;
+                    }
+                    None => break,
                 }
-                None => break,
             }
+            sleep(Duration::from_millis(if quiet { 200 } else { 1 })).await;
         }
-        tokio::select! {
-            o = from.recv() => if o.is_none() { break },
-            () = sleep(Duration::from_millis(if quiet { 200 } else { 1 })) => {}
-        }
+        Ok((Some(0), String::new()))
+    };
+    let left = async { while from.recv().await.is_some() {} };
+    tokio::select! {
+        r = show => r,
+        () = left => Ok((None, "closed".into())),
     }
-    Ok((Some(0), String::new()))
 }
 
 /// A pair of terminal ends: ours, and the one for the program.
-fn terminal() -> std::io::Result<(OwnedFd, OwnedFd)> {
+fn terminal(size: Size) -> std::io::Result<(OwnedFd, OwnedFd)> {
     use rustix::{
         fs::{Mode, OFlags},
         pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
-        termios::{Winsize, tcsetwinsize},
     };
     let ours = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
     grantpt(&ours)?;
     unlockpt(&ours)?;
-    tcsetwinsize(&ours, Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 })?;
+    resize(&ours, size)?;
     let name = ptsname(&ours, Vec::new())?;
     let theirs = rustix::fs::open(name, OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())?;
     Ok((ours, theirs))
 }
-async fn pass(n: &Arc<Node>, session: &Id, error: bool, mut r: impl AsyncRead + Unpin) {
+fn resize(ours: &impl std::os::fd::AsFd, s: Size) -> std::io::Result<()> {
+    use rustix::termios::{Winsize, tcsetwinsize};
+    let (ws_row, ws_col) = (s.rows.clamp(1, 1000), s.cols.clamp(1, 1000));
+    Ok(tcsetwinsize(ours, Winsize { ws_row, ws_col, ws_xpixel: 0, ws_ypixel: 0 })?)
+}
+async fn pass(n: &Arc<Node>, session: &Id, error: bool, mut r: impl AsyncRead + Unpin, room: &Room) {
     let mut b = vec![0u8; 16 << 10];
     while let Ok(k @ 1..) = r.read(&mut b).await {
-        n.out.send(event(session, SessionEvent::Output { error, bytes: b[..k].to_vec() }));
+        room.take(k).await;
+        n.out.send(event(session, SessionEvent::Output { error, bytes: b[..k].to_vec(), at: 0 }));
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn exec(
     n: &Arc<Node>,
     session: &Id,
     copy: &Id,
     container: &str,
     command: &[String],
-    with_terminal: bool,
+    size: Option<Size>,
+    room: &Room,
     mut from: mpsc::Receiver<SessionOrder>,
 ) -> Result<Ended, String> {
     let sub = n.sub_group();
@@ -166,7 +218,7 @@ async fn exec(
     fs::create_dir(&group).map_err(|e| format!("control group of the session: {e}"))?;
     let group = Group(group);
     let mut cmd: tokio::process::Command =
-        n.runtime(copy).exec(container, &sub, with_terminal, command).into();
+        n.runtime(copy).exec(container, &sub, size.is_some(), command).into();
     cmd.kill_on_drop(true);
     let err = |e: std::io::Error| e.to_string();
     let (mut child, mut input, out, errors): (
@@ -175,13 +227,15 @@ async fn exec(
         Box<dyn AsyncRead + Send + Unpin>,
         _,
     );
-    if with_terminal {
-        let (ours, theirs) = terminal().map_err(err)?;
+    let mut screen = None;
+    if let Some(size) = size {
+        let (ours, theirs) = terminal(size).map_err(err)?;
         cmd.stdin(theirs.try_clone().map_err(err)?).stdout(theirs.try_clone().map_err(err)?).stderr(theirs);
         child = cmd.spawn().map_err(err)?;
         // Keeps no copy of the program's end, so that its end is seen.
         drop(cmd);
         let ours = fs::File::from(ours);
+        screen = Some(ours.try_clone().map_err(err)?);
         input = Some(Box::new(tokio::fs::File::from_std(ours.try_clone().map_err(err)?)));
         out = Box::new(tokio::fs::File::from_std(ours));
         errors = None;
@@ -192,18 +246,30 @@ async fn exec(
         out = Box::new(child.stdout.take().ok_or("no output")?);
         errors = child.stderr.take();
     }
+    let runtime = child.id().and_then(|p| rustix::process::Pid::from_raw(p as i32));
     let feed = async {
         while let Some(o) = from.recv().await {
             match (o, &mut input) {
-                (SessionOrder::Input(b), Some(i)) => {
-                    let _ = i.write_all(&b).await;
-                    let _ = i.flush().await;
+                (SessionOrder::Input(b), i) => {
+                    if let Some(i) = i {
+                        let _ = i.write_all(&b).await;
+                        let _ = i.flush().await;
+                    }
+                    n.out.send(event(session, SessionEvent::Taken(cost(b.len()))));
                 }
-                (SessionOrder::EndOfInput, i) if !with_terminal => *i = None,
+                (SessionOrder::EndOfInput, i) if screen.is_none() => *i = None,
                 // On a terminal the end of input is a character.
                 (SessionOrder::EndOfInput, Some(i)) => {
                     let _ = i.write_all(b"\x04").await;
                     let _ = i.flush().await;
+                }
+                (SessionOrder::Size(size), _) => {
+                    if let (Some(s), Some(pid)) = (&screen, runtime) {
+                        // The runtime passes the size on to the terminal inside. It has no controlling
+                        // terminal, so the kernel does not tell it.
+                        let _ = resize(s, size);
+                        let _ = rustix::process::kill_process(pid, rustix::process::Signal::WINCH);
+                    }
                 }
                 _ => {}
             }
@@ -211,17 +277,19 @@ async fn exec(
     };
     let work = async {
         let both = async {
-            tokio::join!(pass(n, session, false, out), async {
+            tokio::join!(pass(n, session, false, out, room), async {
                 if let Some(e) = errors {
-                    pass(n, session, true, e).await;
+                    pass(n, session, true, e, room).await;
                 }
             });
         };
         tokio::pin!(both);
         let s = tokio::select! {
             s = child.wait() => {
-                // The rest of the output, unless something in the background holds it open.
-                let _ = timeout(Duration::from_millis(500), &mut both).await;
+                // The rest of the output, unless something in the background holds it open. A slow
+                // reader is no reason to cut it off.
+                while timeout(Duration::from_millis(500), &mut both).await.is_err()
+                    && room.waiting.load(Ordering::Relaxed) > 0 {}
                 s
             }
             () = &mut both => child.wait().await,

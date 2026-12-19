@@ -32,7 +32,9 @@ pub struct Seen {
     pub hellos: u32,
     pub applied: (u64, u64),
     pub refused: BTreeMap<u64, String>,
-    pub output: BTreeMap<Id, (Vec<u8>, Option<End>)>,
+    /// Output, how it ended, and bytes of input that the program took.
+    pub output: BTreeMap<Id, (Vec<u8>, Option<End>, u64)>,
+    pub pulse: Option<Pulse>,
 }
 #[derive(Default)]
 struct Wanted {
@@ -43,15 +45,18 @@ struct Wanted {
     node_key: Option<Vec<u8>>,
     secrets: BTreeMap<VersionRef, Vec<(String, String)>>,
 }
+#[derive(Default)]
 pub struct Core {
     pub seen: Mutex<Seen>,
     wanted: Mutex<Wanted>,
     out: Mutex<Option<mpsc::UnboundedSender<ToNode>>>,
+    /// Confirms no output, like somebody who does not read.
+    pub slow: std::sync::atomic::AtomicBool,
 }
 
 impl Core {
     pub async fn start() -> Arc<Core> {
-        let c = Arc::new(Core { seen: Mutex::default(), wanted: Mutex::default(), out: Mutex::default() });
+        let c = Arc::new(Core::default());
         let run = Path::new("/run/kermanich");
         std::fs::create_dir_all(run).unwrap();
         let listen = |n: &str| {
@@ -125,13 +130,21 @@ impl Core {
                 s.copies.insert(c.copy.clone(), c);
             }
             FromNode::Volume(v) => drop(s.volumes.insert(v.volume.clone(), v)),
-            FromNode::Pulse(_) => {}
+            FromNode::Pulse(p) => s.pulse = Some(p),
             FromNode::Applied { services, edge } => s.applied = (services, edge),
             FromNode::EdgeRefused { revision, why } => drop(s.refused.insert(revision, why)),
             FromNode::Session { session, event } => {
-                let o = s.output.entry(session).or_default();
+                let o = s.output.entry(session.clone()).or_default();
                 match event {
-                    SessionEvent::Output { bytes, .. } => o.0.extend(bytes),
+                    SessionEvent::Output { bytes, .. } => {
+                        // A caller who reads nothing for a while is played by `slow`.
+                        if !self.slow.load(std::sync::atomic::Ordering::Relaxed) {
+                            let order = SessionOrder::Taken(cost(bytes.len()));
+                            self.send(ToNode::Session { session: session.clone(), order });
+                        }
+                        o.0.extend(bytes)
+                    }
+                    SessionEvent::Taken(n) => o.2 += n,
                     SessionEvent::Ended { exit_code, why } => o.1 = Some((exit_code, why)),
                 }
             }
@@ -236,7 +249,13 @@ impl Core {
     ) -> (String, Option<i32>) {
         let session = Id::fresh();
         let command = command.iter().map(|s| (*s).to_string()).collect();
-        let order = SessionOrder::Exec { copy: copy.clone(), container: "main".into(), command, terminal };
+        let order = SessionOrder::Exec {
+            copy: copy.clone(),
+            container: "main".into(),
+            command,
+            terminal,
+            size: None,
+        };
         self.send(ToNode::Session { session: session.clone(), order });
         if let Some(i) = input {
             for order in [SessionOrder::Input(i.to_vec()), SessionOrder::EndOfInput] {
@@ -244,6 +263,9 @@ impl Core {
             }
         }
         self.ended(&session).await
+    }
+    pub fn session(&self, session: &Id, order: SessionOrder) {
+        self.send(ToNode::Session { session: session.clone(), order });
     }
     pub async fn logs(&self, copy: &Id, container: &str, tail: u32) -> String {
         let session = Id::fresh();
@@ -254,7 +276,7 @@ impl Core {
     }
     async fn ended(&self, session: &Id) -> (String, Option<i32>) {
         self.until("the session ends", 60, |s| {
-            let (out, end) = s.output.get(session)?;
+            let (out, end, _) = s.output.get(session)?;
             let (code, why) = end.clone()?;
             Some((format!("{}{why}", String::from_utf8_lossy(out)), code))
         })
