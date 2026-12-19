@@ -455,7 +455,7 @@ pub fn blank(copy: &Id, revision: u64, phase: Phase, at: u64) -> CopyState {
 }
 
 /// Connects to a holder. `None` when there is none.
-async fn connect(socket: PathBuf) -> Option<Held> {
+pub async fn connect(socket: PathBuf) -> Option<Held> {
     let (r, mut w) = UnixStream::connect(socket).await.ok()?.into_split();
     let (orders, mut from) = mpsc::channel::<Order>(16);
     let (to, status) = mpsc::channel::<Status>(16);

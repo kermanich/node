@@ -22,7 +22,8 @@ tests/install.sh target/release     # as root: programs, systemd unit, example s
 | File | What |
 |---|---|
 | `/usr/local/bin/kermanich-node`, `kermanich-hold` | both must be in the same folder |
-| `/etc/systemd/system/kermanich-node.service` | from [`dist/`](dist/kermanich-node.service) |
+| `/etc/systemd/system/kermanich-node.service` | the agent, from [`dist/`](dist/kermanich-node.service) |
+| `/etc/systemd/system/kermanich-copies.service` | stops all copies in order when the machine goes down, from [`dist/`](dist/kermanich-copies.service). Enable both |
 | `/etc/kermanich/installation.yaml` | names the installation and this node. Must exist |
 | `/etc/kermanich/node.yaml` | optional: `volumeGroup`, `plainHttpRegistries`, `envoyImage` |
 | `/run/kermanich/node.sock`, `courier.sock` | made by the core and the courier. The agent connects to them |

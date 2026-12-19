@@ -4,6 +4,7 @@ mod checks;
 mod copy;
 mod dns;
 mod edge;
+mod halt;
 mod images;
 mod link;
 mod net;
@@ -26,11 +27,16 @@ fn main() {
         [] => agent(),
         ["unpack", target, digest] => unpack::process(Path::new(target), digest).map_err(|e| e.to_string()),
         ["namespaces"] => sys::namespaces_process().map_err(|e| e.to_string()),
+        ["halt"] => settings::Settings::load().and_then(|s| {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            rt.map_err(|e| e.to_string())?.block_on(halt::halt(&s));
+            Ok(())
+        }),
         ["--version"] => {
             println!("kermanich-node {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => Err("usage: kermanich-node".into()),
+        _ => Err("usage: kermanich-node [halt]".into()),
     };
     if let Err(e) = r {
         eprintln!("{e}");

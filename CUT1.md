@@ -9,6 +9,7 @@ Compared with [`spec1.md`](spec1.md).
 | LUKS for volumes | volumes are not encrypted |
 | `port-forward` | – |
 | Registry credentials | only public images, or a registry without login |
+| Closed by default | every copy can reach every other one, and the ports that the machine itself opens. Policy comes in build 4 |
 | Limit on scratch space on disk | `bytes` counts only for scratch space in memory. A copy can fill the disk |
 | Removing `low` copies, then large ones, when the disk is full | only unused images are removed. Running copies go on, new ones wait |
 | Size of a terminal in `exec` | fixed at 24 × 80 |

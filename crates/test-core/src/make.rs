@@ -133,6 +133,8 @@ pub fn raw_entry(b: &mut tar::Builder<Vec<u8>>, name: &str, kind: tar::EntryType
 #[derive(Default)]
 pub struct Registry {
     blobs: BTreeMap<String, Vec<u8>>,
+    /// Blobs that are elsewhere: digest and URL before the digest.
+    pub away: BTreeMap<String, String>,
 }
 impl Registry {
     fn put(&mut self, b: Vec<u8>) -> (String, usize) {
@@ -188,6 +190,13 @@ impl Registry {
                         None if path == "/v2/" => ("200 OK", &b"{}"[..]),
                         None => ("404 Not Found", &b"{}"[..]),
                     };
+                    if let Some((d, to)) = me.away.iter().find(|a| path.ends_with(a.0.as_str())) {
+                        let h = format!(
+                            "HTTP/1.1 307 Away\r\nLocation: {to}{d}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = s.write_all(h.as_bytes()).await;
+                        return;
+                    }
                     let h = format!(
                         "HTTP/1.1 {code}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         b.len()

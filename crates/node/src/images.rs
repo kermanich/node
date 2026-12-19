@@ -76,6 +76,51 @@ fn platform(l: &[ImageIndexEntry]) -> Option<String> {
     l.iter().find(fits).map(|e| e.digest.clone())
 }
 
+/// Whether a request may go there: with TLS anywhere, without it only to hosts in the settings.
+fn allowed(url: &reqwest::Url, plain_http: &[String]) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let port = url.port_or_known_default().unwrap_or(0);
+    let listed = |p: &String| *p == format!("{host}:{port}") || p == host && port == 80;
+    url.scheme() == "https" || url.scheme() == "http" && plain_http.iter().any(listed)
+}
+/// Like the transport of `oci-client` (0.20.0, `src/transport.rs`), but a registry cannot send us
+/// to a place without TLS, neither for a layer nor for a login.
+fn transport(plain_http: &[String], config: ClientConfig) -> Result<Client, reqwest::Error> {
+    use oci_client::transport::{Body, EffectiveUrl, NoRedirect, Request};
+    use reqwest::redirect::Policy;
+    let client = |p: Policy| {
+        let b = reqwest::Client::builder().user_agent("kermanich-node").redirect(p);
+        b.connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(60)).build()
+    };
+    let no = "it is not HTTPS, and the host is not in `plainHttpRegistries`";
+    let plain: std::sync::Arc<[String]> = plain_http.into();
+    let list = plain.clone();
+    let follow = client(Policy::custom(move |a| match allowed(a.url(), &list) {
+        false => a.error(no),
+        true if a.previous().len() > 5 => a.error("too many redirects"),
+        true => a.follow(),
+    }))?;
+    let stay = client(Policy::none())?;
+    let send = move |r: Request| {
+        let c = if r.extensions().get::<NoRedirect>().is_some() { &stay } else { &follow }.clone();
+        let plain = plain.clone();
+        async move {
+            let r = reqwest::Request::try_from(r)?;
+            if !allowed(r.url(), &plain) {
+                return Err(format!("{} is refused: {no}", r.url()).into());
+            }
+            let answer = c.execute(r).await?;
+            let at = http::Uri::try_from(answer.url().as_str());
+            let mut answer = http::Response::from(answer).map(Body::wrap);
+            if let Ok(at) = at {
+                answer.extensions_mut().insert(EffectiveUrl(at));
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(answer)
+        }
+    };
+    Ok(Client::new_with_transport(config, tower::service_fn(send)))
+}
+
 impl Images {
     pub fn new(dir: PathBuf, plain_http: &[String]) -> io::Result<Images> {
         for d in ["ready", "layers"] {
@@ -90,12 +135,9 @@ impl Images {
         let config = ClientConfig {
             protocol: ClientProtocol::HttpsExcept(plain_http.to_vec()),
             platform_resolver: Some(Box::new(platform)),
-            connect_timeout: Some(Duration::from_secs(10)),
-            read_timeout: Some(Duration::from_secs(60)),
-            user_agent: "kermanich-node",
             ..Default::default()
         };
-        let client = Client::try_from(config).map_err(|e| io::Error::other(e.to_string()))?;
+        let client = transport(plain_http, config).map_err(io::Error::other)?;
         Ok(Images { dir, client, busy: Mutex::default() })
     }
     pub fn layer(&self, digest: &str) -> PathBuf {
@@ -253,6 +295,16 @@ mod tests {
         assert_eq!(digest(&format!("x/y@sha256:{d}")), Some(&d[..]));
         assert_eq!(digest("x/y:latest"), None);
         assert_eq!(digest("x@sha256:../../../etc"), None);
+    }
+    #[test]
+    fn plain_http_only_where_listed() {
+        let list = ["host.lima.internal:5555".to_owned(), "old.example".to_owned()];
+        let ok = |u: &str| allowed(&u.parse().unwrap(), &list);
+        assert!(ok("https://anywhere.example/v2/") && ok("http://host.lima.internal:5555/v2/"));
+        assert!(ok("http://old.example/v2/") && !ok("http://old.example:81/v2/"));
+        assert!(!ok("http://host.lima.internal/v2/") && !ok("http://host.lima.internal:5556/v2/"));
+        assert!(!ok("http://x@evil.example:5555/") && !ok("http://host.lima.internal:5555@evil.example/"));
+        assert!(!ok("ftp://host.lima.internal:5555/") && !allowed(&"http://a/".parse().unwrap(), &[]));
     }
     #[test]
     fn clean_keeps_used_images_and_shared_layers() {

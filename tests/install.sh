@@ -7,7 +7,7 @@ for p in crun nft conntrack ip lvcreate thin_check mkfs.ext4; do
 done
 systemctl stop kermanich-node 2>/dev/null || true
 install -m 0755 "$1"/kermanich-node "$1"/kermanich-hold /usr/local/bin/
-install -m 0644 "$here"/../dist/kermanich-node.service /etc/systemd/system/
+install -m 0644 "$here"/../dist/*.service /etc/systemd/system/
 mkdir -p /etc/kermanich
 [ -e /etc/kermanich/installation.yaml ] || cat > /etc/kermanich/installation.yaml <<'YAML'
 installation: laptop
@@ -20,4 +20,4 @@ YAML
 plainHttpRegistries: ["127.0.0.1:5555"]
 YAML
 systemctl daemon-reload
-systemctl enable --now kermanich-node
+systemctl enable --now kermanich-copies kermanich-node

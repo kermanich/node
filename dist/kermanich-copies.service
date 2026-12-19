@@ -1,0 +1,19 @@
+[Unit]
+Description=Orderly end of all kermanich copies when the machine goes down
+# Units stop in reverse order: this one after the agent, and while the network and the disks are
+# still there.
+Before=kermanich-node.service
+After=network-online.target local-fs.target
+Wants=network-online.target
+# Only for the end of the machine.
+RefuseManualStop=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/bin/kermanich-node halt
+TimeoutStopSec=75
+
+[Install]
+WantedBy=multi-user.target

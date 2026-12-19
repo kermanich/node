@@ -59,6 +59,8 @@ images/                     content by digest
 - **Restart:** by the holder after 1, 2, 4 … 60 s, reset after 10 quiet minutes. After five crashes the copy is rebuilt with empty scratch, and the core is told.
 - **Checks** run in the agent: `http`, `tcp`, `grpc`, `exec`. `exec` has its own control group that is emptied at the time limit. While the agent is down the last result stays.
 
+**The machine goes down:** a second systemd unit, `kermanich-copies`, ends after the agent and has every holder stop its copy in the same order, within 60 s. Nothing is written down as stopped, so everything starts again with the machine. Without it, systemd waits 90 s for programs that ignore its signal, and databases end without warning.
+
 **Stopping:** report "leaving", remove the copy from the service rules, wait until that is done, then `stop.before`, stop signal, grace, sidecars in reverse order, kill. "Gone" is reported only when the control group is empty.
 
 ## 6. Network

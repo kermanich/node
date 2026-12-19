@@ -97,6 +97,7 @@ pub async fn containment(c: &Arc<Core>) {
 }
 
 pub async fn hostile(c: &Arc<Core>) {
+    use sha2::Digest;
     use tar::EntryType as E;
     let layer = |entries: &[(&str, E, &str, &[u8])]| {
         let mut b = tar::Builder::new(Vec::new());
@@ -140,9 +141,16 @@ pub async fn hostile(c: &Arc<Core>) {
     ];
     let spoiled = r.image(at, vec![layer(&[("spoiled", E::Regular, "", b"x")])]);
     r.spoil(&spoiled);
-    refused.push(("digest", spoiled));
-    r.serve(at).await;
+    // A registry that is allowed sends us to one that is not.
     let mut open = Registry::default();
+    let content = layer(&[("sent-away", E::Regular, "", b"x")]);
+    let away = r.image(at, vec![content.clone()]);
+    open.image("x", vec![content.clone()]);
+    let digest = sha2::Sha256::digest(&content).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    r.away.insert(format!("sha256:{digest}"), "http://127.0.0.1:5556/v2/test/image/blobs/".into());
+    refused.push(("digest", spoiled));
+    refused.push(("redirect", away));
+    r.serve(at).await;
     // It would give the right image to anyone who asks without TLS.
     refused.push(("", open.image("127.0.0.1:5556", vec![layer(&[("only-here", E::Regular, "", b"")])])));
     open.serve("127.0.0.1:5556").await;
@@ -506,8 +514,16 @@ pub async fn before_reboot(c: &Arc<Core>) {
     let what = VersionRef { namespace: Id::fresh(), secret: Id::fresh(), version: 1 };
     c.secret(&what, &[("word", "opened-after-reboot")]);
     let mut a = web("survivor", "survivor");
-    a.volumes =
-        vec![Mount { volume: v, container: "main".into(), path: "/www/data".into(), read_only: false }];
+    let mount = |c: &str| Mount {
+        volume: v.clone(),
+        container: c.into(),
+        path: "/www/data".into(),
+        read_only: false,
+    };
+    a.volumes = vec![mount("main"), mount("witness")];
+    // Is told to end only when the machine goes down.
+    let script = "trap 'echo in order > /www/data/end; sync; exit 0' TERM; while :; do sleep 0.1; done";
+    a.containers.push(container("witness", Role::Sidecar, &["sh", "-c", script]));
     a.secrets = vec![what.clone()];
     a.containers[0]
         .files
@@ -549,6 +565,7 @@ pub async fn rebooted_without_core() {
     asked("/index.html", "survivor").await;
     println!("the service answers {} s after the start of the machine", up());
     asked("/data/f", "on disk\n").await;
+    asked("/data/end", "in order\n").await;
     asked("/word", "opened-after-reboot").await;
     let curl = "curl -s -m 2 --cacert /var/lib/kermanich-node/edge-ca.pem --resolve shop.example.test:443:127.0.0.1 https://shop.example.test/";
     while sh(curl) != "survivor" {
