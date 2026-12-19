@@ -188,6 +188,9 @@ impl Core {
         self.wanted.lock().unwrap().edge = Some(e.clone());
         self.send(ToNode::Edge(e));
     }
+    pub fn forget_services(&self) {
+        self.wanted.lock().unwrap().services = None;
+    }
     pub fn forget_edge(&self) {
         self.wanted.lock().unwrap().edge = None;
     }

@@ -82,8 +82,11 @@ impl Images {
             fs::create_dir_all(dir.join(d))?;
         }
         // Left over from a pull that broke off.
-        let _ = fs::remove_dir_all(dir.join("part"));
+        // The folder itself stays, because making a new one fails on a full disk.
         fs::create_dir_all(dir.join("part"))?;
+        for e in fs::read_dir(dir.join("part"))?.flatten() {
+            let _ = fs::remove_dir_all(e.path()).or_else(|_| fs::remove_file(e.path()));
+        }
         let config = ClientConfig {
             protocol: ClientProtocol::HttpsExcept(plain_http.to_vec()),
             platform_resolver: Some(Box::new(platform)),

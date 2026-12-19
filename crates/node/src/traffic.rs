@@ -45,6 +45,8 @@ pub struct Traffic {
     hosts: PathBuf,
     names: Names,
     services: Option<Services>,
+    /// The file could not be read, so nobody knows what the rules in the kernel should be.
+    damaged: bool,
     local: BTreeMap<Id, Local>,
     edge: Option<EdgePorts>,
     nft: Option<Child>,
@@ -196,14 +198,21 @@ impl Traffic {
         names: Names,
     ) -> io::Result<Traffic> {
         let file = data.join("services");
-        // A damaged file is an error in the log, and the rules in the kernel stay as they are.
-        let saved: Saved = read_json(&file)?.unwrap_or_default();
+        // With a damaged file the rules in the kernel stay as they are until the core sends a list.
+        let (saved, damaged): (Saved, bool) = match read_json(&file) {
+            Ok(s) => (s.unwrap_or_default(), false),
+            Err(e) => {
+                log!("services: the last list cannot be read: {e}");
+                (Saved::default(), true)
+            }
+        };
         Ok(Traffic {
             file,
             rules: run.join("rules.nft"),
             hosts,
             names,
             services: saved.services,
+            damaged,
             local: BTreeMap::new(),
             edge: None,
             nft: None,
@@ -223,6 +232,10 @@ impl Traffic {
         s.ports.iter().position(|p| p.port == port && !p.udp).map_or(vec![], |i| targets(s, i, &self.local))
     }
     pub fn set_services(&mut self, new: Services) -> Result<(), String> {
+        if self.damaged && new.services.is_empty() && !new.on_purpose_empty {
+            log!("services: an empty list without a reason is not taken");
+            return Ok(());
+        }
         let (s, kept) = accept(self.services.as_ref(), new);
         for k in kept {
             log!("services: kept the previous list instead of {k}");
@@ -230,6 +243,7 @@ impl Traffic {
         let saved = Saved { services: s };
         write_json(&self.file, &saved, 0o600).map_err(|e| format!("cannot write down the services: {e}"))?;
         self.services = saved.services;
+        self.damaged = false;
         self.apply()
     }
     /// True when something changed.
@@ -254,6 +268,9 @@ impl Traffic {
 
     /// Puts everything in force, read back from the kernel.
     pub fn apply(&mut self) -> Result<(), String> {
+        if self.damaged && sys::run("nft", &["--terse", "list", "table", "inet", "kermanich"]).is_ok() {
+            return Ok(());
+        }
         let mut names: HashMap<String, Ipv4Addr> = HashMap::new();
         for s in self.services() {
             names.extend(s.names.iter().map(|n| (n.to_ascii_lowercase(), s.address)));

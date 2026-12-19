@@ -20,7 +20,10 @@ use std::{
     fs, io,
     net::Ipv4Addr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -49,6 +52,8 @@ pub struct EdgeProxy {
     ca: PathBuf,
     image: String,
     one: tokio::sync::Mutex<State>,
+    /// Of the accepted configuration, readable while the next one is tried.
+    revision: AtomicU64,
 }
 #[derive(Default)]
 struct State {
@@ -73,7 +78,15 @@ impl EdgeProxy {
         }
         let one = tokio::sync::Mutex::default();
         let keep = s.data.join("edge");
-        Ok(EdgeProxy { config, admin, keep, ca: s.data.join("edge-ca.pem"), image: s.envoy.clone(), one })
+        Ok(EdgeProxy {
+            config,
+            admin,
+            keep,
+            ca: s.data.join("edge-ca.pem"),
+            image: s.envoy.clone(),
+            one,
+            revision: AtomicU64::new(0),
+        })
     }
     pub fn folders(&self) -> Vec<(PathBuf, String, bool)> {
         vec![(self.config.clone(), INSIDE.into(), true), (self.admin.clone(), "/run/edge".into(), false)]
@@ -135,7 +148,10 @@ impl EdgeProxy {
         st.loaded = true;
         match read_json::<Edge>(&self.keep.join("accepted")) {
             Ok(None) => return,
-            Ok(Some(e)) => st.accepted = Some(e),
+            Ok(Some(e)) => {
+                self.revision.store(e.revision, Ordering::Relaxed);
+                st.accepted = Some(e);
+            }
             Err(e) => return log!("edge proxy: its last configuration cannot be read: {e}"),
         }
         st.serial = kermanich_hold::logs::now_ms();
@@ -172,6 +188,7 @@ impl EdgeProxy {
             return Err(why);
         }
         write_json(&self.keep.join("accepted"), &new, 0o600).map_err(|e| e.to_string())?;
+        self.revision.store(new.revision, Ordering::Relaxed);
         st.before = st.accepted.replace(new.clone());
         // Copies may have come or gone while nobody could follow them.
         self.write(&mut st, &new, &n.traffic).await.map(drop)
@@ -200,17 +217,21 @@ impl EdgeProxy {
         }
         log!("edge proxy: it did not take over the changed copies within 3 s");
     }
-    pub async fn revision(&self) -> u64 {
-        self.one.lock().await.accepted.as_ref().map_or(0, |e| e.revision)
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
     }
     pub async fn look_after(&self, n: &Arc<Node>) {
-        if !self.one.lock().await.loaded {
+        // While a new configuration is tried, there is nothing to look at.
+        let Ok((loaded, serves)) = self.one.try_lock().map(|s| (s.loaded, s.accepted.is_some())) else {
+            return;
+        };
+        if !loaded {
             return;
         }
         // Certificates that get old are made again.
         self.follow(&n.traffic).await;
         let ready = n.load_kept(&copy_id()).is_some_and(|k| k.ready);
-        if self.one.lock().await.accepted.is_some() && !ready {
+        if serves && !ready {
             log!("edge proxy: not ready");
         }
     }

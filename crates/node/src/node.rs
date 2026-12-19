@@ -105,7 +105,7 @@ impl Node {
         let freed = read_json(&s.data.join("slots")).unwrap_or_default().unwrap_or_default();
         Ok(Arc::new(Node {
             images: Images::new(s.data.join("images"), &s.plain_http)?,
-            secrets: Secrets::new(&s.data.join("node.key"), courier, &s.installation, &s.node)?,
+            secrets: Secrets::new(&s.data.join("node.key"), courier, &s.installation, &s.node),
             volumes: Arc::new(Mutex::new(Volumes::new(s.data.join("volumes"), Lvm::new(&s))?)),
             traffic: Arc::new(Mutex::new(traffic)),
             names,
@@ -161,6 +161,12 @@ impl Node {
         }
         Ok((a, k))
     }
+    /// The address of a copy whose notes cannot be read: its folder belongs to its range of user IDs.
+    fn slot_on_machine(&self, copy: &Id) -> Option<u8> {
+        use std::os::unix::fs::MetadataExt;
+        let group = fs::metadata(self.sandbox(copy).run).ok()?.gid();
+        (FIRST_SLOT..=LAST_SLOT).find(|n| Slot(*n).first_id() == group)
+    }
     pub fn load_kept(&self, copy: &Id) -> Option<Kept> {
         read_json(&self.keep(copy).join("state")).ok().flatten()
     }
@@ -189,6 +195,9 @@ impl Node {
                 Err(e) => {
                     log!("copy {id} is damaged on disk and left alone: {e}");
                     self.damaged.lock().unwrap().insert(id.clone());
+                    if let Some(s) = self.slot_on_machine(&id) {
+                        self.slots.lock().unwrap().used.insert(s, id.clone());
+                    }
                     let mut s = blank(&id, 0, Phase::Waiting, self.now());
                     s.reason = "Damaged".into();
                     s.text = format!("the node cannot read its notes about this copy: {e}");
@@ -292,6 +301,7 @@ impl Node {
         // that still runs is taken over.
         self.damaged.lock().unwrap().remove(&copy);
         let k = self.load(&copy).map_or_else(|_| Kept::default(), |l| l.1);
+        let k = Kept { slot: k.slot.or_else(|| self.slot_on_machine(&copy)), ..k };
         self.start_worker(a, k);
     }
     pub async fn stop(self: &Arc<Self>, copy: Id, reason: String) {

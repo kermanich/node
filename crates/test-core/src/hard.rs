@@ -413,6 +413,53 @@ pub async fn rolling(c: &Arc<Core>) {
     c.forget_edge();
 }
 
+/// Files that nobody can read any more. Each costs only what it was for.
+pub async fn damaged(c: &Arc<Core>) {
+    let (a, b) = (web("a", "a"), web("b", "b"));
+    c.assign(&a);
+    c.assign(&b);
+    let (sa, sb) = (c.ready(&a.copy).await, c.ready(&b.copy).await);
+    let id = Id::fresh();
+    let list = |revision| services(revision, vec![service(&id, "web", 10, 80, &[&sa, &sb])]);
+    c.services(list(1));
+    c.until("services in force", 10, |s| (s.applied.0 == 1).then_some(())).await;
+    let both = BTreeMap::from([(a.copy.clone(), a.clone()), (b.copy.clone(), b.clone())]);
+    let before = programs(&both);
+    c.forget_services();
+    let key = sh(&format!("sha256sum {DATA}/node.key"));
+    sh(&format!(
+        "systemctl stop kermanich-node; cd {DATA}; cp node.key /run/key-kept; echo broken | tee node.key services copies/{}/state; \
+         systemctl start kermanich-node",
+        a.copy
+    ));
+    c.until("the agent starts", 30, |s| (s.hellos >= 2).then_some(())).await;
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(before, programs(&both), "every program goes on");
+    for _ in 0..10 {
+        get((VIP, 80), "x", "/").await.unwrap();
+    }
+    let s = c
+        .until("the damaged copy is known again", 20, |s| s.copies.get(&a.copy).filter(|s| s.ready).cloned())
+        .await;
+    assert_eq!(s.address, sa.address);
+    // An address is not given away while its copy still runs.
+    for i in 0..5 {
+        let n = web(&format!("n{i}"), "n");
+        c.assign(&n);
+        assert_ne!(c.ready(&n.copy).await.address, sa.address);
+    }
+    assert_eq!(get((sa.address.unwrap(), 8080), "x", "/").await.unwrap(), "a");
+    c.services(list(2));
+    c.until("services in force again", 10, |s| (s.applied.0 == 2).then_some(())).await;
+    sh(&format!(
+        "systemctl stop kermanich-node; mv /run/key-kept {DATA}/node.key; systemctl start kermanich-node"
+    ));
+    assert_eq!(key, sh(&format!("sha256sum {DATA}/node.key")));
+    c.until("the agent starts", 30, |s| (s.hellos >= 3).then_some(())).await;
+    c.stop(&a.copy);
+    c.gone(&a.copy).await;
+}
+
 pub async fn full_disk(c: &Arc<Core>) {
     let a = web("before", "still here");
     c.assign(&a);
@@ -428,6 +475,7 @@ pub async fn full_disk(c: &Arc<Core>) {
     sleep(Duration::from_secs(3)).await;
     get((s.address.unwrap(), 8080), "x", "/").await.unwrap();
     assert!(!c.seen.lock().unwrap().copies.get(&b.copy).is_some_and(|s| s.phase == Phase::Gone));
+    sh(&format!("dd if=/dev/zero of={fill}3 bs=4k; sync"));
     let pid = crate::agent_pid();
     sh(&format!("kill -9 {pid}"));
     c.until("the agent starts on a full disk", 30, |s| (s.hellos >= 2).then_some(())).await;
@@ -438,7 +486,7 @@ pub async fn full_disk(c: &Arc<Core>) {
     // Stopping works without space.
     c.stop(&a.copy);
     c.gone(&a.copy).await;
-    sh(&format!("rm {fill} {fill}2"));
+    sh(&format!("rm {fill} {fill}2 {fill}3"));
     // The rest comes by itself.
     c.ready(&b.copy).await;
 }

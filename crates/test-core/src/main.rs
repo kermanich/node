@@ -59,6 +59,7 @@ async fn main() {
         "thirty" => hard::thirty(&c).await,
         "holders" => hard::holders(&c).await,
         "rolling" => hard::rolling(&c).await,
+        "damaged" => hard::damaged(&c).await,
         "full-disk" => hard::full_disk(&c).await,
         "before-reboot" => return hard::before_reboot(&c).await,
         "rebooted" => hard::rebooted(&c).await,

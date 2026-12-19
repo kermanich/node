@@ -5,7 +5,8 @@ use kermanich_proto::{node::*, wire::Link};
 use std::{fs, sync::Arc, time::Duration};
 use tokio::{net::UnixStream, sync::mpsc, time::interval};
 
-/// Orders that are carried out one after the other: rules and proxy.
+/// Orders that are carried out one after the other, each kind in a queue of its own: the first
+/// start of the proxy may take minutes, and the rules must not wait for it.
 enum Lane {
     Services(Services),
     Edge(Edge),
@@ -67,8 +68,11 @@ async fn talk(n: &Arc<Node>, s: UnixStream) -> Result<(), String> {
         volumes.values().for_each(|v| drop(to.send(FromNode::Volume(v.clone()))));
         *n.out.live.lock().unwrap() = Some(to);
     }
-    let (lane, orders) = mpsc::unbounded_channel();
-    let _lane = Abort(tokio::spawn(in_order(n.clone(), orders)).abort_handle());
+    let queue = || {
+        let (to, orders) = mpsc::unbounded_channel();
+        (to, Abort(tokio::spawn(in_order(n.clone(), orders)).abort_handle()))
+    };
+    let (rules, proxy) = (queue(), queue());
     let mut pulse = interval(Duration::from_secs(5));
     loop {
         tokio::select! {
@@ -81,7 +85,7 @@ async fn talk(n: &Arc<Node>, s: UnixStream) -> Result<(), String> {
             }
             m = link.inn.recv() => match m {
                 None => return Ok(()),
-                Some(m) => order(n, m, &lane).await?,
+                Some(m) => order(n, m, &rules.0, &proxy.0).await?,
             },
         }
     }
@@ -93,7 +97,8 @@ impl Drop for Abort {
     }
 }
 
-async fn order(n: &Arc<Node>, m: ToNode, lane: &mpsc::UnboundedSender<Lane>) -> Result<(), String> {
+type Queue = mpsc::UnboundedSender<Lane>;
+async fn order(n: &Arc<Node>, m: ToNode, rules: &Queue, proxy: &Queue) -> Result<(), String> {
     match m {
         ToNode::Welcome { protocol, installation, now } => {
             if installation != n.s.installation {
@@ -116,8 +121,8 @@ async fn order(n: &Arc<Node>, m: ToNode, lane: &mpsc::UnboundedSender<Lane>) -> 
             let n = n.clone();
             tokio::spawn(async move { n.volume(o).await });
         }
-        ToNode::Services(s) => drop(lane.send(Lane::Services(s))),
-        ToNode::Edge(e) => drop(lane.send(Lane::Edge(e))),
+        ToNode::Services(s) => drop(rules.send(Lane::Services(s))),
+        ToNode::Edge(e) => drop(proxy.send(Lane::Edge(e))),
         ToNode::Session { session, order } => sessions::order(n, session, order).await,
         ToNode::Refused { why } => return Err(format!("the core refused this node: {why}")),
         ToNode::Keep { .. } | ToNode::AllSent { .. } => {}
@@ -147,6 +152,6 @@ async fn in_order(n: Arc<Node>, mut orders: mpsc::UnboundedReceiver<Lane>) {
             }
         }
         let services = n.traffic.lock().unwrap().revision();
-        n.out.send(FromNode::Applied { services, edge: n.edge.revision().await });
+        n.out.send(FromNode::Applied { services, edge: n.edge.revision() });
     }
 }
