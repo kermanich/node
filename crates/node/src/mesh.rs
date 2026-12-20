@@ -239,9 +239,10 @@ pub fn counts(text: &str) -> BTreeMap<String, HttpCounts> {
             "envoy_kerm_ended" => c.requests = n,
             "envoy_kerm_failed" => c.errors = n,
             "envoy_kerm_client" => c.client_errors = n,
-            // Finer than a millisecond and `+Inf` say nothing here.
+            // Finer than a millisecond says nothing here.
             "envoy_kerm_took_bucket" => {
-                if let Some(b) = label("le").and_then(|b| b.parse::<u32>().ok()) {
+                let bound = |b: &str| if b == "+Inf" { Some(u32::MAX) } else { b.parse::<u32>().ok() };
+                if let Some(b) = label("le").and_then(bound) {
                     c.millis.push((b, n));
                 }
             }
@@ -293,7 +294,10 @@ mod tests {
             envoy_kerm_took_bucket{c=\"s-a\",le=\"5\"} 7\nenvoy_kerm_took_bucket{c=\"s-a\",le=\"+Inf\"} 12\nrubbish\n";
         let c = counts(t);
         let a = &c["s-a"];
-        assert_eq!((a.requests, a.errors, a.client_errors, &a.millis[..]), (12, 2, 0, &[(5, 7)][..]));
+        assert_eq!(
+            (a.requests, a.errors, a.client_errors, &a.millis[..]),
+            (12, 2, 0, &[(5, 7), (u32::MAX, 12)][..])
+        );
         assert_eq!(
             active("cluster.s-a.upstream_rq_active: 3\ncluster.x: 1\n"),
             [("s-a".to_owned(), 3)].into()
