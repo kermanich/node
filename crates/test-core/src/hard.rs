@@ -228,6 +228,36 @@ fn nothing_left(want: usize) {
     assert_eq!(count("grep -c ' /run/kermanich-node/copies/[^/]* ' /proc/self/mountinfo"), want, "mounts");
 }
 
+/// The kernel's table of connections gets room, and somebody's higher limit stays.
+pub async fn connections(c: &Arc<Core>) {
+    let max = || sh("cat /proc/sys/net/netfilter/nf_conntrack_max").parse::<u64>().unwrap();
+    sh("echo 5000 > /proc/sys/net/netfilter/nf_conntrack_max");
+    sleep(Duration::from_secs(15)).await;
+    let raised = max();
+    assert!(raised >= 131_072, "{raised}");
+    sh("echo 3000000 > /proc/sys/net/netfilter/nf_conntrack_max");
+    sleep(Duration::from_secs(15)).await;
+    assert_eq!(max(), 3_000_000, "not ours to lower");
+    sh(&format!("echo {raised} > /proc/sys/net/netfilter/nf_conntrack_max"));
+
+    // More new connections than the table had room for before. A caller has about 28,000 ports for
+    // each address that it calls, so they go to several.
+    let image = crate::mesh::probe_image().await;
+    let all = ["client", "s1", "s2", "s3", "s4"].map(|n| crate::mesh::probe(&image, n, "v1"));
+    all.iter().for_each(|a| c.assign(a));
+    let mut there = vec![];
+    for a in &all {
+        there.push(c.ready(&a.copy).await);
+    }
+    for to in &there[1..] {
+        let to = to.address.unwrap();
+        let r = c.probe(&there[0].copy, &format!("http {to}:8080 / 50 25000 0 fresh")).await;
+        crate::mesh::no_failure(&r);
+    }
+    let used = sh("cat /proc/sys/net/netfilter/nf_conntrack_count").parse::<u64>().unwrap();
+    println!("100,000 new connections without a failure, {used} of {raised} places in use");
+    assert!(used > 65_536, "more than the kernel's own limit, or this shows nothing: {used}");
+}
 /// A hundred copies come and go together, behind one service that Envoy serves.
 pub async fn crowd(c: &Arc<Core>) {
     let all: Vec<Assignment> = (0..100).map(|i| web(&format!("crowd{i}"), "x")).collect();

@@ -97,6 +97,31 @@ pub fn prepare_host() -> Result<(), String> {
     }
     sys::sysctl("net/ipv4/ip_forward", "1").map_err(|e| format!("ip_forward: {e}"))
 }
+const CONNECTIONS: &str = "/proc/sys/net/netfilter/nf_conntrack_";
+/// How many connections the kernel should be able to remember. One that has ended counts for two
+/// more minutes, and one through the proxy counts twice.
+fn connections_wanted(cpus: usize) -> u64 {
+    (cpus as u64 * 32_768).max(131_072)
+}
+/// The kernel drops packets of new connections when its table is full. Raises a limit that is too
+/// low, leaves a higher one, and returns how many percent are in use.
+pub fn room_for_connections() -> Result<u64, String> {
+    let number = |f: &str| {
+        let t = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
+        t.trim().parse::<u64>().map_err(|e| format!("{f}: {e}"))
+    };
+    let max = format!("{CONNECTIONS}max");
+    let want = connections_wanted(std::thread::available_parallelism().map_or(1, |n| n.get()));
+    if number(&max)? < want {
+        std::fs::write(&max, want.to_string()).map_err(|e| format!("{max}: {e}"))?;
+        // Without more buckets each lookup would walk longer lists.
+        let buckets = "/sys/module/nf_conntrack/parameters/hashsize";
+        if number(buckets)? < want / 4 {
+            std::fs::write(buckets, (want / 4).to_string()).map_err(|e| format!("{buckets}: {e}"))?;
+        }
+    }
+    Ok(number(&format!("{CONNECTIONS}count"))? * 100 / number(&max)?.max(1))
+}
 /// The proxy speaks with the addresses of its callers. On the machine the answers are led to its
 /// link, and inside everything that arrives counts as its own.
 fn for_callers(link: &str) -> Result<(), String> {

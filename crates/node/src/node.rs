@@ -768,6 +768,7 @@ impl Drop for Group {
 /// Every 10 s: compare with reality instead of trusting events alone.
 pub async fn look_after(n: Arc<Node>) {
     let mut round = 0u64;
+    let mut crowded = false;
     loop {
         if let Err(e) = sandbox::prepare_group() {
             log!("control groups: {e}");
@@ -782,6 +783,15 @@ pub async fn look_after(n: Arc<Node>) {
         });
         if let Err(e) = r.await {
             log!("network: {e}");
+        }
+        match net::room_for_connections() {
+            Ok(used) => {
+                if used >= 90 && !crowded {
+                    log!("ALERT the kernel's table of connections is {used} % full, then new ones fail");
+                }
+                crowded = used >= 90;
+            }
+            Err(e) => log!("table of connections: {e}"),
         }
         n.look_at_volumes(round.is_multiple_of(30)).await;
         if round.is_multiple_of(6) {

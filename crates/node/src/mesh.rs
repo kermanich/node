@@ -159,8 +159,16 @@ fn counted(grpc: bool) -> Value {
     ];
     let mut client = vec![json!({"and_filter": {"filters": [code("GE", 400), code("LE", 499)]}})];
     if grpc {
-        bad.push(json!({"grpc_status_filter": {"statuses": SERVER_FAULTS}}));
-        client.push(json!({"grpc_status_filter": {"statuses": CLIENT_FAULTS}}));
+        // The edge carries both kinds, and Envoy calls a plain answer 200 without a status `UNKNOWN`.
+        let status = |of: &[&str]| {
+            json!({"and_filter": {"filters": [
+                {"header_filter": {"header": {"name": "content-type",
+                    "string_match": {"prefix": "application/grpc"}}}},
+                {"grpc_status_filter": {"statuses": of}},
+            ]}})
+        };
+        bad.push(status(&SERVER_FAULTS));
+        client.push(status(&CLIENT_FAULTS));
     }
     json!([
         count("ended", None),

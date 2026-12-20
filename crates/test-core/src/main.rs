@@ -62,6 +62,7 @@ async fn main() {
         "sessions" => simple::sessions(&c).await,
         "containment" => hard::containment(&c).await,
         "hostile" => hard::hostile(&c).await,
+        "connections" => hard::connections(&c).await,
         "crowd" => hard::crowd(&c).await,
         "thirty" => hard::thirty(&c).await,
         "holders" => hard::holders(&c).await,

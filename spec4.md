@@ -83,6 +83,7 @@ Read for the two designs, with file and commit in their section 11: Kubernetes' 
 | cilium `c654121f`: `pkg/mtu/mtu.go` | never below 1280 | one size for the cell, from the core; never from an interface of our own |
 | Linux v6.12 `drivers/net/wireguard/allowedips.c:199` | an address belongs to one peer, so moving it is one step | – |
 | Kubernetes `1218fe6f`: `pkg/proxy/nftables/proxier.go` | one transaction, maps instead of rule lists | the table has an owner, and one left without is replaced |
+| Kubernetes v1.35.0 `66452049f3d6`: `cmd/kube-proxy/app/conntrack.go`, `pkg/proxy/apis/config/v1alpha1/defaults.go:81-86` | room for 32,768 connections per CPU and at least 131,072, with buckets for a quarter | a higher limit of somebody else stays; looked at every 10 s; an alert at 90 % |
 | Kubernetes `1218fe6f`: `pkg/volume/util/atomic_writer.go` | files of a certificate change through one link | – |
 | Kubernetes `1218fe6f`: `pkg/kubelet/token/token_manager.go:174` | renew early, with some chance in the time | at half of the life, as `identity.md` says |
 
@@ -131,4 +132,6 @@ Later changes: a copy of another node gets calls only once the closed network's 
 
 When a node falls silent or loses its agent, the others keep in mind which of its copies were leaving or had gone, until its next list. A copy that came later is not taken for gone.
 
-Open: with the Mac at a load above 50, the test "a machine disappears" fails its limit of 5 s (34 to 61 of 20,000 calls, spread over 14 to 46 s), with and without the last change. At lower load it passed. Starved VMs are the likely reason, not a proven one.
+The kernel's table of connections was too small: 65,536 places on a machine with 3 GiB. An ended connection stays in it for two minutes, and one through Envoy takes two places, so 20,000 new connections a few times in a row filled it, and the kernel dropped packets of all new ones. The agent now makes room for 32,768 per CPU and at least 131,072, and says ALERT at 90 %. "A machine disappears" then passed 5 of 5 on a quiet Mac (6 to 10 of 20,000 failed, within 316 ms) with up to 79,728 places in use.
+
+Open: at a load of 50 on the Mac the same test failed three times (34 to 61 of 20,000, over 14 to 46 s) without a full table. Not explained. VMs that get no CPU are a guess.
