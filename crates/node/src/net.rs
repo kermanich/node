@@ -221,6 +221,17 @@ pub fn disconnect(slot: Slot) {
     }
     forget_udp(slot.address());
 }
+/// A connection that was refused, or never answered, stays in the kernel's table with the place that
+/// it was led to. Whoever takes the same port again soon would be led there again, past the new
+/// rules: Linux v6.12, `net/netfilter/nf_conntrack_proto_tcp.c:996-1029`.
+/// Reads the whole table, so it is for rare cases and not for every copy that stops.
+pub fn forget_refused(address: Ipv4Addr) {
+    let a = address.to_string();
+    for state in ["CLOSE", "SYN_SENT"] {
+        // Fails when there is none.
+        let _ = sys::run("conntrack", &["-D", "-p", "tcp", "--state", state, "--reply-src", &a]);
+    }
+}
 pub fn forget_udp(address: Ipv4Addr) {
     let a = address.to_string();
     // Fails when there is no such flow.

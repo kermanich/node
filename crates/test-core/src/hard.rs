@@ -241,9 +241,10 @@ pub async fn connections(c: &Arc<Core>) {
     sh(&format!("echo {raised} > /proc/sys/net/netfilter/nf_conntrack_max"));
 
     // More new connections than the table had room for before. A caller has about 28,000 ports for
-    // each address that it calls, so they go to several.
+    // each address that it calls and takes some of them again, so they go to several.
     let image = crate::mesh::probe_image().await;
-    let all = ["client", "s1", "s2", "s3", "s4"].map(|n| crate::mesh::probe(&image, n, "v1"));
+    let all = ["client", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"]
+        .map(|n| crate::mesh::probe(&image, n, "v1"));
     all.iter().for_each(|a| c.assign(a));
     let mut there = vec![];
     for a in &all {
@@ -251,11 +252,11 @@ pub async fn connections(c: &Arc<Core>) {
     }
     for to in &there[1..] {
         let to = to.address.unwrap();
-        let r = c.probe(&there[0].copy, &format!("http {to}:8080 / 50 25000 0 fresh")).await;
+        let r = c.probe(&there[0].copy, &format!("http {to}:8080 / 50 15000 0 fresh")).await;
         crate::mesh::no_failure(&r);
     }
     let used = sh("cat /proc/sys/net/netfilter/nf_conntrack_count").parse::<u64>().unwrap();
-    println!("100,000 new connections without a failure, {used} of {raised} places in use");
+    println!("120,000 new connections without a failure, {used} of {raised} places in use");
     assert!(used > 65_536, "more than the kernel's own limit, or this shows nothing: {used}");
 }
 /// A hundred copies come and go together, behind one service that Envoy serves.
@@ -281,6 +282,9 @@ pub async fn crowd(c: &Arc<Core>) {
     }
     let took = begin.elapsed();
     let (good, bad) = load.end().await;
+    // Growing from round to round would be a leak. Staying at one height is what the peak left.
+    let rss = sh(&format!("awk '/^VmRSS/{{print $2}}' /proc/{}/status", crate::agent_pid()));
+    println!("the agent takes {rss} KiB");
     println!("95 of them gone after {:.1} s, {good} requests good, {bad} failed", took.as_secs_f32());
     assert_eq!(bad, 0);
     assert!(took < Duration::from_secs(20));

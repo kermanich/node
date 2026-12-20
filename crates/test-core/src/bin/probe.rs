@@ -19,6 +19,7 @@ use tokio::{
 
 const USAGE: &str = "probe serve <version>
 probe http <host:port> <path> <connections> <requests> <per second, 0: as fast as it goes> [fresh]
+probe ports <host:port> <seconds>                  from the same ports again and again
 probe grpc <host:port> <path> <requests>          over one connection
 probe tcp|udp <host:port> <times>
 probe try <tcp|udp|http>:<host:port>...           what each answers, within a second
@@ -43,6 +44,7 @@ async fn main() {
         ["grpc", to, path, total] => grpc_load(to, path, n(total)).await,
         ["tcp", to, total] => many(to, n(total), false).await,
         ["udp", to, total] => many(to, n(total), true).await,
+        ["ports", to, seconds] => same_ports(to, n(seconds)).await,
         ["try", ref l @ ..] => try_all(l).await,
         ["hand", at, secret] => hand(at, secret).await,
         _ => {
@@ -207,26 +209,35 @@ async fn answer(
     s.get_mut().write_all(t.as_bytes()).await?;
     Ok(!close)
 }
-async fn grpc(s: TcpStream, version: &str, got: &Got) -> Result<(), h2::Error> {
+async fn grpc(s: TcpStream, version: &str, got: &Arc<Got>) -> Result<(), h2::Error> {
     let mut c = h2::server::handshake(s).await?;
     while let Some(r) = c.accept().await {
         let (q, mut answer) = r?;
-        let path = q.uri().path().to_owned();
-        got.requests.fetch_add(1, Relaxed);
-        let status = match path.rsplit('/').next() {
-            Some("Fault") => (13, got.faults.fetch_add(1, Relaxed)).0,
-            Some("NotFound") => (5, got.client.fetch_add(1, Relaxed)).0,
-            _ => 0,
-        };
-        let head = http::Response::builder().header("content-type", "application/grpc").body(()).unwrap();
-        let mut body = answer.send_response(head, false)?;
-        let mut b = vec![0];
-        b.extend((version.len() as u32).to_be_bytes());
-        b.extend(version.as_bytes());
-        body.send_data(b.into(), false)?;
-        let mut t = http::HeaderMap::new();
-        t.insert("grpc-status", status.into());
-        body.send_trailers(t)?;
+        let (version, got) = (version.to_owned(), got.clone());
+        // The connection moves only while the next request is waited for, so answers are tasks.
+        tokio::spawn(async move {
+            let path = q.uri().path().to_owned();
+            // An answer before the request has ended closes the stream while the caller still sends.
+            let mut asked = q.into_body();
+            while let Some(d) = asked.data().await {
+                asked.flow_control().release_capacity(d?.len())?;
+            }
+            got.requests.fetch_add(1, Relaxed);
+            let status = match path.rsplit('/').next() {
+                Some("Fault") => (13, got.faults.fetch_add(1, Relaxed)).0,
+                Some("NotFound") => (5, got.client.fetch_add(1, Relaxed)).0,
+                _ => 0,
+            };
+            let head = http::Response::builder().header("content-type", "application/grpc").body(()).unwrap();
+            let mut body = answer.send_response(head, false)?;
+            let mut b = vec![0];
+            b.extend((version.len() as u32).to_be_bytes());
+            b.extend(version.as_bytes());
+            body.send_data(b.into(), false)?;
+            let mut t = http::HeaderMap::new();
+            t.insert("grpc-status", status.into());
+            body.send_trailers(t)
+        });
     }
     Ok(())
 }
@@ -414,6 +425,40 @@ async fn many(to: &str, total: u64, udp: bool) {
                         Ok(a) => o.add(&a, "ok", t.elapsed()),
                         Err(e) => o.fail(e.to_string(), begin.elapsed()),
                     }
+                }
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    std::mem::take(&mut *out.lock().unwrap()).print(begin);
+}
+/// Connects from the same 50 ports again and again.
+async fn same_ports(to: &str, seconds: u64) {
+    let begin = Instant::now();
+    let out = Arc::new(Mutex::new(Result_::default()));
+    let tasks: Vec<_> = (20_000..20_050u16)
+        .map(|port| {
+            let (out, to) = (out.clone(), to.to_owned());
+            tokio::spawn(async move {
+                let to = tokio::net::lookup_host(to).await.unwrap().next().unwrap();
+                while begin.elapsed() < Duration::from_secs(seconds) {
+                    let t = Instant::now();
+                    let one = async {
+                        let s = tokio::net::TcpSocket::new_v4()?;
+                        s.set_reuseaddr(true)?;
+                        // Ends with a reset, so that the port is free at once.
+                        s.set_zero_linger()?;
+                        s.bind(([0, 0, 0, 0], port).into())?;
+                        s.connect(to).await
+                    };
+                    let r = timeout(Duration::from_secs(3), one).await;
+                    match r.unwrap_or(Err(io::ErrorKind::TimedOut.into())) {
+                        Ok(_) => out.lock().unwrap().add("connected", "ok", t.elapsed()),
+                        Err(e) => out.lock().unwrap().fail(e.to_string(), begin.elapsed()),
+                    }
+                    sleep(Duration::from_millis(100)).await;
                 }
             })
         })

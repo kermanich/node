@@ -553,6 +553,18 @@ async fn flushed(cl: &Cluster, all: &[(usize, CopyState)]) {
         assert!(begin.elapsed() < Duration::from_secs(15), "{r:?}");
     }
     println!("flushed rules stay, removed routes are back after {} ms", begin.elapsed().as_millis());
+    // The network service of the machine removes routes that it does not know when it starts.
+    let refused = async || m.sh("ip route show type unreachable").await.contains("100.64.");
+    assert!(refused().await, "addresses that nobody has are refused at once");
+    m.sh("systemctl restart systemd-networkd; sleep 1; ip route del $(ip route show type unreachable | grep 100.64. | head -1); true").await;
+    assert!(!refused().await, "it can be missing");
+    let begin = Instant::now();
+    while !refused().await {
+        assert!(begin.elapsed() < Duration::from_secs(15), "the refusing route does not come back");
+        sleep(Duration::from_millis(200)).await;
+    }
+    let r = cl.reach(&all[1], &everywhere(&all[..1])).await;
+    assert!(r.values().all(Result::is_ok), "{r:?}");
 }
 /// An old leader, and a core that is another one.
 async fn terms(cl: &Cluster) {

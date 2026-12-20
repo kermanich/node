@@ -346,6 +346,8 @@ pub async fn proxy_dies(c: &Arc<Core>) {
             tokio::spawn(
                 async move { me.probe(&client, &format!("http {SHOP}:80 / 100 10000 500 fresh")).await },
             );
+        let (me, client) = (c.clone(), s.client.copy.clone());
+        let same = tokio::spawn(async move { me.probe(&client, &format!("ports {SHOP}:80 20")).await });
         sleep(Duration::from_secs(4)).await;
         if how == "KILL" {
             // Also the next ones, so that it really is away for a while.
@@ -371,6 +373,11 @@ pub async fn proxy_dies(c: &Arc<Core>) {
         println!("{how}: {} of 10,000 failed within {window} ms: {}", r["failed"], r["errors"]);
         assert!(window <= 2_000, "{r}");
         assert!(count(&r, "v1 200") > 3_000 && count(&r, "v2 200") > 3_000, "the weights hold as well: {r}");
+        let r = same.await.unwrap();
+        let window = r["failed_to"].as_u64().unwrap() - r["failed_from"].as_u64().unwrap();
+        println!("{how}: from the same ports, {} failed within {window} ms: {}", r["failed"], r["errors"]);
+        assert!(r["failed"].as_u64().unwrap() > 0 || how == "STOP", "the proxy was away: {r}");
+        assert!(window <= 4_000, "a port that was refused once works again: {r}");
         let back = c.proxy_serves(true, 90).await;
         println!("{how}: the proxy serves again after {} s", back.as_secs());
         let r = c.probe(&s.client.copy, &format!("http {SHOP}:80 / 10 1000 0")).await;

@@ -8,6 +8,7 @@ use crate::{
     copy::Host,
     log, mesh,
     mesh::{INSIDE, Port},
+    net,
     node::Node,
     sandbox::Slot,
     settings::Settings,
@@ -708,7 +709,15 @@ fn assignment(image: &str) -> Assignment {
 /// Changes which services the kernel leads to the proxy.
 async fn lead(n: &Node, p: Proxied) -> Result<(), String> {
     let t = n.traffic.clone();
-    sys::blocking(move || t.lock().unwrap().set_proxied(p)).await
+    sys::blocking(move || {
+        let none = p.is_empty();
+        t.lock().unwrap().set_proxied(p)?;
+        if none {
+            net::forget_refused(address());
+        }
+        Ok(())
+    })
+    .await
 }
 async fn set_ports(traffic: &Arc<Mutex<Traffic>>, e: &Edge) -> Result<(), String> {
     let ports = (!e.hosts.is_empty()).then(|| EdgePorts {

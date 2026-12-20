@@ -13,3 +13,6 @@ Compared with [`spec4.md`](spec4.md). Section 10 there lists what was built diff
 | `sidecar`, processes of the host, the runtime's socket for `NodeService` | only network, folders, devices and capabilities |
 | Finding foreign rules on the host | a firewall that drops our packets shows only as "does not answer" |
 | Subsets of targets above 200 copies | every node has every copy in its rules |
+| A limit for connections that fits each machine | 32,768 per CPU, at least 131,072; a higher one set by hand stays. At 90 % the agent writes ALERT, nobody is told otherwise |
+
+Open: at a load of 50 on the Mac the test "a machine disappears" failed for a reason that is not found. See the end of `spec4.md`.

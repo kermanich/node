@@ -2,7 +2,7 @@
 //! sender's address belongs to, which is what the rules of the receiving side rest on.
 use crate::{log, net, sys};
 use kermanich_hold::plan::write_file;
-use kermanich_proto::network::{NetworkState, Peer};
+use kermanich_proto::network::{NetworkState, Peer, is_tunnel_key};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -77,7 +77,11 @@ impl Tunnel {
             sys::run("ip", &["link", "add", LINK, "type", "wireguard"])?;
         }
         let mut t = format!("[Interface]\nPrivateKey = {}\nListenPort = {PORT}\n", private_key(&self.data)?);
-        for p in &s.peers {
+        let peers: Vec<Peer> = s.peers.iter().filter(|p| is_tunnel_key(&p.key)).cloned().collect();
+        if peers.len() < s.peers.len() {
+            log!("the tunnel leaves out {} nodes whose keys are not keys", s.peers.len() - peers.len());
+        }
+        for p in &peers {
             let _ = write!(t, "[Peer]\nPublicKey = {}\nAllowedIPs = {}\n", p.key, ranges(p).join(", "));
             if let Some(e) = p.endpoint {
                 let _ = writeln!(t, "Endpoint = {e}");
@@ -88,7 +92,7 @@ impl Tunnel {
         let set = sys::run("wg", &["syncconf", LINK, &self.file.to_string_lossy()]);
         let _ = fs::remove_file(&self.file);
         set?;
-        self.check(&s.peers)?;
+        self.check(&peers)?;
         let size = if s.packet_size > 0 { s.packet_size } else { 1420 };
         net::lead_into(LINK, size)?;
         *now = Some(want);
@@ -97,13 +101,7 @@ impl Tunnel {
     /// Others may remove routes, which the kernel does not protect.
     fn routed(&self) -> bool {
         let t = fs::read_to_string("/proc/net/route").unwrap_or_default();
-        // Addresses are written there as the bytes lie in memory.
-        let there = |range: &str| {
-            let a: Ipv4Addr = range.split('/').next().and_then(|a| a.parse().ok()).expect("a constant");
-            let hex = format!("{:08X}", u32::from_ne_bytes(a.octets()));
-            t.lines().any(|l| l.split_whitespace().take(2).eq([LINK, hex.as_str()]))
-        };
-        there(net::COPIES) && there(net::LASTING)
+        is_routed(&t, net::machine_address())
     }
     fn check(&self, peers: &[Peer]) -> Result<(), String> {
         let t = sys::run("wg", &["show", LINK, "allowed-ips"])?;
@@ -128,6 +126,41 @@ impl Tunnel {
         {
             log!("tunnel: {e}, set again");
             *now = None;
+        }
+    }
+}
+
+/// The two ways into the tunnel, and the one that refuses our addresses that nobody has. systemd's
+/// network service takes the last one away when it starts, because it belongs to no link.
+fn is_routed(table: &str, ours: Ipv4Addr) -> bool {
+    let first = |range: &str| range.split('/').next().and_then(|a| a.parse().ok()).expect("a constant");
+    let there = |link: &str, a: Ipv4Addr| {
+        // Addresses are written there as the bytes lie in memory.
+        let hex = format!("{:08X}", u32::from_ne_bytes(a.octets()));
+        table.lines().any(|l| l.split_whitespace().take(2).eq([link, hex.as_str()]))
+    };
+    there(LINK, first(net::COPIES)) && there(LINK, first(net::LASTING)) && there("*", ours)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_missing_route_is_seen() {
+        let lines = [
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask",
+            "kermw\t00004064\t00000000\t0001\t0\t0\t0\t0000E0FF",
+            "*\t00024064\t00000000\t0201\t0\t0\t0\t00FFFFFF",
+            "kermw\t00006864\t00000000\t0001\t0\t0\t0\t0000F8FF",
+        ];
+        let ours = Ipv4Addr::new(100, 64, 2, 0);
+        assert!(is_routed(&lines.join("\n"), ours));
+        assert!(!is_routed(&lines.join("\n"), Ipv4Addr::new(100, 64, 3, 0)));
+        for i in 1..4 {
+            let mut l = lines.to_vec();
+            l.remove(i);
+            assert!(!is_routed(&l.join("\n"), ours), "{i}");
         }
     }
 }

@@ -59,6 +59,20 @@ Build 1 already uses these ranges, so nothing has to be renumbered. Joining is r
 - A copy with a lasting address starts elsewhere only with a proof from `node.md`. The address moves in the same step.
 - The agent reports "stopped" only after reading from the kernel that the control group is empty and the devices are closed.
 
+### What a node may say
+
+Somebody may have taken over a node, so the core believes it only about itself.
+
+| Statement | Counts only if |
+|---|---|
+| State, readiness, use of a copy | the copy belongs to this node |
+| Address of a copy | it is in the node's own 256 addresses, or it is the lasting address of this copy |
+| "I see that node" | this node was asked; one answer for each question |
+| Tunnel key | it is a key, and no other node has it. The agent checks the first again |
+| Numbers of requests | **not checked**: the caller's node counts, also for copies elsewhere. It can make a version look bad or good |
+
+Before its key is known, a caller on 14610 has 5 s for TLS, 10 s for its first message, 64 KiB for each message, and 32 places for each address, 256 in all.
+
 ## 6. Certificates and tokens
 
 The agent makes the key on the node, asks for a certificate for each copy, and renews at two thirds of its life, spread at random. Files are replaced in place. If renewal fails the old files stay and an alert goes out. The program is never stopped for it.
