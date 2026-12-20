@@ -15,6 +15,8 @@ KillMode=process
 OOMScoreAdjust=-900
 # Programs cannot take this from the agent.
 MemoryMin=64M
+# Otherwise glibc gives many threads a pool of their own and keeps what they once took.
+Environment=MALLOC_ARENA_MAX=2
 CPUWeight=1000
 LimitNOFILE=65536
 # Mounts of copies must be visible to the machine, so there are no private mounts here.

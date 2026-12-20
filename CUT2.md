@@ -11,15 +11,18 @@ Compared with [`spec2.md`](spec2.md). Section 10 there lists what was built diff
 
 ## Open: memory of the agent
 
-The limit is 40 MiB with 30 copies at rest. After a start the agent takes 28 to 32 MiB. After 100 copies came and went it keeps 54 MiB, and the test `thirty` fails if it runs after `crowd`.
+The limit is 40 MiB with 30 copies at rest. On a machine that has just loaded its images the agent is above it, and the test `thirty` fails there.
 
-The reason is glibc: it gives many threads a pool of their own and rarely returns them. Measured on one VM, the same agent:
+Measured on one fresh VM, `crowd` (100 copies) and then `thirty`. The agent starts anew before each pair:
 
-| | usual | `MALLOC_ARENA_MAX=2` |
+| | `MALLOC_ARENA_MAX=2` | without it |
 |---|---|---|
-| with 100 copies, twice | 55.4 and 59.0 MiB | 41.3 and 41.8 MiB |
-| with 30 copies afterwards | 52.5 MiB, test fails | 33.3 MiB, test passes |
-| after 100 kills | not reached | 23.6 MiB |
-| 95 copies stopped, seconds | 8.8 and 5.8 | 10.4 and 6.0 |
+| first run, the images are loaded | 61.6 MiB, then **53.2 MiB: fails** | not measured |
+| later, with 100 copies | 34.0 and 37.0 MiB | 44.2 and 44.8 MiB |
+| later, with 30 copies at rest | 30.3 and 31.0 MiB | 38.4 and 39.2 MiB |
+| later, after 100 kills | 22.4 and 22.9 MiB | 23.3 and 24.1 MiB |
 
-Proposal: `Environment=MALLOC_ARENA_MAX=2` in `dist/kermanich-node.service`. Not done, because it came after the last time for changes.
+- The setting is in `dist/kermanich-node.service` and in the unit that `core` installs. It saves about 8 MiB: glibc otherwise gives many threads a pool of their own.
+- About 20 MiB more stay after the first run. Loading and unpacking images is the likely reason, because nothing else differs, but nobody has looked inside. They are gone when the agent starts again.
+- About 18 MiB of each number is the program file itself, in a debug build.
+- On another VM the agent without the setting had 52.5 MiB although its images were there. Not explained.
