@@ -120,3 +120,8 @@ Measured on three VMs with 3 GB each, on a computer that was busy with other bui
 | Underlay of 1,400 bytes on one node | 5 MB answers arrive; 1,320 bytes pass, 1,321 do not |
 | 200 replacements on three nodes, 1,000 requests a second | 143,000 good, 0 failed |
 | A copy with a lasting address on another node | serves again 0.25 s after the order |
+| A firewall of the host after which no core can be reached | the old one is back after 61 s |
+| `NodeService`: 4 kinds of access that work only with a grant, 8 things that stay closed, 9 orders that are refused | all as written |
+| Certificates of 30 s: renewed after 15 s, also over a restart of the agent; courier away | certificate and key always fit; the old one stays, one alert, no restart |
+
+Each rule was switched off once to see a test fail: asking the neighbours before a stop (208 of 6,000 connections failed), the check of both ends, unknown senders, a copy's own address, the owner of the table, old leaders, the packet size, the agent's own folders. A finding: on our links the kernel's own reverse path check drops false senders as well, so the test turns that check off first.

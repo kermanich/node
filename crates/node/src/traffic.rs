@@ -60,6 +60,8 @@ pub struct Traffic {
     /// Copies on this node. Nobody has to tell us who they are.
     own: Own,
     network: NetworkState,
+    /// Addresses in it, while it is enforced.
+    known: Option<BTreeSet<Ipv4Addr>>,
     /// The last network that came did not fit, and why. New copies wait.
     pub stuck: Option<String>,
     edge: Option<EdgePorts>,
@@ -98,11 +100,16 @@ pub struct View<'a> {
     pub local: &'a BTreeMap<Id, Local>,
     pub far: &'a BTreeMap<Id, Far>,
     pub node: &'a Id,
+    /// While permissions count: copies whose program is known. Calls to others would be refused here.
+    pub known: Option<&'a BTreeSet<Ipv4Addr>>,
 }
 impl View<'_> {
     fn of(&self, t: &Target) -> Option<Local> {
         match &t.node {
-            Some(n) if n != self.node => self.far.get(n).and_then(|f| f.local(&t.copy)),
+            Some(n) if n != self.node => match self.known {
+                Some(k) if !k.contains(&t.address) => Some(Local::NotReady),
+                _ => self.far.get(n).and_then(|f| f.local(&t.copy)),
+            },
             _ => self.local.get(&t.copy).copied(),
         }
     }
@@ -397,6 +404,7 @@ impl Traffic {
             far: BTreeMap::new(),
             own: Own::new(),
             network,
+            known: None,
             stuck: None,
             edge: None,
             node,
@@ -453,7 +461,7 @@ impl Traffic {
         self.apply()
     }
     fn view(&self) -> View<'_> {
-        View { local: &self.local, far: &self.far, node: &self.node }
+        View { local: &self.local, far: &self.far, node: &self.node, known: self.known.as_ref() }
     }
     pub fn network(&self) -> &NetworkState {
         &self.network
@@ -540,6 +548,8 @@ impl Traffic {
 
     /// Puts everything in force, read back from the kernel.
     pub fn apply(&mut self) -> Result<(), String> {
+        let all = self.network.copies.iter().map(|c| c.address);
+        self.known = self.network.enforce.then(|| all.collect());
         if self.damaged && sys::run("nft", &["--terse", "list", "table", "inet", "kermanich"]).is_ok() {
             return Ok(());
         }
@@ -729,7 +739,7 @@ mod tests {
         let me = id(1);
         let (network, own) = (NetworkState::default(), Own::new());
         let rules = |local: &BTreeMap<Id, Local>, proxied: &Proxied| {
-            let view = View { local, far: &BTreeMap::new(), node: &me };
+            let view = View { local, far: &BTreeMap::new(), node: &me, known: None };
             ruleset(&Picture { services: &l, view, network: &network, own: &own, edge: None, proxied }, "x")
         };
         let r = rules(&BTreeMap::new(), &none);
@@ -754,7 +764,7 @@ mod tests {
         s.ports[0].targets[2].version = "v2".into();
         let me = id(1);
         let of = |s: &Service, local: &BTreeMap<Id, Local>| {
-            shares(s, 0, View { local, far: &BTreeMap::new(), node: &me })
+            shares(s, 0, View { local, far: &BTreeMap::new(), node: &me, known: None })
         };
         let count = |s: &Service, last: u8| {
             places(&of(s, &BTreeMap::new())).iter().filter(|t| t.0.octets()[3] == last).count()
@@ -790,7 +800,9 @@ mod tests {
         s.same_node_only = true;
         s.ports[0].targets[0].node = Some(id(1));
         s.ports[0].targets[1].node = Some(id(2));
-        let at = |n| shares(&s, 0, View { local: &BTreeMap::new(), far: &BTreeMap::new(), node: &id(n) });
+        let at = |n| {
+            shares(&s, 0, View { local: &BTreeMap::new(), far: &BTreeMap::new(), node: &id(n), known: None })
+        };
         assert_eq!(at(1)[0].copies.len(), 1);
         assert_eq!(at(3), []);
     }
@@ -801,7 +813,7 @@ mod tests {
         s.ports[0].targets[2].node = Some(id(2));
         let of = |f: Far| {
             let far = BTreeMap::from([(id(2), f)]);
-            let l = shares(&s, 0, View { local: &BTreeMap::new(), far: &far, node: &id(1) });
+            let l = shares(&s, 0, View { local: &BTreeMap::new(), far: &far, node: &id(1), known: None });
             l[0].copies.iter().map(|c| c.0.octets()[3]).collect::<Vec<_>>()
         };
         assert_eq!(of(Far::Unknown), [5, 6, 7], "only its agent is away");
@@ -811,8 +823,11 @@ mod tests {
         assert_eq!(of(Far::Here([(id(6), Standing::Ready)].into())), [5, 6], "not in its list: it has gone");
         s.ports[0].targets.remove(0);
         let far = BTreeMap::from([(id(2), Far::Silent)]);
-        let l = shares(&s, 0, View { local: &BTreeMap::new(), far: &far, node: &id(1) });
+        let l = shares(&s, 0, View { local: &BTreeMap::new(), far: &far, node: &id(1), known: None });
         assert_eq!(l[0].copies.len(), 2, "nobody else is left, so they are tried");
+        let (far, only) = (BTreeMap::new(), BTreeSet::from([s.ports[0].targets[0].address]));
+        let l = shares(&s, 0, View { local: &BTreeMap::new(), far: &far, node: &id(1), known: Some(&only) });
+        assert_eq!(l[0].copies.len(), 1, "the rules do not know the other one yet");
     }
     #[test]
     fn counts_of_the_kernel() {

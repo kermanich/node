@@ -930,8 +930,29 @@ pub async fn moves(c: &Arc<Core>) {
     let mut dice = Dice::new();
     cl.open_network().await;
     let client = cl.copies("client", "c").await.remove(0);
-    let mut shop_copies = cl.copies("shop", "v1").await;
-    cl.open_network().await;
+    let workload = Id::fresh();
+    let copy = || {
+        let mut a = probe(&cl.image, "shop", "v1");
+        a.workload_id = workload.clone();
+        a
+    };
+    let mut shop_copies = vec![];
+    for (i, m) in cl.m.iter().enumerate() {
+        let a = copy();
+        m.core.assign(&a);
+        shop_copies.push((i, m.core.ready(&a.copy).await));
+    }
+    // Closed, with the one permission that is needed. Each new copy has to become known in time.
+    let caller = cl.m[client.0].core.wanted.lock().unwrap().copies[&client.1.copy].workload_id.clone();
+    let allow = |udp| Allow {
+        from: End::Workload(caller.clone()),
+        to: End::Workload(workload.clone()),
+        port: None,
+        udp,
+        because: "client.yaml:1".into(),
+    };
+    let allows = [allow(false), allow(true)];
+    cl.put(cl.network(&allows, true)).await;
     let id = Id::fresh();
     let service = |l: &[(usize, CopyState)]| {
         let to: Vec<(&CopyState, &str)> = l.iter().map(|c| (&c.1, "v1")).collect();
@@ -970,13 +991,24 @@ pub async fn moves(c: &Arc<Core>) {
     for _ in 0..replacements {
         // A new copy somewhere, then an old one goes. The order to stop comes at once.
         let m = dice.roll(cl.m.len() as u64) as usize;
-        let a = probe(&cl.image, "shop", "v1");
+        let a = copy();
         cl.m[m].core.assign(&a);
         shop_copies.push((m, cl.m[m].core.ready(&a.copy).await));
+        let news = cl.network(&allows, true);
+        let services_first = dice.roll(2) == 0;
+        let tell = || cl.m.iter().zip(news).for_each(|(m, s)| m.core.network_change(s));
+        let mut tell = Some(tell);
+        if !services_first {
+            tell.take().unwrap()();
+        }
         let old = shop_copies.remove(dice.roll(3) as usize);
         let revision = cl.many.next();
         for m in &cl.m {
             m.core.services_change(services(revision, vec![service(&shop_copies)]));
+        }
+        if let Some(tell) = tell {
+            sleep(Duration::from_millis(dice.roll(100))).await;
+            tell();
         }
         // Sometimes the others hear of it only from the machine itself.
         if dice.roll(2) == 0 {
@@ -999,6 +1031,7 @@ pub async fn moves(c: &Arc<Core>) {
     let bad: Vec<_> = all.iter().filter(|r| r["failed"] != 0).collect();
     assert!(bad.is_empty(), "{bad:?}");
 
+    cl.open_network().await;
     slow_neighbours(&cl, &client, &mut shop_copies, &service).await;
     lasting(&cl, &client).await;
     secrets(&cl).await;

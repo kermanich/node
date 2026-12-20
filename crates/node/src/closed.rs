@@ -293,7 +293,7 @@ mod tests {
     fn text(s: &NetworkState) -> String {
         let own = Own::from([(id(50), (Ipv4Addr::new(100, 64, 0, 5), id(100)))]);
         let (local, far) = (BTreeMap::<Id, Local>::new(), BTreeMap::<Id, Far>::new());
-        let view = View { local: &local, far: &far, node: &id(1) };
+        let view = View { local: &local, far: &far, node: &id(1), known: None };
         let proxied = Proxied::new();
         ruleset(&Picture { services: &[], view, network: s, own: &own, edge: None, proxied: &proxied }, "x")
     }

@@ -49,6 +49,8 @@ const USER: u32 = 101;
 const CONFIRM: Duration = Duration::from_secs(10);
 /// After a failure the kernel serves until Envoy has been healthy for this long.
 const PROBATION: Duration = Duration::from_secs(30);
+/// Two checks that fail within this time are enough to leave it.
+const STEADY: Duration = Duration::from_secs(5);
 /// Requests of a version that gets no more may still run. Its cluster stays this long.
 const REST_MS: u64 = 600_000;
 
@@ -309,8 +311,11 @@ impl EdgeProxy {
             }
             n.assign(self.assignment.clone()).await;
             if self.admin("/ready").await.is_ok() {
-                failed = 0;
                 let since = *healthy_since.get_or_insert_with(Instant::now);
+                // One that falls over again and again answers in between.
+                if since.elapsed() > STEADY {
+                    failed = 0;
+                }
                 if !self.state().serves && (!broke || since.elapsed() > PROBATION) {
                     let mut st = self.one.lock().await;
                     if let Err(why) = self.bring(&mut st, &n, true).await {
@@ -322,10 +327,10 @@ impl EdgeProxy {
                 continue;
             }
             failed += 1;
+            healthy_since = None;
             if failed < 2 {
                 continue;
             }
-            healthy_since = None;
             if self.state().serves {
                 broke = true;
                 let why = "Envoy does not answer, the kernel leads connections until it is healthy again";

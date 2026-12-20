@@ -257,6 +257,8 @@ struct Result_ {
     /// Milliseconds since the start of the first and the last failure.
     failed_from: u64,
     failed_to: u64,
+    /// Single failures long after the first one: when, and what.
+    late: Vec<(u64, String)>,
     millis: u64,
     /// Slowest answer.
     worst: u64,
@@ -268,6 +270,9 @@ impl Result_ {
         let at = at.as_millis() as u64;
         if self.failed == 0 {
             self.failed_from = at;
+        }
+        if at > self.failed_from + 1000 && self.late.len() < 30 {
+            self.late.push((at, e.clone()));
         }
         (self.failed, self.failed_to) = (self.failed + 1, at);
         *self.errors.entry(e).or_default() += 1;

@@ -12,5 +12,4 @@ Compared with [`spec4.md`](spec4.md). Section 10 there lists what was built diff
 | A program that does not read its renewed certificate | is not reported |
 | `sidecar`, processes of the host, the runtime's socket for `NodeService` | only network, folders, devices and capabilities |
 | Finding foreign rules on the host | a firewall that drops our packets shows only as "does not answer" |
-| More than 253 copies on one node | – |
 | Subsets of targets above 200 copies | every node has every copy in its rules |
