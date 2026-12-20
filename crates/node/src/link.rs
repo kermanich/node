@@ -24,6 +24,12 @@ enum Lane {
     NetworkChange(NetworkChange),
     Edge(Edge),
 }
+/// A core that is stopped in the middle of a greeting, or has lost its power, says nothing more.
+const ANSWER: Duration = Duration::from_secs(30);
+async fn greeted(link: &mut Link<FromNode, ToNode>) -> Result<Option<ToNode>, String> {
+    let late = |_| format!("it has not answered our hello for {} s", ANSWER.as_secs());
+    tokio::time::timeout(ANSWER, link.inn.recv()).await.map_err(late)
+}
 /// Why a conversation ended.
 enum End {
     Closed,
@@ -108,7 +114,7 @@ async fn talk<S: AsyncRead + AsyncWrite + Send + 'static>(n: &Arc<Node>, s: S) -
     link.out.send(FromNode::Holding(n.holding())).await.map_err(closed)?;
     // Nobody hears anything else, and gives no order, before he has proven to lead.
     loop {
-        match link.inn.recv().await {
+        match greeted(&mut link).await? {
             None => return Ok(End::Closed),
             Some(ToNode::NotLeader { leader }) => return Ok(End::Elsewhere(leader)),
             Some(ToNode::Refused { why }) => return Err(format!("the core refused this node: {why}")),
@@ -323,4 +329,21 @@ async fn undo_if_locked_out(n: Arc<Node>, revision: u64, before: NetworkState) {
     let why = "no core can be reached since the change of the machine's firewall, so the old one is back";
     log!("network: {why} ({r:?})");
     n.out.send(FromNode::NetworkRefused { revision, why: why.into() });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_core_that_goes_silent_is_left() {
+        let (near, far) = tokio::io::duplex(4096);
+        let (mut link, core) = (Link::<FromNode, ToNode>::new(near), Link::<ToNode, FromNode>::new(far));
+        core.out.send(ToNode::Cores(vec![])).await.unwrap();
+        assert!(matches!(greeted(&mut link).await, Ok(Some(ToNode::Cores(_)))));
+        // The connection stays open, but nobody says anything more.
+        assert!(greeted(&mut link).await.unwrap_err().contains("30 s"));
+        drop(core);
+        assert!(matches!(greeted(&mut link).await, Ok(None)));
+    }
 }

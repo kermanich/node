@@ -232,7 +232,14 @@ impl Lvm {
             self.loop_file(&g)?;
         }
         sys::run("vgs", &[&g]).map_err(|e| format!("volume group `{g}`: {e}"))?;
-        sys::run("vgchange", &["-ay", &g])?;
+        if let Err(why) = sys::run("vgchange", &["-ay", &g]) {
+            // Killed in the middle, it leaves the parts of the pool active without the pool, and refuses from
+            // then on. LVM switches off only parts that nobody uses.
+            let (meta, data) = (format!("{g}/{POOL}_tmeta"), format!("{g}/{POOL}_tdata"));
+            sys::run("lvchange", &["-an", &meta, &data]).map_err(|_| why)?;
+            log!("{g}: the pool was only half active");
+            sys::run("vgchange", &["-ay", &g])?;
+        }
         if sys::run("lvs", &[&format!("{g}/{POOL}")]).is_err() {
             let free = sys::run("vgs", &["--noheadings", "--units", "b", "--nosuffix", "-o", "vg_free", &g])?;
             let free: u64 = free.trim().parse().map_err(|_| "vgs gave no size".to_owned())?;
