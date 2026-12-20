@@ -228,6 +228,37 @@ fn nothing_left(want: usize) {
     assert_eq!(count("grep -c ' /run/kermanich-node/copies/[^/]* ' /proc/self/mountinfo"), want, "mounts");
 }
 
+/// A hundred copies come and go together, behind one service that Envoy serves.
+pub async fn crowd(c: &Arc<Core>) {
+    let all: Vec<Assignment> = (0..100).map(|i| web(&format!("crowd{i}"), "x")).collect();
+    let begin = std::time::Instant::now();
+    all.iter().for_each(|a| c.assign(a));
+    let mut there = vec![];
+    for a in &all {
+        there.push(c.ready(&a.copy).await);
+    }
+    println!("100 copies ready after {:.1} s", begin.elapsed().as_secs_f32());
+    let id = Id::fresh();
+    c.services(services(1, vec![service(&id, "web", 10, 80, &there.iter().collect::<Vec<_>>())]));
+    c.until("services in force", 10, |s| (s.applied.0 == 1).then_some(())).await;
+    c.until("the proxy serves", 90, |s| s.proxy.as_ref().is_some_and(|p| p.serves).then_some(())).await;
+    let load = Load::start((VIP, 80), "x", 200);
+    sleep(Duration::from_secs(2)).await;
+    let begin = std::time::Instant::now();
+    all[..95].iter().for_each(|a| c.stop(&a.copy));
+    for a in &all[..95] {
+        c.gone(&a.copy).await;
+    }
+    let took = begin.elapsed();
+    let (good, bad) = load.end().await;
+    println!("95 of them gone after {:.1} s, {good} requests good, {bad} failed", took.as_secs_f32());
+    assert_eq!(bad, 0);
+    assert!(took < Duration::from_secs(20));
+    for a in &all[95..] {
+        c.stop(&a.copy);
+        c.gone(&a.copy).await;
+    }
+}
 pub async fn thirty(c: &Arc<Core>) {
     let mut want: BTreeMap<Id, Assignment> = BTreeMap::new();
     let begin = std::time::Instant::now();

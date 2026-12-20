@@ -8,7 +8,7 @@ use kermanich_model::Id;
 use kermanich_proto::{network::Peer, wire::Link};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex,
@@ -39,18 +39,34 @@ pub enum Standing {
 }
 /// What this node knows about another one.
 pub enum Far {
-    /// It does not answer at all.
-    Silent,
-    /// It answers, but has not said anything about its copies.
-    Unknown,
+    /// It does not answer at all. With the copies that were leaving or had gone before.
+    Silent(BTreeSet<Id>),
+    /// It answers, but has not said anything about its copies. With the same.
+    Unknown(BTreeSet<Id>),
     Here(Here),
 }
 impl Far {
+    /// Keeps what `before` knew about copies that get nothing more: a node that falls silent does not
+    /// bring them back. `there`: its copies in the services. One that comes later is not taken for gone.
+    pub fn after(self, before: Option<&Far>, there: impl Iterator<Item = Id>) -> Far {
+        let silent = matches!(self, Far::Silent(_));
+        let (Far::Silent(mut gone) | Far::Unknown(mut gone)) = self else { return self };
+        match before {
+            Some(Far::Silent(b) | Far::Unknown(b)) => gone.extend(b.iter().cloned()),
+            Some(Far::Here(l)) => {
+                gone.extend(l.iter().filter(|c| *c.1 == Standing::Leaving).map(|c| c.0.clone()));
+                gone.extend(there.filter(|c| !l.contains_key(c)));
+            }
+            None => {}
+        }
+        if silent { Far::Silent(gone) } else { Far::Unknown(gone) }
+    }
     /// How a copy there counts. `None`: as any other.
     pub fn local(&self, copy: &Id) -> Option<Local> {
         match self {
-            Far::Silent => Some(Local::NotReady),
-            Far::Unknown => None,
+            Far::Silent(gone) | Far::Unknown(gone) if gone.contains(copy) => Some(Local::Leaving),
+            Far::Silent(_) => Some(Local::NotReady),
+            Far::Unknown(_) => None,
             Far::Here(l) => match l.get(copy) {
                 Some(Standing::Ready) => None,
                 Some(Standing::NotReady) => Some(Local::NotReady),
@@ -228,11 +244,11 @@ async fn ask(n: &Node, p: &Peer) {
             End::Silent if silent != Some(true) => {
                 log!("node {} does not answer, so it gets no new connections", p.name);
                 silent = Some(true);
-                n.far(&p.node, Far::Silent).await;
+                n.far(&p.node, Far::Silent(BTreeSet::new())).await;
             }
             End::NoAgent if silent == Some(true) => {
                 silent = None;
-                n.far(&p.node, Far::Unknown).await;
+                n.far(&p.node, Far::Unknown(BTreeSet::new())).await;
             }
             _ => {}
         }

@@ -104,6 +104,7 @@ Size: 10,000–12,000 lines including tests *(estimate)*. With the core's part, 
 | A node is taken out of traffic by its neighbours after 3 s. The core's 15 and 30 s decide about its copies | calls should not wait for a decision about copies |
 | Only answers rest on the connection. Packets of a permitted direction are looked up one by one | a permission that is taken back ends open connections at once |
 | Lists travel as changes with a checksum on each one. If it does not fit, the node asks for the whole list | – |
+| In a closed network, programs on a machine itself always reach the copies of that machine. Copies on other machines only with a rule for nodes | the agent's own checks come from there, and root on a machine can enter its copies anyway. Kubernetes leaves the same gap. An ordinary user of the machine gets through as well |
 | Copies with host access get their own root file system, no user namespace, and exactly the folders, devices and capabilities of the grant | folders with the agent's own files are refused even under a grant |
 | The host's firewall goes back to the last one that worked if the node loses the core within 60 s of a change | as planned, with the core as the witness |
 
@@ -125,3 +126,9 @@ Measured on three VMs with 3 GB each, on a computer that was busy with other bui
 | Certificates of 30 s: renewed after 15 s, also over a restart of the agent; courier away | certificate and key always fit; the old one stays, one alert, no restart |
 
 Each rule was switched off once to see a test fail: asking the neighbours before a stop (208 of 6,000 connections failed), the check of both ends, unknown senders, a copy's own address, the owner of the table, old leaders, the packet size, the agent's own folders. A finding: on our links the kernel's own reverse path check drops false senders as well, so the test turns that check off first.
+
+Later changes: a copy of another node gets calls only once the closed network's list knows its address (otherwise it would be called before the rules let the answer through). Changes that arrive together go into one kernel transaction (`changes.rs`): 95 of 100 copies stopped at once are gone after 8.7 s without a failed request.
+
+When a node falls silent or loses its agent, the others keep in mind which of its copies were leaving or had gone, until its next list. A copy that came later is not taken for gone.
+
+Open: with the Mac at a load above 50, the test "a machine disappears" fails its limit of 5 s (34 to 61 of 20,000 calls, spread over 14 to 46 s), with and without the last change. At lower load it passed. Starved VMs are the likely reason, not a proven one.

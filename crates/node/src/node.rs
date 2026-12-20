@@ -1,5 +1,6 @@
 //! The agent: what is on disk, one worker per copy, and the real machine behind them.
 use crate::{
+    changes::{Change, Changes},
     checks,
     copy::{Held, Host, Kept, Msg, Step, Trouble, Worker},
     edge::{self, EdgeProxy},
@@ -81,6 +82,7 @@ pub struct Node {
     pub identity: Identity,
     pub volumes: Arc<Mutex<Volumes<Lvm>>>,
     pub traffic: Arc<Mutex<Traffic>>,
+    changes: Arc<Changes>,
     pub names: Names,
     pub out: Outbox,
     pub edge: EdgeProxy,
@@ -112,6 +114,7 @@ impl Node {
         dir(s.run.join("volumes"), 0o700)?;
         let names = Names::default();
         let traffic = Traffic::new(&s.data, &s.run, s.hosts_file.clone(), names.clone(), s.node.clone())?;
+        let traffic = Arc::new(Mutex::new(traffic));
         let courier = if s.joined.is_some() { &s.run } else { &s.peers }.join("courier.sock");
         let freed = read_json(&s.data.join("slots")).unwrap_or_default().unwrap_or_default();
         Ok(Arc::new(Node {
@@ -119,7 +122,8 @@ impl Node {
             identity: Identity::default(),
             secrets: Secrets::new(&s.data.join("node.key"), courier, &s.installation, &s.node),
             volumes: Arc::new(Mutex::new(Volumes::new(s.data.join("volumes"), Lvm::new(&s))?)),
-            traffic: Arc::new(Mutex::new(traffic)),
+            changes: Changes::new(traffic.clone()),
+            traffic,
             names,
             out: Outbox::default(),
             edge: EdgeProxy::new(&s)?,
@@ -414,8 +418,7 @@ impl Node {
     }
     /// Another node has said something about its copies, or nothing for too long.
     pub async fn far(&self, node: &Id, f: Far) {
-        let (t, id) = (self.traffic.clone(), node.clone());
-        if let Err(e) = sys::blocking(move || t.lock().unwrap().set_far(&id, f)).await {
+        if let Err(e) = self.changes.put(Change::Far(node.clone(), f)).await {
             log!("services: {e}");
         }
         if let Err(e) = self.edge.follow(self).await {
@@ -424,20 +427,19 @@ impl Node {
     }
     /// Returns when nothing here sends to this copy of another node.
     pub async fn far_leaves(&self, node: &Id, copy: &Id) -> Option<Ipv4Addr> {
-        let (t, id, c) = (self.traffic.clone(), node.clone(), copy.clone());
-        let r = sys::blocking(move || t.lock().unwrap().far_leaves(&id, &c)).await;
+        let r = self.changes.put(Change::FarLeaves(node.clone(), copy.clone())).await;
         if let Err(e) = self.edge.follow(self).await {
             log!("proxy: {e}");
         }
-        r.map_err(|e| log!("services: {e}")).ok().flatten()
+        r.map_err(|e| log!("services: {e}")).ok()?.address
     }
-    /// Images that some assignment names. `None` when an assignment cannot be read: then nothing
-    /// may be removed.
     /// Everything on disk that can be read.
     pub fn assignments(&self) -> Vec<Assignment> {
         let all = fs::read_dir(self.s.data.join("copies")).into_iter().flatten().flatten();
         all.filter_map(|e| wire::decode(&fs::read(e.path().join("assignment")).ok()?).ok()).collect()
     }
+    /// Images that some assignment names. `None` when an assignment cannot be read: then nothing
+    /// may be removed.
     pub fn used_images(&self) -> Option<BTreeSet<String>> {
         let mut used = BTreeSet::new();
         for e in fs::read_dir(self.s.data.join("copies")).ok()? {
@@ -457,15 +459,14 @@ impl Node {
             let layers = i.layers.iter().map(|l| self.images.layer(l)).collect();
             list.push((i, layers));
         }
-        {
-            let mut t = self.traffic.lock().unwrap();
-            if let Some(why) = &t.stuck {
-                return Err(("RulesNotLoaded", format!("the kernel did not take the last rules: {why}")));
-            }
-            if !edge::is_proxy(&a.copy) {
-                t.set_own(&a.copy, Some((own_address(a, slot), a.workload_id.clone())))
-                    .map_err(|e| ("RulesNotLoaded", e))?;
-            }
+        if let Some(why) = &self.traffic.lock().unwrap().stuck {
+            return Err(("RulesNotLoaded", format!("the kernel did not take the last rules: {why}")));
+        }
+        if !edge::is_proxy(&a.copy) {
+            let who = (own_address(a, slot), a.workload_id.clone());
+            self.changes
+                .put_now(Change::Own(a.copy.clone(), Some(who)))
+                .map_err(|e| ("RulesNotLoaded", e))?;
         }
         let opened = match a.secrets.is_empty() {
             true => Opened { values: vec![] },
@@ -618,8 +619,7 @@ impl Host for Node {
         {
             log!("copy {}: cannot remove its folder: {e}", s.copy);
         }
-        let (t, c) = (self.traffic.clone(), s.copy.clone());
-        if let Err(e) = sys::blocking(move || t.lock().unwrap().set_own(&c, None)).await {
+        if let Err(e) = self.changes.put(Change::Own(s.copy.clone(), None)).await {
             log!("network: {e}");
         }
         self.revisions.lock().unwrap().remove(&s.copy);
@@ -644,10 +644,9 @@ impl Host for Node {
         if edge::is_proxy(copy) {
             return;
         }
-        let (t, c) = (self.traffic.clone(), copy.clone());
-        match sys::blocking(move || t.lock().unwrap().set_local(&c, local)).await {
-            Ok(false) => return,
-            Ok(true) => self.neighbours.tell(),
+        match self.changes.put(Change::Local(copy.clone(), local)).await {
+            Ok(d) if d.known => return,
+            Ok(_) => self.neighbours.tell(),
             Err(e) => log!("services: {e}"),
         }
         // Envoy has to confirm as well, but a copy does not wait for ever.

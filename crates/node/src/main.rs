@@ -1,5 +1,6 @@
 //! `kermanich-node`: the agent on every machine.
 mod bundle;
+mod changes;
 mod checks;
 mod closed;
 mod copy;

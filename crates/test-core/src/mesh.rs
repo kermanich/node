@@ -153,6 +153,56 @@ fn connections(n: &VersionNumbers) -> &ConnectionCounts {
     n.connections.known().unwrap_or_else(|| panic!("{n:?}"))
 }
 
+/// Calls that come in through the edge, of both kinds on the same listener. A plain answer has no
+/// grpc-status, and that must not count as an error.
+pub async fn edge_numbers(c: &Arc<Core>) {
+    let s = Shop::open(c).await;
+    c.services(s.services(1, 1, 0));
+    c.in_force(1).await;
+    let rule =
+        |path: &str, port| EdgeRule { path: path.into(), service: s.id.clone(), port, timeout_ms: 5000 };
+    let host = EdgeHost {
+        route: "Route/shop".into(),
+        hosts: vec!["shop.example.test".into()],
+        http: HttpMode::Serve,
+        rules: vec![rule("/", 80), rule("/t.Shop/", 81)],
+    };
+    c.edge(Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![host] });
+    c.until("the edge is in force", 200, |s| (s.applied.1 == 1).then_some(())).await;
+    c.proxy_serves(true, 120).await;
+    std::fs::write("/tmp/grpc-empty", [0u8; 5]).unwrap();
+    let call = |path: &str, more: &str| {
+        sh(&format!(
+            "curl -s -m 5 -o /dev/null -w '%{{http_code}}' --cacert /var/lib/kermanich-node/edge-ca.pem --resolve shop.example.test:443:127.0.0.1 {more} https://shop.example.test{path}"
+        ))
+    };
+    let grpc = "--http2 -H 'content-type: application/grpc' -H 'te: trailers' --data-binary @/tmp/grpc-empty";
+    for (path, more, times, code) in [
+        ("/", "", 10, "200"),
+        ("/", "--http2", 5, "200"),
+        ("/500", "", 4, "500"),
+        ("/404", "", 3, "404"),
+        ("/t.Shop/Good", grpc, 6, "200"),
+        ("/t.Shop/Fault", grpc, 2, "200"),
+        ("/t.Shop/NotFound", grpc, 1, "200"),
+    ] {
+        for _ in 0..times {
+            assert_eq!(call(path, more), code, "{path} {more}");
+        }
+    }
+    let (plain, g) = (c.numbers(&s.id, 80, "v1").await, c.numbers(&s.id, 81, "v1").await);
+    let of = |n: &VersionNumbers| (http(n).requests, http(n).errors, http(n).client_errors);
+    println!(
+        "through the edge: http {:?}, grpc {:?} (requests, errors, the caller's errors)",
+        of(&plain),
+        of(&g)
+    );
+    assert_eq!(of(&plain), (22, 4, 3));
+    assert_eq!(of(&g), (9, 2, 1));
+    c.edge(Edge { revision: 2, http_port: 80, https_port: 443, hosts: vec![] });
+    c.until("no routes", 60, |s| (s.applied.1 == 2).then_some(())).await;
+    c.forget_edge();
+}
 pub async fn weights(c: &Arc<Core>) {
     let s = Shop::open(c).await;
     c.services(s.services(1, 95, 5));

@@ -103,3 +103,5 @@ Measured in a VM with 6 shared CPUs and 3 GB, `node-test-core weights proxy-dies
 | Envoy frozen | 0 failed, the kernel leads after 2.4 s |
 | 100 weight changes, 1,000 requests a second | 0 failed; a change takes 0.18 s, the slowest 0.36 s |
 | Reported numbers against client and programs | equal |
+
+Envoy counts as recovered only after 5 healthy seconds, so one that falls over again and again is restarted with growing pauses.

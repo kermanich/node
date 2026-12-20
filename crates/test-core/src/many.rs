@@ -417,6 +417,32 @@ pub async fn talk(c: &Arc<Core>) {
     assert!(r["worst"].as_u64().unwrap() < 1_000, "{r}");
     println!("a service with copies on {} machines: http, tcp, udp, and from a machine itself", cl.m.len());
 
+    // A helper on each machine: callers only get their own.
+    let mut own = s.clone();
+    (own.id, own.address) = (Id::fresh(), Ipv4Addr::new(100, 112, 0, 21));
+    (own.names, own.same_node_only) = (strings(&["own.shop.laptop.internal"]), true);
+    let missing = {
+        let mut l = own.clone();
+        (l.id, l.address) = (Id::fresh(), Ipv4Addr::new(100, 112, 0, 22));
+        l.names = strings(&["missing.shop.laptop.internal"]);
+        l.ports.iter_mut().for_each(|p| p.targets.retain(|t| t.copy != all[0].1.copy));
+        l
+    };
+    cl.services(&[s.clone(), own, missing]).await;
+    for from in &all {
+        let before = count_at(&cl, from).await;
+        let r = cl.probe(from, "http own.shop.laptop.internal:80 / 5 60 0").await;
+        no_failure(&r);
+        let r = cl.probe(from, "tcp own.shop.laptop.internal:90 60").await;
+        no_failure(&r);
+        assert_eq!(count_at(&cl, from).await - before, 60, "every http call came here");
+    }
+    let t = Instant::now();
+    let r = cl.probe(&all[0], "tcp missing.shop.laptop.internal:90 5").await;
+    assert!(r["failed"] == 5 && t.elapsed() < Duration::from_secs(2), "no helper here: {r}");
+    println!("a helper on each machine is only called from its own machine");
+    cl.services(&[s.clone()]).await;
+
     // `PART=cuts` runs only that one.
     let part = std::env::var("PART").unwrap_or_default();
     let run = |name: &str| part.is_empty() || part == name;

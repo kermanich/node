@@ -4,6 +4,7 @@
 //! else can change or flush it, and it stays when we stop. Every change replaces the whole table in
 //! one transaction and is read back.
 use crate::{
+    changes::{Change, Done},
     closed, edge, log,
     neighbours::{Far, Here, Standing},
     net, sys, tunnel,
@@ -491,31 +492,45 @@ impl Traffic {
         }
         Ok(())
     }
-    /// The rules know a new copy before its program starts.
-    pub fn set_own(&mut self, copy: &Id, who: Option<(Ipv4Addr, Id)>) -> Result<(), String> {
-        let before = match who.clone() {
-            Some(w) => self.own.insert(copy.clone(), w),
-            None => self.own.remove(copy),
-        };
-        if before == who { Ok(()) } else { self.apply() }
-    }
     pub fn set_own_quietly(&mut self, copy: &Id, who: (Ipv4Addr, Id)) {
         self.own.insert(copy.clone(), who);
     }
-    pub fn set_far(&mut self, node: &Id, f: Far) -> Result<(), String> {
-        self.far.insert(node.clone(), f);
-        self.apply()
-    }
-    /// The copy's address, so that flows to it can be forgotten.
-    pub fn far_leaves(&mut self, node: &Id, copy: &Id) -> Result<Option<Ipv4Addr>, String> {
-        if let Some(Far::Here(l)) = self.far.get_mut(node) {
-            l.insert(copy.clone(), Standing::Leaving);
-        } else {
-            self.far.insert(node.clone(), Far::Here([(copy.clone(), Standing::Leaving)].into()));
+    /// Takes one change in. The caller applies, after as many of them as there are.
+    pub fn note(&mut self, c: Change) -> Done {
+        let (mut known, mut address) = (false, None);
+        match c {
+            Change::Local(copy, what) => {
+                let before = match what {
+                    Some(w) => self.local.insert(copy, w),
+                    None => self.local.remove(&copy),
+                };
+                known = before == what;
+            }
+            Change::Own(copy, who) => {
+                let before = match who.clone() {
+                    Some(w) => self.own.insert(copy, w),
+                    None => self.own.remove(&copy),
+                };
+                known = before == who;
+            }
+            Change::Far(node, f) => {
+                let all = self.services();
+                let all = all.iter().flat_map(|s| &s.ports).flat_map(|p| &p.targets);
+                let there = all.filter(|t| t.node.as_ref() == Some(&node)).map(|t| t.copy.clone());
+                let f = f.after(self.far.get(&node), there);
+                self.far.insert(node, f);
+            }
+            Change::FarLeaves(node, copy) => {
+                let mut all = self.services().iter().flat_map(|s| &s.ports).flat_map(|p| &p.targets);
+                // So that flows to it can be forgotten.
+                address = all.find(|t| t.copy == copy).map(|t| t.address);
+                match self.far.get_mut(&node) {
+                    Some(Far::Here(l)) => drop(l.insert(copy, Standing::Leaving)),
+                    _ => drop(self.far.insert(node, Far::Here([(copy, Standing::Leaving)].into()))),
+                }
+            }
         }
-        self.apply()?;
-        let mut all = self.services().iter().flat_map(|s| &s.ports).flat_map(|p| &p.targets);
-        Ok(all.find(|t| t.copy == *copy).map(|t| t.address))
+        Done { known, address }
     }
     /// What other nodes may know about the copies here.
     pub fn standings(&self) -> Here {
@@ -525,14 +540,6 @@ impl Traffic {
             Some(Local::Leaving) => Standing::Leaving,
         };
         self.own.keys().map(|c| (c.clone(), of(c))).collect()
-    }
-    /// True when something changed.
-    pub fn set_local(&mut self, copy: &Id, what: Option<Local>) -> Result<bool, String> {
-        let before = match what {
-            Some(w) => self.local.insert(copy.clone(), w),
-            None => self.local.remove(copy),
-        };
-        if before == what { Ok(false) } else { self.apply().map(|()| true) }
     }
     /// For copies that had gone before the start. The first `apply` takes it in.
     pub fn set_local_quietly(&mut self, copy: &Id, what: Local) {
@@ -816,18 +823,43 @@ mod tests {
             let l = shares(&s, 0, View { local: &BTreeMap::new(), far: &far, node: &id(1), known: None });
             l[0].copies.iter().map(|c| c.0.octets()[3]).collect::<Vec<_>>()
         };
-        assert_eq!(of(Far::Unknown), [5, 6, 7], "only its agent is away");
-        assert_eq!(of(Far::Silent), [5]);
+        assert_eq!(of(Far::Unknown(BTreeSet::new())), [5, 6, 7], "only its agent is away");
+        assert_eq!(of(Far::Silent(BTreeSet::new())), [5]);
         let here = |a, b| Far::Here([(id(6), a), (id(7), b)].into());
         assert_eq!(of(here(Standing::Ready, Standing::NotReady)), [5, 6]);
         assert_eq!(of(Far::Here([(id(6), Standing::Ready)].into())), [5, 6], "not in its list: it has gone");
         s.ports[0].targets.remove(0);
-        let far = BTreeMap::from([(id(2), Far::Silent)]);
+        let far = BTreeMap::from([(id(2), Far::Silent(BTreeSet::new()))]);
         let l = shares(&s, 0, View { local: &BTreeMap::new(), far: &far, node: &id(1), known: None });
         assert_eq!(l[0].copies.len(), 2, "nobody else is left, so they are tried");
         let (far, only) = (BTreeMap::new(), BTreeSet::from([s.ports[0].targets[0].address]));
         let l = shares(&s, 0, View { local: &BTreeMap::new(), far: &far, node: &id(1), known: Some(&only) });
         assert_eq!(l[0].copies.len(), 1, "the rules do not know the other one yet");
+    }
+    /// Falling silent, or losing its agent, brings no copy back that had gone.
+    #[test]
+    fn what_has_gone_stays_gone() {
+        let mut s = service(1, &[6, 7, 8]);
+        s.ports[0].targets.iter_mut().for_each(|t| t.node = Some(id(2)));
+        let there = || s.ports[0].targets.iter().map(|t| t.copy.clone());
+        // 6 is ready, 7 leaves, 8 is not in its list.
+        let last = Far::Here([(id(6), Standing::Ready), (id(7), Standing::Leaving)].into());
+        let silent = Far::Silent(BTreeSet::new()).after(Some(&last), there());
+        let no_agent = Far::Unknown(BTreeSet::new()).after(Some(&silent), there());
+        let again = Far::Silent(BTreeSet::new()).after(Some(&no_agent), there());
+        for f in [&silent, &no_agent, &again] {
+            assert_eq!(f.local(&id(7)), Some(Local::Leaving));
+            assert_eq!(f.local(&id(8)), Some(Local::Leaving));
+            assert_ne!(f.local(&id(6)), Some(Local::Leaving), "it was ready");
+            assert_ne!(f.local(&id(9)), Some(Local::Leaving), "it came later, nobody said that it has gone");
+        }
+        // Nobody else is left: only the one that may still be there is tried.
+        let far = BTreeMap::from([(id(2), silent)]);
+        let l = shares(&s, 0, View { local: &BTreeMap::new(), far: &far, node: &id(1), known: None });
+        assert_eq!(l[0].copies, [(Ipv4Addr::new(100, 64, 0, 6), 8080)]);
+        // Its next list is all that counts.
+        let back = Far::Here([(id(8), Standing::Ready)].into()).after(far.get(&id(2)), there());
+        assert_eq!(back.local(&id(8)), None);
     }
     #[test]
     fn counts_of_the_kernel() {
