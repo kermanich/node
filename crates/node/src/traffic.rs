@@ -265,8 +265,8 @@ table inet kermanich {{
 {edge}	}}
 	chain leaving {{
 		type nat hook postrouting priority srcnat - 5; policy accept;
-		ip saddr . ip daddr @self masquerade
-		ip saddr 127.0.0.0/8 oifname \"kc*\" masquerade
+		ip saddr . ip daddr @self snat ip to {me}
+		ip saddr 127.0.0.0/8 oifname \"kc*\" snat ip to {me}
 		ip saddr {me} oifname \"{link}\" tcp dport >= {first} snat ip to {outsider}
 		ip saddr {{ {copies}, {lasting} }} ip daddr != 100.64.0.0/10 masquerade
 	}}

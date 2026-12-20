@@ -83,7 +83,7 @@ pub trait Host: Send + Sync + 'static {
     fn machine_is_short(&self) -> bool;
     fn last_output(&self, copy: &Id, container: &str) -> String;
     fn report(&self, s: CopyState);
-    fn address(&self, slot: u8) -> std::net::Ipv4Addr;
+    fn address(&self, a: &Assignment, slot: u8) -> std::net::Ipv4Addr;
     fn now(&self) -> u64;
 }
 
@@ -128,7 +128,7 @@ impl<H: Host> Worker<H> {
     fn say(&mut self, phase: Phase, reason: &str, text: &str) {
         let mut s = self.said.clone();
         (s.phase, s.reason, s.text, s.revision) = (phase, reason.into(), text.into(), self.a.revision);
-        s.address = self.k.slot.map(|n| self.a.lasting_address.unwrap_or_else(|| self.h.address(n)));
+        s.address = self.k.slot.map(|n| self.h.address(&self.a, n));
         s.ready = phase == Phase::Running && self.k.ready;
         s.restarts = self.k.restarts;
         if s != self.said || s.at == 0 {

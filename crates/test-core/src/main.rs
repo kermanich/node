@@ -2,6 +2,7 @@
 //! machine, as root. A scenario that does not hold ends with a panic and a non-zero code.
 mod core;
 mod hard;
+mod host;
 mod load;
 mod make;
 mod many;
@@ -49,6 +50,7 @@ async fn main() {
     }
     c.connected().await;
     match name.as_str() {
+        "host" => host::host(&c).await,
         "basic" => simple::basic(&c).await,
         "order" => simple::order(&c).await,
         "failures" => simple::failures(&c).await,

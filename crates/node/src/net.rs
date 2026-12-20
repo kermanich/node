@@ -90,6 +90,11 @@ pub fn prepare_host() -> Result<(), String> {
     if !sys::run("ip", &["rule", "show", "fwmark", MARK])?.contains(MARK_TABLE) {
         sys::run("ip", &["rule", "add", "fwmark", MARK, "lookup", MARK_TABLE, "pref", "99"])?;
     }
+    // A proxy that an earlier agent started goes on, with what this agent needs.
+    let proxy = Slot(crate::edge::SLOT).link();
+    if Path::new("/sys/class/net").join(&proxy).exists() {
+        for_callers(&proxy)?;
+    }
     sys::sysctl("net/ipv4/ip_forward", "1").map_err(|e| format!("ip_forward: {e}"))
 }
 /// The proxy speaks with the addresses of its callers. On the machine the answers are led to its
@@ -98,7 +103,10 @@ fn for_callers(link: &str) -> Result<(), String> {
     sys::sysctl(&format!("net/ipv4/conf/{link}/rp_filter"), "2").map_err(|e| e.to_string())?;
     batch(&format!(
         "address replace {PROXY_LINK}/32 dev {link}\n\
-         route replace default dev {link} table {MARK_TABLE}\n"
+         route replace {}/32 dev {link}\n\
+         route replace default dev {link} table {MARK_TABLE}\n",
+        // The kernel drops a sender that it has no way back to.
+        machine_address()
     ))
 }
 

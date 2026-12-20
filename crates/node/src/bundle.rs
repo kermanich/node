@@ -16,6 +16,10 @@ pub struct Place<'a> {
     pub root: PathBuf,
     /// Folder with `user` and `net`.
     pub namespaces: PathBuf,
+    /// A copy that may use the machine has no user namespace, so its rights are real ones.
+    pub host: Option<&'a HostAccess>,
+    /// Path, `b` or `c`, major and minor number.
+    pub devices: Vec<(String, char, u32, u32)>,
     pub first_id: u32,
     pub id_count: u32,
     pub user: (u32, u32),
@@ -35,7 +39,7 @@ const ROOT_USER: [&str; 6] =
 pub const CALLERS: &str = "addresses-of-callers";
 
 /// What this agent can do beyond the first protocol. The core asks for it with `needs`.
-pub const ABLE: [&str; 1] = ["lasting-address"];
+pub const ABLE: [&str; 2] = ["lasting-address", "host-access"];
 
 /// Says no before anything is started.
 pub fn refuse(a: &Assignment) -> Result<(), String> {
@@ -49,6 +53,9 @@ pub fn refuse(a: &Assignment) -> Result<(), String> {
     }
     if a.lasting_address.is_some_and(|l| !crate::net::within(l, crate::net::RANGES[1])) {
         return Err("the address of the copy is not in the range of lasting addresses".into());
+    }
+    if let Some(h) = &a.host {
+        refuse_host(a, h)?;
     }
     for c in &a.containers {
         for r in &c.relax {
@@ -76,6 +83,35 @@ pub fn refuse(a: &Assignment) -> Result<(), String> {
         }
     }
     order(a).map(drop)
+}
+
+/// The core has checked the grant. Here only what would break the node itself is refused.
+fn refuse_host(a: &Assignment, h: &HostAccess) -> Result<(), String> {
+    if h.grant.is_empty() {
+        return Err("access to the machine names no grant".into());
+    }
+    let plain = |p: &str| p.starts_with('/') && !Path::new(p).components().any(|c| c.as_os_str() == "..");
+    let cap = |c: &&String| {
+        c.strip_prefix("CAP_").is_some_and(|c| c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+    };
+    if let Some(c) = h.capabilities.iter().find(|c| !cap(c)) {
+        return Err(format!("`{c}` is not a capability"));
+    }
+    if let Some(d) = h.devices.iter().find(|d| !d.starts_with("/dev/") || !plain(d)) {
+        return Err(format!("`{d}` is not a device"));
+    }
+    for f in &h.folders {
+        if !plain(&f.from) || !plain(&f.path) || !a.containers.iter().any(|c| c.name == f.container) {
+            return Err(format!("the folder `{}` of the machine cannot be used", f.from));
+        }
+        // Keys, envelopes and the rules of other copies.
+        let from = Path::new(&f.from);
+        let ours = ["/var/lib/kermanich", "/var/lib/kermanich-node", "/run/kermanich", "/run/kermanich-node"];
+        if ours.iter().any(|o| Path::new(o).starts_with(from) || from.starts_with(o)) {
+            return Err(format!("`{}` contains the agent's own files", f.from));
+        }
+    }
+    Ok(())
 }
 
 /// Indexes of the containers in start order: what `after` names comes first, main last.
@@ -188,13 +224,15 @@ pub fn role(r: Role) -> plan::Role {
 /// `config.json` of the OCI runtime specification.
 pub fn config(c: &Container, image: &images::Config, p: &Place) -> Result<Value, String> {
     let relaxed = |what: &str| c.relax.iter().any(|r| r == what);
-    let caps: &[&str] = match () {
-        () if relaxed(CALLERS) => &["CAP_NET_RAW"],
-        () if relaxed("root-user") => &ROOT_USER,
-        () => &[],
+    let mut caps: Vec<&str> = match () {
+        () if relaxed(CALLERS) => vec!["CAP_NET_RAW"],
+        () if relaxed("root-user") => ROOT_USER.into(),
+        () => vec![],
     };
+    let granted = p.host.map_or(&[][..], |h| &h.capabilities[..]);
+    caps.extend(granted.iter().map(String::as_str));
     // Without root a program only keeps what is also ambient.
-    let ambient: &[&str] = if relaxed(CALLERS) { caps } else { &[] };
+    let ambient: &[&str] = if relaxed(CALLERS) || !granted.is_empty() { &caps } else { &[] };
     let workdir = c.workdir.clone().unwrap_or_else(|| image.working_dir.clone());
     let workdir = if workdir.starts_with('/') { workdir } else { format!("/{workdir}") };
     let env: Vec<String> = p.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -220,6 +258,19 @@ pub fn config(c: &Container, image: &images::Config, p: &Place) -> Result<Value,
         mounts.push(json!({"destination": to, "type": "bind", "source": from,
             "options": ["bind", "rprivate", "nosuid", "nodev", ro]}));
     }
+    let mut namespaces = vec![
+        json!({"type": "pid"}),
+        json!({"type": "mount"}),
+        json!({"type": "ipc"}),
+        json!({"type": "uts"}),
+        json!({"type": "cgroup"}),
+    ];
+    if p.host.is_none() {
+        namespaces.push(json!({"type": "user", "path": p.namespaces.join("user")}));
+    }
+    if !p.host.is_some_and(|h| h.network) {
+        namespaces.push(json!({"type": "network", "path": p.namespaces.join("net")}));
+    }
     let map = json!([{"containerID": 0, "hostID": p.first_id, "size": p.id_count}]);
     let mut unified = json!({
         "memory.oom.group": "1",
@@ -229,7 +280,7 @@ pub fn config(c: &Container, image: &images::Config, p: &Place) -> Result<Value,
     if let Some(max) = c.cpu_max_milli {
         unified["cpu.max"] = json!(format!("{} 100000", max.max(10) * 100));
     }
-    Ok(json!({
+    let mut config = json!({
         "ociVersion": "1.0.2",
         "hostname": p.hostname,
         "root": {"path": p.root, "readonly": !relaxed("writable-root")},
@@ -252,11 +303,7 @@ pub fn config(c: &Container, image: &images::Config, p: &Place) -> Result<Value,
             "cgroupsPath": format!("/kermanich/{}/{}", p.copy, c.name),
             "uidMappings": map,
             "gidMappings": map,
-            "namespaces": [
-                {"type": "user", "path": p.namespaces.join("user")},
-                {"type": "network", "path": p.namespaces.join("net")},
-                {"type": "pid"}, {"type": "mount"}, {"type": "ipc"}, {"type": "uts"}, {"type": "cgroup"},
-            ],
+            "namespaces": namespaces,
             "resources": {
                 "memory": {"limit": c.memory_bytes},
                 "pids": {"limit": c.processes.max(1)},
@@ -268,7 +315,24 @@ pub fn config(c: &Container, image: &images::Config, p: &Place) -> Result<Value,
                 "/proc/sysrq-trigger", "/sys/firmware", "/sys/devices/virtual/powercap", "/sys/kernel"],
             "readonlyPaths": ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys"],
         },
-    }))
+    });
+    if p.host.is_some() {
+        let l = &mut config["linux"];
+        // Nothing is shifted without a user namespace.
+        for k in ["uidMappings", "gidMappings"] {
+            l.as_object_mut().expect("made above").remove(k);
+        }
+        l["devices"] = p.devices.iter().map(|(path, kind, major, minor)| {
+            json!({"path": path, "type": kind.to_string(), "major": major, "minor": minor, "fileMode": 432,
+                "uid": p.user.0, "gid": p.user.1})
+        }).collect();
+        // The usual harmless ones are added by the runtime.
+        let one = |(_, kind, major, minor): &(String, char, u32, u32)| json!({"allow": true, "type": kind.to_string(), "major": major, "minor": minor, "access": "rw"});
+        l["resources"]["devices"] = std::iter::once(json!({"allow": false, "access": "rwm"}))
+            .chain(p.devices.iter().map(one))
+            .collect();
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -328,6 +392,8 @@ pub mod tests {
             hostname: "h",
             root: "/r".into(),
             namespaces: "/ns".into(),
+            host: None,
+            devices: vec![],
             first_id: 1_000_000_000,
             id_count: 65_536,
             user: (1000, 1000),

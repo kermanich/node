@@ -8,6 +8,7 @@ use std::{
     fmt::Write as _,
     fs, io,
     io::Write as _,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Mutex,
@@ -96,7 +97,13 @@ impl Tunnel {
     /// Others may remove routes, which the kernel does not protect.
     fn routed(&self) -> bool {
         let t = fs::read_to_string("/proc/net/route").unwrap_or_default();
-        t.lines().filter(|l| l.starts_with(LINK)).count() >= 2
+        // Addresses are written there as the bytes lie in memory.
+        let there = |range: &str| {
+            let a: Ipv4Addr = range.split('/').next().and_then(|a| a.parse().ok()).expect("a constant");
+            let hex = format!("{:08X}", u32::from_ne_bytes(a.octets()));
+            t.lines().any(|l| l.split_whitespace().take(2).eq([LINK, hex.as_str()]))
+        };
+        there(net::COPIES) && there(net::LASTING)
     }
     fn check(&self, peers: &[Peer]) -> Result<(), String> {
         let t = sys::run("wg", &["show", LINK, "allowed-ips"])?;

@@ -288,6 +288,8 @@ impl Many {
         let name = format!("n{}", n + 1);
         let (node, address) = (Id::from_parts(7, n.into()), Ipv4Addr::new(100, 64, n, 1));
         let core = Arc::new(Core::default());
+        // Nodes remember the term, also between two runs.
+        core.term.store(self.next(), Relaxed);
         let unknown = PublicKey([0; 32]);
         let mut m = Machine { core, node, name: name.clone(), at, address, key: unknown };
         let here = vec![CoreAt { address: (me, CORE_PORT).into(), key: self.key.public() }];
@@ -400,7 +402,9 @@ pub async fn talk(c: &Arc<Core>) {
         let r = cl.probe(from, "http shop.shop.laptop.internal:80 / 10 3000 0").await;
         no_failure(&r);
         assert_eq!(count(&r, "v1 200"), 3000);
-        assert_eq!(r["seen"].as_object().unwrap().len(), 1, "{r}");
+        // A copy that calls itself through the service sees its machine instead.
+        let callers = [at(&from.1).to_string(), cl.m[from.0].address.to_string()];
+        assert!(r["seen"].as_object().unwrap().keys().all(|k| callers.contains(k)), "{r}");
         let r = cl.probe(from, "tcp shop.shop.laptop.internal:90 300").await;
         no_failure(&r);
         let r = cl.probe(from, "udp shop.shop.laptop.internal:91 300").await;
@@ -409,6 +413,8 @@ pub async fn talk(c: &Arc<Core>) {
     let r = cl.m[1].sh("node-test-probe http shop.shop.laptop.internal:80 / 5 300 0").await;
     let r: Value = serde_json::from_str(&r).unwrap_or_else(|_| panic!("{r}"));
     no_failure(&r);
+    // A target that cannot answer this caller would only show as a wait.
+    assert!(r["worst"].as_u64().unwrap() < 1_000, "{r}");
     println!("a service with copies on {} machines: http, tcp, udp, and from a machine itself", cl.m.len());
 
     forged(&cl, &all).await;
@@ -458,7 +464,6 @@ async fn forged(cl: &Cluster, all: &[(usize, CopyState)]) {
     assert!(n.parse::<u32>().unwrap() >= 5, "an address of its own range gets through and is seen: {n}");
     let (n, _) = tokio::join!(seen(victim), cl.m[1].sh(&bad));
     assert_eq!(n, "0", "an address of another machine");
-    cl.m[1].sh(&format!("ip route replace {}/32 dev kermw; true", at(&c.1))).await;
     let after = count_at(cl, a).await;
     assert_eq!(after - before, 1, "only the honest request arrived");
     println!("forged senders: refused from a copy and from a machine");
@@ -473,7 +478,10 @@ async fn flushed(cl: &Cluster, all: &[(usize, CopyState)]) {
     let m = &cl.m[1];
     m.sh("nft add table inet foreign").await;
     let r = m.sh("nft flush ruleset; nft list tables").await;
-    assert!(!r.contains("foreign") && r.contains("inet kermanich\n"), "theirs has gone, ours stays: {r}");
+    assert!(
+        !r.contains("foreign") && r.lines().any(|l| l == "table inet kermanich"),
+        "theirs has gone, ours stays: {r}"
+    );
     m.sh("ip route del 100.64.0.0/11 dev kermw; ip route del 100.104.0.0/13 dev kermw").await;
     let begin = Instant::now();
     loop {
@@ -489,19 +497,20 @@ async fn flushed(cl: &Cluster, all: &[(usize, CopyState)]) {
 async fn terms(cl: &Cluster) {
     let m = &cl.m[2];
     let hellos = || m.core.seen.lock().unwrap().hellos;
-    m.core.term.store(7, Relaxed);
+    let term = cl.many.next() + 1;
+    m.core.term.store(term, Relaxed);
     m.sh("systemctl restart kermanich-node").await;
     let n = hellos();
     m.core.until("the new leader is heard", 30, |s| (s.hellos > n).then_some(())).await;
     sleep(Duration::from_secs(1)).await;
     assert_eq!(hellos(), n + 1, "and stays connected");
-    m.core.term.store(6, Relaxed);
+    m.core.term.store(term - 1, Relaxed);
     m.sh("systemctl restart kermanich-node").await;
     sleep(Duration::from_secs(4)).await;
-    assert!(hellos() > n + 3, "a replaced leader is left again and again");
     let r = m.sh("journalctl -u kermanich-node -n 30 -o cat").await;
-    assert!(r.contains("term 7 has begun"), "{r}");
-    m.core.term.store(8, Relaxed);
+    let left = r.matches(&format!("term {term} has begun")).count();
+    assert!(left >= 3, "a replaced leader is left again and again: {r}");
+    m.core.term.store(term + 1, Relaxed);
     let n = hellos();
     m.core.until("the next leader is heard", 30, |s| (s.hellos > n).then_some(())).await;
     println!("an older term is refused");

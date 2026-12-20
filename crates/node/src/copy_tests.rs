@@ -194,7 +194,7 @@ impl Host for Fake {
     fn report(&self, s: CopyState) {
         self.0.lock().unwrap().reports.push(s);
     }
-    fn address(&self, slot: u8) -> Ipv4Addr {
+    fn address(&self, _: &Assignment, slot: u8) -> Ipv4Addr {
         Ipv4Addr::new(100, 64, 0, slot)
     }
     fn now(&self) -> u64 {

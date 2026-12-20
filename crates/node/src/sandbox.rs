@@ -72,6 +72,21 @@ pub fn short_name(a: &Assignment) -> String {
     format!("{name}-{}", a.copy.short())
 }
 
+/// What the machine has behind the names, read now.
+fn devices(a: &Assignment) -> Result<Vec<(String, char, u32, u32)>, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let one = |p: &String| {
+        let m = fs::metadata(p).map_err(|e| format!("`{p}`: {e}"))?;
+        let kind = match m.file_type() {
+            t if t.is_block_device() => 'b',
+            t if t.is_char_device() => 'c',
+            _ => return Err(format!("`{p}` is not a device")),
+        };
+        Ok((p.clone(), kind, rustix::fs::major(m.rdev()), rustix::fs::minor(m.rdev())))
+    };
+    a.host.iter().flat_map(|h| &h.devices).map(one).collect()
+}
+
 impl Sandbox {
     pub fn group(&self) -> PathBuf {
         cgroup::path(GROUP).join(&self.copy)
@@ -89,14 +104,21 @@ impl Sandbox {
         extra: &Extra,
     ) -> Result<(), (&'static str, String)> {
         let io = |e: io::Error| ("StartProblem", e.to_string());
-        let first = slot.first_id();
+        // Only a copy that may use the machine has the machine's own user IDs.
+        let first = if a.host.is_some() { 0 } else { slot.first_id() };
         self.memory(first).map_err(io)?;
         self.control_group().map_err(io)?;
         let ns = self.run.join("ns");
-        sys::make_namespaces(&ns, first, IDS).map_err(io)?;
-        let user_ns = fs::File::open(ns.join("user")).map_err(io)?;
-        net::connect(slot, &ns.join("net"), a.lasting_address, self.packet_size)
-            .map_err(|e| ("NetworkProblem", e))?;
+        sys::make_namespaces(&ns, slot.first_id(), IDS).map_err(io)?;
+        let user_ns = match a.host {
+            None => Some(fs::File::open(ns.join("user")).map_err(io)?),
+            Some(_) => None,
+        };
+        if !a.host.as_ref().is_some_and(|h| h.network) {
+            net::connect(slot, &ns.join("net"), a.lasting_address, self.packet_size)
+                .map_err(|e| ("NetworkProblem", e))?;
+        }
+        let devices = devices(a).map_err(|e| ("HostProblem", e))?;
 
         let hostname = short_name(a);
         let hosts = format!(
@@ -111,7 +133,9 @@ impl Sandbox {
         }
         for (volume, from) in volumes {
             let to = self.run.join("volumes").join(volume);
-            dir(&to, 0o711).and_then(|()| sys::bind_mapped(from, &to, &user_ns, false)).map_err(io)?;
+            dir(&to, 0o711)
+                .and_then(|()| sys::bind_mapped(from, &to, user_ns.as_ref(), false))
+                .map_err(io)?;
         }
 
         let order = bundle::order(a).map_err(|e| ("AssignmentInvalid", e))?;
@@ -121,7 +145,7 @@ impl Sandbox {
             let (image, layers) = &images[i];
             let home = self.run.join("c").join(&c.name);
             let root = home.join("root");
-            self.root(&home, &root, &c.name, layers, &user_ns, first).map_err(io)?;
+            self.root(&home, &root, &c.name, layers, user_ns.as_ref(), first).map_err(io)?;
             let file = |p: &str| {
                 let mut s = String::new();
                 let f = sys::open_inside(&root, p);
@@ -136,6 +160,12 @@ impl Sandbox {
             }
             for s in self.scratch(c, first).map_err(io)? {
                 binds.push(s);
+            }
+            for f in a.host.iter().flat_map(|h| &h.folders).filter(|f| f.container == c.name) {
+                if !Path::new(&f.from).exists() {
+                    return Err(("HostProblem", format!("`{}` does not exist on this machine", f.from)));
+                }
+                binds.push((f.from.clone().into(), f.path.clone(), f.read_only));
             }
             for v in a.volumes.iter().filter(|v| v.container == c.name) {
                 let at = self.run.join("volumes").join(v.volume.as_str());
@@ -158,6 +188,8 @@ impl Sandbox {
                 hostname: &hostname,
                 root,
                 namespaces: ns.clone(),
+                host: a.host.as_ref(),
+                devices: devices.clone(),
                 first_id: first,
                 id_count: IDS,
                 user,
@@ -217,7 +249,7 @@ impl Sandbox {
         root: &Path,
         name: &str,
         layers: &[PathBuf],
-        user_ns: &fs::File,
+        user_ns: Option<&fs::File>,
         first: u32,
     ) -> io::Result<()> {
         dir(home, 0o711)?;

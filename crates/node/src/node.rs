@@ -712,8 +712,8 @@ impl Host for Node {
         self.out.copies.lock().unwrap().insert(s.copy.clone(), s.clone());
         self.out.send(FromNode::Copy(s));
     }
-    fn address(&self, slot: u8) -> Ipv4Addr {
-        Slot(slot).address()
+    fn address(&self, a: &Assignment, slot: u8) -> Ipv4Addr {
+        own_address(a, Slot(slot))
     }
     fn now(&self) -> u64 {
         logs::now_ms()
@@ -721,6 +721,9 @@ impl Host for Node {
 }
 /// Where others find the copy.
 pub fn own_address(a: &Assignment, slot: Slot) -> Ipv4Addr {
+    if a.host.as_ref().is_some_and(|h| h.network) {
+        return net::node_address();
+    }
     a.lasting_address.unwrap_or_else(|| slot.address())
 }
 /// Control group of one command. Whatever the command left behind is killed with it.

@@ -81,8 +81,14 @@ fn attach(m: OwnedFd, target: &Path) -> io::Result<()> {
     move_mount(m.as_fd(), "", CWD, target, MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH)
         .map_err(|e| io::Error::other(format!("mount on {}: {e}", target.display())))
 }
-/// Makes a folder visible elsewhere with its owners shifted into the range of a user namespace.
-pub fn bind_mapped(source: &Path, target: &Path, user_ns: &fs::File, read_only: bool) -> io::Result<()> {
+/// Makes a folder visible elsewhere, with its owners shifted into the range of a user namespace if
+/// there is one.
+pub fn bind_mapped(
+    source: &Path,
+    target: &Path,
+    user_ns: Option<&fs::File>,
+    read_only: bool,
+) -> io::Result<()> {
     let flags = OpenTreeFlags::OPEN_TREE_CLONE | OpenTreeFlags::OPEN_TREE_CLOEXEC;
     let m = open_tree(CWD, source, flags)
         .map_err(|e| io::Error::other(format!("bind {}: {e}", source.display())))?;
@@ -90,13 +96,16 @@ pub fn bind_mapped(source: &Path, target: &Path, user_ns: &fs::File, read_only: 
     attach(m, target)
 }
 /// `mount_setattr(2)`, which rustix does not offer.
-fn map_ids(m: &OwnedFd, user_ns: &fs::File, read_only: bool) -> io::Result<()> {
+fn map_ids(m: &OwnedFd, user_ns: Option<&fs::File>, read_only: bool) -> io::Result<()> {
     let ro = if read_only { libc::MOUNT_ATTR_RDONLY } else { 0 };
     let attr = libc::mount_attr {
-        attr_set: libc::MOUNT_ATTR_IDMAP | libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV | ro,
+        attr_set: user_ns.map_or(0, |_| libc::MOUNT_ATTR_IDMAP)
+            | libc::MOUNT_ATTR_NOSUID
+            | libc::MOUNT_ATTR_NODEV
+            | ro,
         attr_clr: 0,
         propagation: 0,
-        userns_fd: user_ns.as_raw_fd() as u64,
+        userns_fd: user_ns.map_or(0, |u| u.as_raw_fd() as u64),
     };
     // SAFETY: the path is an empty C string, `attr` lives through the call and its size is given.
     let r = unsafe {
