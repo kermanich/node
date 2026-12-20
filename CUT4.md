@@ -16,3 +16,7 @@ Compared with [`spec4.md`](spec4.md). Section 10 there lists what was built diff
 | A limit for connections that fits each machine | 32,768 per CPU, at least 131,072; a higher one set by hand stays. At 90 % the agent writes ALERT, nobody is told otherwise |
 
 Open: at a load of 50 on the Mac the test "a machine disappears" failed for a reason that is not found. See the end of `spec4.md`.
+
+Open: `many-closed` once had 1 failure in 900 allowed ways (an HTTP call to a service from node 3 timed out) while other tests ran on the same Mac. Repeated afterwards without a failure. Not explained.
+
+Not tried: a hijacked node that lies about numbers of requests. The core cannot check them (see "What a node may say" in `spec4.md`).

@@ -99,9 +99,14 @@ Measured in a VM with 6 shared CPUs and 3 GB, `node-test-core weights proxy-dies
 | 5% of 100,000 HTTP requests | 5.02–5.06% |
 | 5% of 10,000 TCP connections | 4.69–5.05% |
 | 5% of UDP flows; of gRPC calls on one connection | 4.5–4.8%; 4.9–5.1% |
-| Envoy killed, 500 requests a second | 177–194 of 10,000 failed, all within 0.4 s |
+| Envoy killed, 500 requests a second | 157–169 of 10,000 failed, all within 0.34 s |
+| The same, from 50 ports that are used again and again | 150 failed, all within 0.24 s |
 | Envoy frozen | 0 failed, the kernel leads after 2.4 s |
 | 100 weight changes, 1,000 requests a second | 0 failed; a change takes 0.18 s, the slowest 0.36 s |
 | Reported numbers against client and programs | equal |
+
+A connection that the dead Envoy refused stays in the kernel's table for 10 s, with the way to Envoy. A caller that takes the same port again was led there again: once a request failed 3.6 s after the kill. So the agent removes refused and unanswered connections to Envoy from the table, after the kernel's rules lead past it (Linux v6.12, `net/netfilter/nf_conntrack_proto_tcp.c:996-1029`). It does not do this for every copy that stops, because each time costs a walk through the whole table: 20 replacements took 15 s instead of 8. Not tried: the same test with only this rule switched off.
+
+**Open: replacing copies behind the edge.** `rolling` replaces 20 copies under 200 requests a second. Most runs lose nothing, but on 2026-12-20 one or two of about 3,000 requests through the edge got a 503 in 3 of 7 runs on a freshly started VM. Calls to the service address never failed. The reason is not found. A guess: a request that is under way when the copy ends. The edge repeats only requests that were never sent.
 
 Envoy counts as recovered only after 5 healthy seconds, so one that falls over again and again is restarted with growing pauses.

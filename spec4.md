@@ -148,4 +148,6 @@ When a node falls silent or loses its agent, the others keep in mind which of it
 
 The kernel's table of connections was too small: 65,536 places on a machine with 3 GiB. An ended connection stays in it for two minutes, and one through Envoy takes two places, so 20,000 new connections a few times in a row filled it, and the kernel dropped packets of all new ones. The agent now makes room for 32,768 per CPU and at least 131,072, and says ALERT at 90 %. "A machine disappears" then passed 5 of 5 on a quiet Mac (6 to 10 of 20,000 failed, within 316 ms) with up to 79,728 places in use.
 
+systemd's network service removes the route that refuses our addresses nobody has, when it starts again. The agent looks at this route every 10 s, as at the two into the tunnel. Tried with a restart of that service: the route had gone, and was back after 6 s.
+
 Open: at a load of 50 on the Mac the same test failed three times (34 to 61 of 20,000, over 14 to 46 s) without a full table. Not explained. VMs that get no CPU are a guess.
