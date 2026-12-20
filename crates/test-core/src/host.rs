@@ -1,7 +1,8 @@
 //! Copies that may use the machine, and everything that they still may not.
 use crate::{core::Core, make::*, sh};
 use kermanich_proto::node::*;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+use tokio::time::{Instant, sleep};
 
 pub async fn host(c: &Arc<Core>) {
     sh(
@@ -86,4 +87,88 @@ pub async fn host(c: &Arc<Core>) {
         c.gone(&a.copy).await;
     }
     assert_eq!(sh("cat /srv/shown/a"), "of the machine");
+}
+
+/// Certificates that name the workload, and change while the program runs.
+pub async fn certificates(c: &Arc<Core>) {
+    let set = |life: Option<u64>| {
+        c.wanted.lock().unwrap().certificates = life.map(Duration::from_secs);
+    };
+    let with = |yes: bool| {
+        let mut a = web("named", "x");
+        a.certificate = yes;
+        a.needs = strings(&["certificates"]);
+        a
+    };
+    let (a, plain) = (with(true), with(false));
+    // Without a certificate it does not start, and says why.
+    set(None);
+    c.assign(&a);
+    c.assign(&plain);
+    let waits = |s: &crate::core::Seen| s.copies.get(&a.copy).filter(|s| s.text.contains("sealed")).cloned();
+    c.until("waits for the courier", 20, waits).await;
+    set(Some(30));
+    c.ready(&a.copy).await;
+    c.ready(&plain.copy).await;
+    let read = async |f: &str| c.exec(&a.copy, &["cat", &format!("/run/identity/{f}")], None, false).await;
+    let all = async || {
+        let mut l = vec![];
+        for f in ["tls.crt", "tls.key", "ca.crt"] {
+            let (t, code) = read(f).await;
+            assert_eq!(code, Some(0), "{f}: {t}");
+            l.push(t);
+        }
+        l
+    };
+    let fits = |l: &[String]| {
+        for (f, t) in ["crt", "key", "ca"].iter().zip(l) {
+            std::fs::write(format!("/tmp/identity.{f}"), t).unwrap();
+        }
+        let r = sh(
+            "cd /tmp; openssl verify -CAfile identity.ca identity.crt; openssl x509 -in identity.crt -noout -ext subjectAltName; \
+                    [ \"$(openssl x509 -in identity.crt -noout -pubkey)\" = \"$(openssl pkey -in identity.key -pubout)\" ] && echo same key; rm identity.*",
+        );
+        let name = format!("URI:spiffe://laptop.internal/w/{}", a.workload_id);
+        assert!(r.contains("identity.crt: OK") && r.contains(&name) && r.contains("same key"), "{r}");
+    };
+    let first = all().await;
+    fits(&first);
+    let (t, code) = c.exec(&plain.copy, &["ls", "/run/identity"], None, false).await;
+    assert_ne!(code, Some(0), "only who asks gets one: {t}");
+    let (t, code) = c.exec(&a.copy, &["sh", "-c", "echo x > /run/identity/tls.crt"], None, false).await;
+    assert_ne!(code, Some(0), "{t}");
+    // Renewed at half of its life, also after the agent was away. The program goes on.
+    let started = |s: &crate::core::Seen| s.copies.get(&a.copy).map(|c| c.restarts);
+    let before = c.until("state", 5, started).await;
+    let hellos = c.seen.lock().unwrap().hellos;
+    sh("systemctl restart kermanich-node");
+    c.until("the agent is back", 20, |s| (s.hellos > hellos).then_some(())).await;
+    let changed = async |old: &[String], seconds: u64| {
+        let begin = Instant::now();
+        while begin.elapsed() < Duration::from_secs(seconds) {
+            let now = all().await;
+            if now != old {
+                return Some((now, begin.elapsed()));
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        None
+    };
+    let (second, after) = changed(&first, 25).await.expect("a new one");
+    fits(&second);
+    println!("renewed after {} s of 30 s", after.as_secs());
+    // No new one: the old one stays, nothing stops, and somebody hears of it.
+    set(None);
+    assert!(changed(&second, 35).await.is_none(), "the old one stays, even when it has ended");
+    assert!(c.ready(&a.copy).await.ready);
+    let log = sh("journalctl -u kermanich-node -n 40 -o cat");
+    assert_eq!(log.matches(&format!("ALERT copy {}", a.copy)).count(), 1, "said once: {log}");
+    set(Some(30));
+    let (third, _) = changed(&second, 15).await.expect("after the courier is back");
+    fits(&third);
+    assert_eq!(c.until("state", 5, started).await, before, "the program was never stopped");
+    for a in [&a, &plain] {
+        c.stop(&a.copy);
+        c.gone(&a.copy).await;
+    }
 }

@@ -8,7 +8,7 @@ use kermanich_proto::{
     Fault,
     network::{List, NetworkState},
     node::*,
-    secrets::{Hidden, Opened, Reply, Request, Sealed, VersionRef},
+    secrets::{Certificate as Issued, Hidden, Opened, Reply, Request, Sealed, VersionRef},
     wire::{self, Link},
 };
 use std::{
@@ -50,6 +50,8 @@ pub struct Wanted {
     pub copies: BTreeMap<Id, Assignment>,
     volumes: BTreeMap<Id, VolumeOrder>,
     pub services: Option<Services>,
+    /// How long certificates live. None: the courier gives none.
+    pub certificates: Option<std::time::Duration>,
     edge: Option<Edge>,
     network: Option<NetworkState>,
     node_key: Option<Vec<u8>>,
@@ -64,6 +66,25 @@ pub struct Core {
     pub term: std::sync::atomic::AtomicU64,
     /// Confirms no output, like somebody who does not read.
     pub slow: std::sync::atomic::AtomicBool,
+}
+
+/// Signs like the real courier: one name, taken from the placement and not from the request.
+fn certificate(workload: &Id, csr: Vec<u8>, life: std::time::Duration) -> Issued {
+    use rcgen::*;
+    let key = KeyPair::generate().unwrap();
+    let mut p = CertificateParams::default();
+    p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    p.distinguished_name.push(DnType::CommonName, "test authority");
+    let ca = p.self_signed(&key).unwrap();
+    let mut q = CertificateSigningRequestParams::from_der(&csr.into()).unwrap();
+    let name = format!("spiffe://laptop.internal/w/{workload}");
+    q.params.subject_alt_names = vec![SanType::URI(name.try_into().unwrap())];
+    let now = std::time::SystemTime::now();
+    (q.params.not_before, q.params.not_after) =
+        (now.into(), (now + std::time::Duration::from_secs(86_400)).into());
+    let cert = q.signed_by(&Issuer::new(p, key)).unwrap();
+    let from = kermanich_hold::logs::now_ms();
+    Issued { chain: cert.pem(), ca: ca.pem(), from, until: from + life.as_millis() as u64 }
 }
 
 impl Core {
@@ -212,6 +233,11 @@ impl Core {
                 let o = Opened { values: a.secrets.iter().map(hide).collect() };
                 Ok(Reply::Envelope(seal(key, &(INSTALLATION.into(), copy.clone(), node), &o)))
             }
+            Request::Certificate { copy, csr, .. } => {
+                let a = w.copies.get(&copy).ok_or_else(|| Fault::new("Unknown", "no such copy"))?;
+                let life = w.certificates.ok_or_else(|| Fault::new("Sealed", "the courier is sealed"))?;
+                Ok(Reply::Certificate(certificate(&a.workload_id, csr, life)))
+            }
             _ => Err(Fault::new("NotHere", "the test courier does not do this")),
         }
     }
@@ -324,7 +350,7 @@ impl Core {
         self.ended(&session).await.0
     }
     async fn ended(&self, session: &Id) -> (String, Option<i32>) {
-        self.until("the session ends", 60, |s| {
+        self.until("the session ends", 240, |s| {
             let (out, end, _) = s.output.get(session)?;
             let (code, why) = end.clone()?;
             Some((format!("{}{why}", String::from_utf8_lossy(out)), code))

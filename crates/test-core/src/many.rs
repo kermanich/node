@@ -417,12 +417,27 @@ pub async fn talk(c: &Arc<Core>) {
     assert!(r["worst"].as_u64().unwrap() < 1_000, "{r}");
     println!("a service with copies on {} machines: http, tcp, udp, and from a machine itself", cl.m.len());
 
-    forged(&cl, &all).await;
-    flushed(&cl, &all).await;
-    terms(&cl).await;
-    changes(&cl, &s).await;
-    cuts(&cl, &all, &s).await;
-    small_packets(&cl, &all).await;
+    // `PART=cuts` runs only that one.
+    let part = std::env::var("PART").unwrap_or_default();
+    let run = |name: &str| part.is_empty() || part == name;
+    if run("forged") {
+        forged(&cl, &all).await;
+    }
+    if run("flushed") {
+        flushed(&cl, &all).await;
+    }
+    if run("terms") {
+        terms(&cl).await;
+    }
+    if run("changes") {
+        changes(&cl, &s).await;
+    }
+    if run("cuts") {
+        cuts(&cl, &all).await;
+    }
+    if run("small") {
+        small_packets(&cl, &all).await;
+    }
     cl.services(&[]).await;
     cl.clean().await;
 }
@@ -452,6 +467,26 @@ async fn forged(cl: &Cluster, all: &[(usize, CopyState)]) {
         let m = &cl.m[0];
         async move { m.sh(&line).await }
     };
+    // The same from inside, with one that the tunnel would let through: that of its proxy.
+    let quiet = |from: Ipv4Addr| {
+        let sent =
+            format!("for i in 1 2 3 4 5; do echo x | socat -u - UDP4-SENDTO:{target}:9001,bind={from}; done");
+        let (add, own) = (format!("ip address add {from}/32 dev lo"), at(&b.1));
+        let (add, del) = match from == own {
+            true => ("true".into(), "true".into()),
+            false => (add, format!("ip address del {from}/32 dev lo")),
+        };
+        format!("sleep 1; nsenter -t {} -n bash -c '{add}; {sent}; {del}'", pid(&b.1.copy))
+    };
+    let (good, bad) = (quiet(at(&b.1)), quiet(Ipv4Addr::new(100, 64, 1, 2)));
+    let (n, _) = tokio::join!(seen(at(&b.1)), cl.m[1].sh(&good));
+    assert!(n.parse::<u32>().unwrap() >= 5, "its own address gets through and is seen: {n}");
+    // Most distributions let the kernel drop this as well. Our rule has to do without.
+    cl.m[1]
+        .sh("for l in /proc/sys/net/ipv4/conf/kc*; do [ ${l##*/} = kc2 ] || echo 0 > $l/rp_filter; done")
+        .await;
+    let (n, _) = tokio::join!(seen(Ipv4Addr::new(100, 64, 1, 2)), cl.m[1].sh(&bad));
+    assert_eq!(n, "0", "a copy with the address of its proxy");
     // As root on machine 2, past every rule for copies, straight into the tunnel.
     let outside = |from: Ipv4Addr| {
         format!(
@@ -546,7 +581,7 @@ fn cut(from: Ipv4Addr) -> String {
     )
 }
 /// Cables that carry nothing, in one direction or both, and what traffic does meanwhile.
-async fn cuts(cl: &Cluster, all: &[(usize, CopyState)], _s: &Service) {
+async fn cuts(cl: &Cluster, all: &[(usize, CopyState)]) {
     assert!(sees(cl, 0, 2).await && sees(cl, 1, 2).await && sees(cl, 2, 1).await);
     // Machine 2 hears nothing from machine 3. Machine 1 hears both.
     cl.m[1].sh(&cut(cl.m[2].at)).await;
@@ -871,7 +906,20 @@ async fn own_firewall(cl: &Cluster) {
     // Neighbours and the tunnel go on.
     sleep(Duration::from_secs(4)).await;
     assert!(sees(cl, 0, 2).await && sees(cl, 2, 0).await);
-    m.sh("kill $(pgrep -x node-test-probe -f 'serve x') 2>/dev/null; kill $(pgrep -f 'node-test-probe serve x')").await;
+    // A firewall after which no core can be reached does not stay.
+    m.sh("nft add table inet cut; nft 'add chain inet cut out { type filter hook output priority 0; }'; nft add rule inet cut out tcp dport 14610 ct state new drop").await;
+    cl.put(host(vec![])).await;
+    assert_ne!(sh(&open(8080)), "open", "closed for now");
+    let begin = Instant::now();
+    m.core
+        .until("the old firewall is back", 90, |s| {
+            s.network_refused.values().find(|w| w.contains("old one is back")).cloned()
+        })
+        .await;
+    assert_eq!(sh(&open(8080)), "open");
+    println!("a firewall that locks the core out is taken back after {} s", begin.elapsed().as_secs());
+    m.sh("pkill -f 'node-test-probe serve [x]'").await;
+    m.sh("nft delete table inet cut").await;
     cl.put(cl.network(&[], true)).await;
     println!("the machine's own firewall opens what is asked for");
 }
@@ -951,10 +999,53 @@ pub async fn moves(c: &Arc<Core>) {
     let bad: Vec<_> = all.iter().filter(|r| r["failed"] != 0).collect();
     assert!(bad.is_empty(), "{bad:?}");
 
+    slow_neighbours(&cl, &client, &mut shop_copies, &service).await;
     lasting(&cl, &client).await;
     secrets(&cl).await;
     cl.services(&[]).await;
     cl.clean().await;
+}
+/// The order to stop goes to one machine. The others hear of it 150 ms later, and the kernel does not try
+/// a second copy: only waiting for them keeps every connection good.
+async fn slow_neighbours(
+    cl: &Cluster,
+    client: &(usize, CopyState),
+    all: &mut Vec<(usize, CopyState)>,
+    service: &impl Fn(&[(usize, CopyState)]) -> Service,
+) {
+    let direct = |l: &[(usize, CopyState)]| {
+        let mut s = service(l);
+        for p in s.ports.iter_mut().filter(|p| p.port == 90) {
+            p.targets.iter_mut().for_each(|t| t.port = 8080);
+        }
+        s
+    };
+    all.clear();
+    for m in [1, 2, 1, 2, 1, 2] {
+        let a = probe(&cl.image, "shop", "v1");
+        cl.m[m].core.assign(&a);
+        all.push((m, cl.m[m].core.ready(&a.copy).await));
+    }
+    cl.services(&[direct(all)]).await;
+    for m in &cl.m[1..] {
+        m.sh("tc qdisc add dev kermw root netem delay 150ms").await;
+    }
+    let (core, copy) = (cl.m[0].core.clone(), client.1.copy.clone());
+    let load = tokio::spawn(async move {
+        core.probe(&copy, "http shop.shop.laptop.internal:90 / 400 6000 600 fresh").await
+    });
+    sleep(Duration::from_secs(2)).await;
+    for _ in 0..4 {
+        let old = all.remove(0);
+        cl.m[old.0].core.stop(&old.1.copy);
+        cl.m[old.0].core.gone(&old.1.copy).await;
+    }
+    let r = load.await.unwrap();
+    for m in &cl.m[1..] {
+        m.sh("tc qdisc del dev kermw root").await;
+    }
+    println!("4 copies stopped while the others hear of it 150 ms later: {} of 6,000 failed", r["failed"]);
+    no_failure(&r);
 }
 /// A copy keeps its address and its name on another machine.
 async fn lasting(cl: &Cluster, client: &(usize, CopyState)) {

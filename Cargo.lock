@@ -1182,6 +1182,7 @@ dependencies = [
  "kermanich-hold",
  "kermanich-model",
  "kermanich-proto",
+ "rcgen",
  "serde",
  "serde_json",
  "sha2 0.11.3",

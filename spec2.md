@@ -1,6 +1,6 @@
 # node, build 2: weighted traffic and honest numbers
 
-Status: planned in detail, 2026-12-19. Corrected by `LESSONS1.md` before work starts.
+Status: built, 2026-12-20. Section 10 says what is different and what was measured. [`CUT2.md`](CUT2.md) lists what is missing.
 
 Rollouts in [`core/spec2.md`](https://github.com/kermanich/core/blob/main/spec2.md) need two things from the node: a 5% step that is really 5%, and numbers that show whether the new version works.
 
@@ -63,7 +63,8 @@ The node takes the copy out of Envoy and the map, waits until both confirm or 10
 | Kubernetes `1218fe6f`: `pkg/proxy/nftables/proxier.go`, `pkg/proxy/conntrack/cleanup.go` | maps, cleaning of UDP entries | weights per version |
 | [Envoy: xDS protocol](https://www.envoyproxy.io/docs/envoy/latest/api-docs/xds_protocol) | accept and reject with version, order of updates so that nothing is dropped | one agent per node is the only source |
 
-**Read before coding:** Envoy Gateway's and Istio's order of cluster and endpoint updates. Add file and commit.
+| Istio [`67e7fc44`](https://github.com/istio/istio/blob/67e7fc44a74e83b6564cd88be147ae613cd31d29/pilot/pkg/xds/ads.go#L559): `pilot/pkg/xds/ads.go:559` (`PushOrder`) | clusters, endpoints, listeners, then routes | old clusters are removed only after the routes that named them are confirmed |
+| Envoy Gateway `01556dfc`: `internal/xds/cache/snapshotcache.go:231` | it leaves the order to go-control-plane's cache for one combined stream | files instead of a stream: Envoy can start again while the agent is down |
 
 ## 8. Tests
 
@@ -78,3 +79,27 @@ The node takes the copy out of Envoy and the map, waits until both confirm or 10
 One agent, hours 0–5, then rollouts with the core. **Cut first:** caller's address through Envoy, UDP weights. **Never cut:** missing is not zero, weights read back, removal confirmed.
 
 Size: 3,000–4,000 lines including tests *(estimate)*.
+
+## 10. As built
+
+| Different from the text above | Why |
+|---|---|
+| The proxy's readiness rule is all or nothing: not-ready copies get requests only if none is ready. Section 2 said "more than half" | half of the copies being down is when a wrong target costs most |
+| A program on the machine itself (not in a copy) appears to the called copy as `100.64.N.0` | Envoy needs an address that is not its own for the way back |
+| If Envoy refuses a list, the node goes back to the previous one in the kernel as well, and answers `ServicesRefused` | otherwise both would use different weights |
+| After a fault the kernel leads until Envoy has been healthy for 30 s without a break | otherwise it would change back and forth |
+| A new version of the proxy's own settings replaces the running Envoy. Calls use the kernel for about 20 s, and connections from outside (`Route`) are interrupted | one Envoy per node, with one address |
+| HTTP counts are complete about 5 s after a request ended | that is how often Envoy hands them out |
+| UDP numbers count flows: a sender's port that is used again within the kernel's timeout is the same flow | there is nothing else to count |
+
+Measured in a VM with 6 shared CPUs and 3 GB, `node-test-core weights proxy-dies weight-changes`:
+
+| Test | Result |
+|---|---|
+| 5% of 100,000 HTTP requests | 5.02–5.06% |
+| 5% of 10,000 TCP connections | 4.69–5.05% |
+| 5% of UDP flows; of gRPC calls on one connection | 4.5–4.8%; 4.9–5.1% |
+| Envoy killed, 500 requests a second | 177–194 of 10,000 failed, all within 0.4 s |
+| Envoy frozen | 0 failed, the kernel leads after 2.4 s |
+| 100 weight changes, 1,000 requests a second | 0 failed; a change takes 0.18 s, the slowest 0.36 s |
+| Reported numbers against client and programs | equal |

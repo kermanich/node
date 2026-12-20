@@ -2,7 +2,7 @@
 
 The agent that runs containers, networks and disks on each Linux machine. Part of [kermanich](https://github.com/kermanich/design/blob/main/IDEA.md), a planned replacement for Kubernetes and Terraform Enterprise.
 
-Build 1 works on one Linux machine: see [Install](#install). What it leaves out is in [`CUT1.md`](CUT1.md). The specs say what each 8-hour build will produce. Numbers count builds of the whole system, so some are missing here.
+Builds 1, 2 and 4 are here: copies on one or several Linux machines, weighted traffic, one closed network. See [Install](#install). What each build leaves out is in [`CUT1.md`](CUT1.md), [`CUT2.md`](CUT2.md) and [`CUT4.md`](CUT4.md). The specs say what each 8-hour build will produce. Numbers count builds of the whole system, so some are missing here.
 
 - [`spec1.md`](spec1.md): build 1
 - [`spec2.md`](spec2.md): build 2
@@ -14,7 +14,7 @@ Build 1 works on one Linux machine: see [Install](#install). What it leaves out 
 Linux 6.12 or newer, x86-64 or ARM64, tested on Debian 13.
 
 ```sh
-apt install crun nftables conntrack iproute2 lvm2 thin-provisioning-tools e2fsprogs
+apt install crun nftables conntrack iproute2 lvm2 thin-provisioning-tools e2fsprogs wireguard-tools
 cargo build --release
 tests/install.sh target/release     # as root: programs, systemd unit, example settings
 ```
@@ -25,14 +25,27 @@ tests/install.sh target/release     # as root: programs, systemd unit, example s
 | `/etc/systemd/system/kermanich-node.service` | the agent, from [`dist/`](dist/kermanich-node.service) |
 | `/etc/systemd/system/kermanich-copies.service` | stops all copies in order when the machine goes down, from [`dist/`](dist/kermanich-copies.service). Enable both |
 | `/etc/kermanich/installation.yaml` | names the installation and this node. Must exist |
-| `/etc/kermanich/node.yaml` | optional: `volumeGroup`, `plainHttpRegistries`, `envoyImage` |
+| `/etc/kermanich/node.yaml` | optional: `volumeGroup`, `plainHttpRegistries`, `envoyImage`, `address` (how other nodes reach this one; the default is the address of the default route) |
 | `/run/kermanich/node.sock`, `courier.sock` | made by the core and the courier. The agent connects to them |
 | `/var/lib/kermanich-node/edge-ca.pem` | certificate of the local CA, for browsers and `curl` |
 
 `plainHttpRegistries: ["host.lima.internal:5555"]` allows pulling without TLS from these hosts only. Everything else stays HTTPS. Digests are always checked.
 
+### A further machine
+
+```sh
+kermanich node add n2                  # on a machine of the core: prints a token
+kermanich-node join kj1.…              # on the new one, as root, without /etc/kermanich/installation.yaml
+kermanich node accept n2 <fingerprint> # the two fingerprints have to be the same
+systemctl enable --now kermanich-node kermanich-copies
+```
+
+The new machine has to reach 14610/tcp of the core and 14600/udp of every other node. Joining is refused if one of its routes overlaps with `100.64.0.0/11`, `100.104.0.0/13` or `100.112.0.0/14`, or if its packets are too small. What it was told is in `/var/lib/kermanich-node/joined`; the keys beside it never leave the machine.
+
 ## Tests
 
 `cargo test` runs anywhere. `tests/vm.sh <folder with the built programs>` runs the rest as root in a VM that may break, and reboots it at the end.
+
+Several machines: `tests/many.sh` prepares each of them, then `OTHERS=<addresses> node-test-core many-talk` (or `many-closed`, `many-moves`) runs on the first. The random choices come from `SEED`, which is printed.
 
 Licence: Apache-2.0.

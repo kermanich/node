@@ -3,11 +3,13 @@ use crate::{
     checks,
     copy::{Held, Host, Kept, Msg, Step, Trouble, Worker},
     edge::{self, EdgeProxy},
+    identity::Identity,
     images::{self, Images},
     joining::Cores,
     log,
     neighbours::{Far, Neighbours},
     net,
+    sandbox::Given,
     sandbox::{self, Sandbox, Slot},
     secrets::{Secrets, find},
     sessions::Sessions,
@@ -76,6 +78,7 @@ pub struct Node {
     pub s: Settings,
     pub images: Images,
     pub secrets: Secrets,
+    pub identity: Identity,
     pub volumes: Arc<Mutex<Volumes<Lvm>>>,
     pub traffic: Arc<Mutex<Traffic>>,
     pub names: Names,
@@ -113,6 +116,7 @@ impl Node {
         let freed = read_json(&s.data.join("slots")).unwrap_or_default().unwrap_or_default();
         Ok(Arc::new(Node {
             images: Images::new(s.data.join("images"), &s.plain_http)?,
+            identity: Identity::default(),
             secrets: Secrets::new(&s.data.join("node.key"), courier, &s.installation, &s.node),
             volumes: Arc::new(Mutex::new(Volumes::new(s.data.join("volumes"), Lvm::new(&s))?)),
             traffic: Arc::new(Mutex::new(traffic)),
@@ -429,6 +433,11 @@ impl Node {
     }
     /// Images that some assignment names. `None` when an assignment cannot be read: then nothing
     /// may be removed.
+    /// Everything on disk that can be read.
+    pub fn assignments(&self) -> Vec<Assignment> {
+        let all = fs::read_dir(self.s.data.join("copies")).into_iter().flatten().flatten();
+        all.filter_map(|e| wire::decode(&fs::read(e.path().join("assignment")).ok()?).ok()).collect()
+    }
     pub fn used_images(&self) -> Option<BTreeSet<String>> {
         let mut used = BTreeSet::new();
         for e in fs::read_dir(self.s.data.join("copies")).ok()? {
@@ -468,7 +477,11 @@ impl Node {
         }
         let extra = if edge::is_proxy(&a.copy) { self.edge.folders() } else { vec![] };
         bx.packet_size = self.traffic.lock().unwrap().network().packet_size;
-        bx.build(a, slot, &list, &opened, &mounts, &extra)
+        let issued = self.identity.take(&a.copy);
+        if a.certificate && issued.is_none() {
+            return Err(("CertificateUnavailable", "it has to be asked for again".into()));
+        }
+        bx.build(a, slot, &list, &Given { opened, issued }, &mounts, &extra)
     }
     /// Opens the envelope on disk and checks that it has every version that is asked for.
     fn envelope(&self, a: &Assignment) -> Result<Opened, String> {
@@ -570,6 +583,9 @@ impl Host for Node {
     async fn fetch(&self, a: &Assignment) -> Result<(), Trouble> {
         for c in &a.containers {
             self.images.get(&c.image).await?;
+        }
+        if a.certificate {
+            self.identity.fetch(self, &a.copy).await.map_err(|e| ("CertificateUnavailable", e))?;
         }
         if a.secrets.is_empty() || self.envelope(a).is_ok() {
             return Ok(());

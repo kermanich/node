@@ -115,7 +115,8 @@ pub fn count(v: &Value, what: &str) -> u64 {
     v["answers"][what].as_u64().unwrap_or(0)
 }
 pub fn no_failure(v: &Value) {
-    assert_eq!(v["failed"], 0, "{v}");
+    let still = v["stood_still"].as_u64().unwrap();
+    assert_eq!(v["failed"], 0, "the caller's machine stood still for up to {still} ms: {v}");
 }
 fn percent(part: u64, all: u64) -> f64 {
     part as f64 * 100.0 / all as f64

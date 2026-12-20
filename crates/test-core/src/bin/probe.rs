@@ -29,6 +29,9 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let n = |s: &str| s.parse::<u64>().expect(USAGE);
+    if !matches!(a[..], ["serve" | "hand", ..]) {
+        watch_the_clock();
+    }
     match a[..] {
         ["serve", version] => serve(version).await,
         ["http", to, path, connections, total, rate] => {
@@ -230,6 +233,18 @@ async fn grpc(s: TcpStream, version: &str, got: &Got) -> Result<(), h2::Error> {
 
 // ---- load ----
 
+static STILL: AtomicU64 = AtomicU64::new(0);
+/// A thread of its own that only looks at the clock.
+fn watch_the_clock() {
+    std::thread::spawn(|| {
+        loop {
+            let t = Instant::now();
+            std::thread::sleep(Duration::from_millis(50));
+            STILL.fetch_max(t.elapsed().as_millis() as u64 - 50, Relaxed);
+        }
+    });
+}
+
 /// Printed as JSON.
 #[derive(Default, Serialize)]
 struct Result_ {
@@ -245,6 +260,8 @@ struct Result_ {
     millis: u64,
     /// Slowest answer.
     worst: u64,
+    /// Longest time in which this machine did nothing at all. Says whether the rest means anything.
+    stood_still: u64,
 }
 impl Result_ {
     fn fail(&mut self, e: String, at: Duration) {
@@ -265,6 +282,7 @@ impl Result_ {
     }
     fn print(mut self, begin: Instant) {
         self.millis = begin.elapsed().as_millis() as u64;
+        self.stood_still = STILL.load(Relaxed);
         println!("{}", serde_json::to_string(&self).unwrap());
     }
 }
@@ -384,7 +402,8 @@ async fn many(to: &str, total: u64, udp: bool) {
                     }
                     let t = Instant::now();
                     // Each with a port of its own, because the kernel knows a flow by its ports.
-                    let r = once(&to, udp.then_some(20_000 + (i % 40_000) as u16)).await;
+                    let r =
+                        once(&to, udp.then_some(20_000 + (i % 40_000) as u16), Duration::from_secs(3)).await;
                     let mut o = out.lock().unwrap();
                     match r {
                         Ok(a) => o.add(&a, "ok", t.elapsed()),
@@ -399,7 +418,7 @@ async fn many(to: &str, total: u64, udp: bool) {
     }
     std::mem::take(&mut *out.lock().unwrap()).print(begin);
 }
-async fn once(to: &str, udp: Option<u16>) -> io::Result<String> {
+async fn once(to: &str, udp: Option<u16>, wait: Duration) -> io::Result<String> {
     let ask = async {
         if let Some(from) = udp {
             let s = UdpSocket::bind(("0.0.0.0", from)).await?;
@@ -414,7 +433,7 @@ async fn once(to: &str, udp: Option<u16>) -> io::Result<String> {
         s.read_line(&mut l).await?;
         Ok(l.trim().to_owned())
     };
-    timeout(Duration::from_secs(1), ask).await.unwrap_or(Err(io::ErrorKind::TimedOut.into()))
+    timeout(wait, ask).await.unwrap_or(Err(io::ErrorKind::TimedOut.into()))
 }
 /// One line for each: `tcp:1.2.3.4:80 ok v1` or `… no connection refused`.
 async fn try_all(l: &[&str]) {
@@ -429,7 +448,7 @@ async fn try_all(l: &[&str]) {
                         .await
                         .unwrap_or(Err(io::ErrorKind::TimedOut.into()))
                         .map(|(code, b)| format!("{code} {b}")),
-                    k => once(to, (k == "udp").then_some(0)).await,
+                    k => once(to, (k == "udp").then_some(0), Duration::from_secs(1)).await,
                 };
                 (t, r)
             })

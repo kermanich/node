@@ -6,6 +6,7 @@ mod copy;
 mod dns;
 mod edge;
 mod halt;
+mod identity;
 mod images;
 mod joining;
 mod link;
@@ -100,6 +101,7 @@ fn agent() -> Result<(), String> {
         }
         let m = n.clone();
         tokio::spawn(async move { m.edge.watch(m.clone()).await });
+        tokio::spawn(identity::keep_renewing(n.clone()));
         tokio::spawn(numbers::keep_counting(n.clone()));
         let m = n.clone();
         tokio::spawn(async move {

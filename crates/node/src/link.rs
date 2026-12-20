@@ -299,7 +299,8 @@ async fn undo_if_locked_out(n: Arc<Node>, revision: u64, before: NetworkState) {
     if cores.is_empty() {
         return;
     }
-    for _ in 0..12 {
+    let begin = tokio::time::Instant::now();
+    while begin.elapsed() < Duration::from_secs(60) {
         for c in &cores {
             let dial = tokio::net::TcpStream::connect(c.address);
             if matches!(tokio::time::timeout(Duration::from_secs(2), dial).await, Ok(Ok(_))) {

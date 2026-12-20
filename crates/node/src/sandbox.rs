@@ -6,6 +6,7 @@
 //! `scratch/<name>`, `volumes/<id>`. On disk, `copies/<id>/` has `scratch`, `upper` and `logs`.
 use crate::{
     bundle::{self, Place},
+    identity,
     images::Image,
     log, net,
     node::own_address,
@@ -87,7 +88,17 @@ fn devices(a: &Assignment) -> Result<Vec<(String, char, u32, u32)>, String> {
     a.host.iter().flat_map(|h| &h.devices).map(one).collect()
 }
 
+/// What the courier gave for this copy.
+pub struct Given {
+    pub opened: Opened,
+    pub issued: Option<identity::Issued>,
+}
+
 impl Sandbox {
+    /// In memory, like everything below `run`.
+    pub fn identity(&self, container: &str) -> PathBuf {
+        self.run.join("c").join(container).join("identity")
+    }
     pub fn group(&self) -> PathBuf {
         cgroup::path(GROUP).join(&self.copy)
     }
@@ -99,7 +110,7 @@ impl Sandbox {
         a: &Assignment,
         slot: Slot,
         images: &[(Image, Vec<PathBuf>)],
-        opened: &Opened,
+        given: &Given,
         volumes: &BTreeMap<String, PathBuf>,
         extra: &Extra,
     ) -> Result<(), (&'static str, String)> {
@@ -177,12 +188,17 @@ impl Sandbox {
                 let at = home.join("files").join(n.to_string());
                 let bytes: &[u8] = match &f.content {
                     FileContent::Plain(b) => b,
-                    FileContent::Secret { what, key } => value(opened, what, key)?,
+                    FileContent::Secret { what, key } => value(&given.opened, what, key)?,
                 };
                 self.file(&at, bytes, 0o400, owner).map_err(io)?;
                 binds.push((at, f.path.clone(), true));
             }
-            let env = env(a, c, &image.config.env, slot, &self.node_name, opened)?;
+            if let Some(i) = &given.issued {
+                let at = self.identity(&c.name);
+                i.write(&at, owner).map_err(io)?;
+                binds.push((at, identity::INSIDE.into(), true));
+            }
+            let env = env(a, c, &image.config.env, slot, &self.node_name, &given.opened)?;
             let place = Place {
                 copy: &self.copy,
                 hostname: &hostname,

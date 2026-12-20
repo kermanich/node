@@ -1,6 +1,6 @@
 # node, build 4: from one machine to many
 
-Status: scope, interfaces and final test are fixed, 2026-12-19. Details follow from `LESSONS3.md`.
+Status: both stages built, 2026-12-20. Section 10 says what is different and what was measured. [`CUT4.md`](CUT4.md) lists what is missing.
 
 **Follows:** [`node.md`](https://github.com/kermanich/design/blob/main/base-resources/node.md) and [`node-network.md`](https://github.com/kermanich/design/blob/main/base-resources/node-network.md). Those designs describe about 40,000 lines of code *(their estimate)*. This build takes the part without which three machines do not work together, and leaves the rest out by name.
 
@@ -75,7 +75,16 @@ The agent makes the key on the node, asks for a certificate for each copy, and r
 
 ## 8. Prior art
 
-Read for the two designs, with file and commit in their section 11: Kubernetes' node lifecycle controller and nftables proxy, Cilium's WireGuard agent, the Linux sources of WireGuard and nftables at v6.12, youki's `container_kill.rs`. **Read again before coding** what this build uses, and record it here.
+Read for the two designs, with file and commit in their section 11: Kubernetes' node lifecycle controller and nftables proxy, Cilium's WireGuard agent, the Linux sources of WireGuard and nftables at v6.12, youki's `container_kill.rs`. Used in this build:
+
+| Source | Take | Do differently |
+|---|---|---|
+| cilium `c654121f`: `pkg/wireguard/agent/agent.go:415-515` | a peer is removed only after the whole list was read | `wg syncconf` with the whole list, then read back from the kernel |
+| cilium `c654121f`: `pkg/mtu/mtu.go` | never below 1280 | one size for the cell, from the core; never from an interface of our own |
+| Linux v6.12 `drivers/net/wireguard/allowedips.c:199` | an address belongs to one peer, so moving it is one step | – |
+| Kubernetes `1218fe6f`: `pkg/proxy/nftables/proxier.go` | one transaction, maps instead of rule lists | the table has an owner, and one left without is replaced |
+| Kubernetes `1218fe6f`: `pkg/volume/util/atomic_writer.go` | files of a certificate change through one link | – |
+| Kubernetes `1218fe6f`: `pkg/kubelet/token/token_manager.go:174` | renew early, with some chance in the time | at half of the life, as `identity.md` says |
 
 ## 9. Order of work and cut list
 
@@ -85,3 +94,29 @@ Two agents: one for joining, protocol and loss, one for the network. The simulat
 **Never cut:** one transaction for rules, the proof of a stop, the test of every pair.
 
 Size: 10,000–12,000 lines including tests *(estimate)*. With the core's part, this is the build with the most unknowns.
+
+## 10. As built
+
+| Different from the text above | Why |
+|---|---|
+| Certificates are renewed at 40–50% of their life, not at two thirds | `identity.md` promises programs at least half |
+| Neighbours ask each other every second on 14620 without TLS | the tunnel has already proven which node a packet comes from |
+| A node is taken out of traffic by its neighbours after 3 s. The core's 15 and 30 s decide about its copies | calls should not wait for a decision about copies |
+| Only answers rest on the connection. Packets of a permitted direction are looked up one by one | a permission that is taken back ends open connections at once |
+| Lists travel as changes with a checksum on each one. If it does not fit, the node asks for the whole list | – |
+| Copies with host access get their own root file system, no user namespace, and exactly the folders, devices and capabilities of the grant | folders with the agent's own files are refused even under a grant |
+| The host's firewall goes back to the last one that worked if the node loses the core within 60 s of a change | as planned, with the core as the witness |
+
+Measured on three VMs with 3 GB each, on a computer that was busy with other builds:
+
+| Test | Result |
+|---|---|
+| Joining: wrong core key, a route in the way, waiting for a person, the same key again | refused, refused with the route's name, waits, accepted |
+| Every copy to every copy and service, TCP, UDP and HTTP, three random policies | 3,600 ways, none wrong, each refused at once |
+| False sender addresses from a copy and from a node | none arrived; the same packets with a true address did |
+| Another program runs `nft flush ruleset`; our routes are deleted | rules stay; routes are back within 4–10 s |
+| A cable cut in one direction | the third node still sees it; calls go elsewhere |
+| A node disappears, 1,000 requests a second | 10 of 20,000 failed, within 0.3 s |
+| Underlay of 1,400 bytes on one node | 5 MB answers arrive; 1,320 bytes pass, 1,321 do not |
+| 200 replacements on three nodes, 1,000 requests a second | 143,000 good, 0 failed |
+| A copy with a lasting address on another node | serves again 0.25 s after the order |

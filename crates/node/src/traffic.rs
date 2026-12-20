@@ -235,8 +235,7 @@ pub fn ruleset(p: &Picture, comment: &str) -> String {
     let closed::Rules { sets, allowed, host } = closed::rules(p);
     let select = "ip daddr . meta l4proto . th dport vmap @ports";
     format!(
-        "add table inet kermanich {{ flags owner, persist; }}
-delete table inet kermanich
+        "destroy table inet kermanich
 table inet kermanich {{
 	flags owner, persist
 	comment \"{comment}\"

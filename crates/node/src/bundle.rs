@@ -39,7 +39,7 @@ const ROOT_USER: [&str; 6] =
 pub const CALLERS: &str = "addresses-of-callers";
 
 /// What this agent can do beyond the first protocol. The core asks for it with `needs`.
-pub const ABLE: [&str; 2] = ["lasting-address", "host-access"];
+pub const ABLE: [&str; 3] = ["lasting-address", "host-access", "certificates"];
 
 /// Says no before anything is started.
 pub fn refuse(a: &Assignment) -> Result<(), String> {
