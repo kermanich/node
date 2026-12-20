@@ -30,12 +30,31 @@ pub struct Place<'a> {
 const ROOT_USER: [&str; 6] =
     ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_SETGID", "CAP_SETUID"];
 
+/// Only for our own proxy: it may send with the addresses of its callers. An assignment from the core
+/// that asks for it is refused.
+pub const CALLERS: &str = "addresses-of-callers";
+
+/// What this agent can do beyond the first protocol. The core asks for it with `needs`.
+pub const ABLE: [&str; 1] = ["lasting-address"];
+
 /// Says no before anything is started.
 pub fn refuse(a: &Assignment) -> Result<(), String> {
+    if let Some(n) = a.needs.iter().find(|n| !ABLE.contains(&n.as_str())) {
+        return Err(format!("this node does not know `{n}`"));
+    }
+    if a.name.as_ref().is_some_and(|n| {
+        n.is_empty() || n.len() > 63 || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return Err("the name is not a usable host name".into());
+    }
+    if a.lasting_address.is_some_and(|l| !crate::net::within(l, crate::net::RANGES[1])) {
+        return Err("the address of the copy is not in the range of lasting addresses".into());
+    }
     for c in &a.containers {
         for r in &c.relax {
-            if !matches!(r.as_str(), "root-user" | "writable-root") {
-                return Err(format!("`{}` in container `{}` is not supported in build 1", r, c.name));
+            let ours = r == CALLERS && crate::edge::is_proxy(&a.copy);
+            if !ours && !matches!(r.as_str(), "root-user" | "writable-root") {
+                return Err(format!("`{}` in container `{}` is not supported", r, c.name));
             }
         }
         if c.name.is_empty()
@@ -169,7 +188,13 @@ pub fn role(r: Role) -> plan::Role {
 /// `config.json` of the OCI runtime specification.
 pub fn config(c: &Container, image: &images::Config, p: &Place) -> Result<Value, String> {
     let relaxed = |what: &str| c.relax.iter().any(|r| r == what);
-    let caps: &[&str] = if relaxed("root-user") { &ROOT_USER } else { &[] };
+    let caps: &[&str] = match () {
+        () if relaxed(CALLERS) => &["CAP_NET_RAW"],
+        () if relaxed("root-user") => &ROOT_USER,
+        () => &[],
+    };
+    // Without root a program only keeps what is also ambient.
+    let ambient: &[&str] = if relaxed(CALLERS) { caps } else { &[] };
     let workdir = c.workdir.clone().unwrap_or_else(|| image.working_dir.clone());
     let workdir = if workdir.starts_with('/') { workdir } else { format!("/{workdir}") };
     let env: Vec<String> = p.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -215,7 +240,8 @@ pub fn config(c: &Container, image: &images::Config, p: &Place) -> Result<Value,
             "env": env,
             "cwd": workdir,
             "noNewPrivileges": true,
-            "capabilities": {"bounding": caps, "effective": caps, "permitted": caps},
+            "capabilities": {"bounding": caps, "effective": caps, "permitted": caps,
+                "inheritable": ambient, "ambient": ambient},
             "rlimits": [
                 {"type": "RLIMIT_NOFILE", "soft": 65_536, "hard": 524_288},
                 {"type": "RLIMIT_CORE", "soft": 0, "hard": 0},
@@ -289,6 +315,11 @@ pub mod tests {
             secrets: vec![],
             search_domain: "shop.laptop.internal".into(),
             grace_seconds: 5,
+            needs: vec![],
+            name: None,
+            lasting_address: None,
+            host: None,
+            certificate: false,
         }
     }
     fn place() -> Place<'static> {

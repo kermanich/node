@@ -1,14 +1,19 @@
 //! `kermanich-node`: the agent on every machine.
 mod bundle;
 mod checks;
+mod closed;
 mod copy;
 mod dns;
 mod edge;
 mod halt;
 mod images;
+mod joining;
 mod link;
+mod mesh;
+mod neighbours;
 mod net;
 mod node;
+mod numbers;
 mod sandbox;
 mod seccomp;
 mod secrets;
@@ -16,6 +21,7 @@ mod sessions;
 mod settings;
 mod sys;
 mod traffic;
+mod tunnel;
 mod unpack;
 mod usage;
 mod volumes;
@@ -33,11 +39,16 @@ fn main() {
             rt.map_err(|e| e.to_string())?.block_on(halt::halt(&s));
             Ok(())
         }),
+        ["join", token] => {
+            tls();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            rt.map_err(|e| e.to_string()).and_then(|rt| rt.block_on(joining::join(token)))
+        }
         ["--version"] => {
             println!("kermanich-node {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => Err("usage: kermanich-node [halt]".into()),
+        _ => Err("usage: kermanich-node [join <token> | halt]".into()),
     };
     if let Err(e) = r {
         eprintln!("{e}");
@@ -52,6 +63,9 @@ pub fn tls() {
 }
 fn agent() -> Result<(), String> {
     let s = settings::Settings::load()?;
+    if let Some(j) = &s.joined {
+        net::set_node_address(j.address);
+    }
     std::fs::create_dir_all(&s.data).map_err(|e| format!("{}: {e}", s.data.display()))?;
     let lock = std::fs::File::create(s.data.join("lock")).map_err(|e| e.to_string())?;
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
@@ -69,10 +83,24 @@ fn agent() -> Result<(), String> {
         if let Err(e) = net::prepare_host() {
             log!("network: {e}");
         }
-        n.edge.recover(&n.traffic).await;
+        n.edge.recover(&n).await;
         n.recover().await;
         tokio::spawn(dns::keep_serving(n.names.clone(), format!("{}.internal", n.s.installation)));
         tokio::spawn(node::look_after(n.clone()));
+        tokio::spawn(neighbours::serve(n.clone()));
+        tokio::spawn(neighbours::ask_all(n.clone()));
+        if n.s.joined.is_some() {
+            let m = n.clone();
+            tokio::spawn(async move {
+                while let Err(e) = joining::lead_to_courier(m.clone()).await {
+                    log!("the way to the courier: {e}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            });
+        }
+        let m = n.clone();
+        tokio::spawn(async move { m.edge.watch(m.clone()).await });
+        tokio::spawn(numbers::keep_counting(n.clone()));
         let m = n.clone();
         tokio::spawn(async move {
             while m.secrets.register().await.is_err() {

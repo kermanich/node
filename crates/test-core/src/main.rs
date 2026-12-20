@@ -4,6 +4,8 @@ mod core;
 mod hard;
 mod load;
 mod make;
+mod many;
+mod mesh;
 mod simple;
 
 use crate::core::Core;
@@ -64,6 +66,12 @@ async fn main() {
         "full-disk" => hard::full_disk(&c).await,
         "before-reboot" => return hard::before_reboot(&c).await,
         "rebooted" => hard::rebooted(&c).await,
+        "weights" => mesh::weights(&c).await,
+        "proxy-dies" => mesh::proxy_dies(&c).await,
+        "weight-changes" => mesh::weight_changes(&c).await,
+        "many-talk" => many::talk(&c).await,
+        "many-closed" => many::closed(&c).await,
+        "many-moves" => many::moves(&c).await,
         "clean" => {}
         _ => panic!("no scenario `{name}`"),
     }

@@ -1,64 +1,126 @@
 //! The connection to the core. We dial, say what we hold, and take orders. Nothing here is needed
 //! for what already runs.
-use crate::{log, net, node::Node, sessions, sys, usage};
-use kermanich_proto::{node::*, wire::Link};
-use std::{fs, sync::Arc, time::Duration};
-use tokio::{net::UnixStream, sync::mpsc};
+use crate::{joining, log, node::Node, sessions, sys, usage};
+use kermanich_proto::{
+    join::CoreAt,
+    network::{List, NetworkChange, NetworkState, ServicesChange},
+    node::*,
+    tls::{Dialer, Purpose},
+    wire::Link,
+};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::UnixStream,
+    sync::mpsc,
+};
 
 /// Orders that are carried out one after the other, each kind in a queue of its own: the first
 /// start of the proxy may take minutes, and the rules must not wait for it.
 enum Lane {
     Services(Services),
+    ServicesChange(ServicesChange),
+    Network(NetworkState),
+    NetworkChange(NetworkChange),
     Edge(Edge),
+}
+/// Why a conversation ended.
+enum End {
+    Closed,
+    /// Another core leads. It may say which one.
+    Elsewhere(Option<CoreAt>),
 }
 
 pub async fn keep_connected(n: Arc<Node>) {
-    let mut quiet = false;
-    loop {
-        match UnixStream::connect(n.s.peers.join("node.sock")).await {
-            Ok(s) => {
-                log!("connected to the core");
-                match talk(&n, s).await {
-                    Ok(()) => log!("the core closed the connection"),
-                    Err(e) => log!("connection to the core: {e}"),
-                }
-                *n.out.live.lock().unwrap() = None;
-                n.sessions.close_all();
-                quiet = false;
-            }
-            Err(e) if !quiet => {
-                log!("the core cannot be reached ({e}). Everything here goes on");
-                quiet = true;
-            }
-            Err(_) => {}
+    let (mut said, mut leader) = (String::new(), None::<CoreAt>);
+    let dialer = loop {
+        match Dialer::new(&n.cores.key) {
+            Ok(d) => break d,
+            Err(e) => log!("the node's key: {e}"),
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    };
+    loop {
+        let mut why = Vec::new();
+        // The one that leads, then a core on this machine, then every other one.
+        let hint = leader.take();
+        let hinted = hint.is_some();
+        if n.s.joined.is_none() && !hinted {
+            match UnixStream::connect(n.s.peers.join("node.sock")).await {
+                Ok(s) => {
+                    said.clear();
+                    leader = conversation(&n, "this machine", s).await;
+                }
+                Err(e) => why.push(format!("this machine: {e}")),
+            }
+        }
+        for c in hint.map_or_else(|| n.cores.all(), |h| vec![h]) {
+            if leader.is_some() {
+                break;
+            }
+            match dialer.dial(&c.address.to_string(), &[c.key], Purpose::Node).await {
+                Ok(s) => {
+                    joining::give_up_in_time(s.get_ref().0);
+                    said.clear();
+                    leader = conversation(&n, &c.address.to_string(), s).await;
+                }
+                Err(e) => why.push(format!("{}: {e}", c.address)),
+            }
+        }
+        let why = why.join(", ");
+        if !why.is_empty() && said != why {
+            log!("no core takes orders for us ({why}). Everything here goes on");
+            said = why;
+        }
+        // A core that names itself or a dead one must not keep us busy.
+        let pause = if leader.is_some() && !hinted { 50 } else { 1000 };
+        tokio::time::sleep(Duration::from_millis(pause)).await;
     }
+}
+/// Gives the leader when this core is not it.
+async fn conversation<S: AsyncRead + AsyncWrite + Send + 'static>(
+    n: &Arc<Node>,
+    with: &str,
+    s: S,
+) -> Option<CoreAt> {
+    log!("connected to the core ({with})");
+    let r = talk(n, s).await;
+    *n.out.live.lock().unwrap() = None;
+    n.sessions.close_all();
+    match r {
+        Ok(End::Closed) => log!("the core closed the connection"),
+        Ok(End::Elsewhere(Some(c))) => {
+            log!("another core leads: {}", c.address);
+            return Some(c);
+        }
+        Ok(End::Elsewhere(None)) => log!("no core leads at the moment"),
+        Err(e) => log!("connection to the core: {e}"),
+    }
+    None
 }
 
-fn hello(n: &Node) -> Hello {
-    let text = |p: &str| fs::read_to_string(p).unwrap_or_default().trim().to_owned();
-    let cpus = std::thread::available_parallelism().map_or(1, |c| c.get() as u64);
-    Hello {
-        node: n.s.node.clone(),
-        name: n.s.name.clone(),
-        boot: text("/proc/sys/kernel/random/boot_id"),
-        agent_version: env!("CARGO_PKG_VERSION").into(),
-        protocol_min: PROTOCOL,
-        protocol_max: PROTOCOL,
-        platform: if cfg!(target_arch = "aarch64") { "linux/arm64" } else { "linux/amd64" }.into(),
-        kernel: text("/proc/sys/kernel/osrelease"),
-        cpu_milli: cpus * 1000,
-        memory_bytes: sys::meminfo("MemTotal"),
-        slots: 252,
-        address: net::NODE_ADDRESS,
-    }
-}
-async fn talk(n: &Arc<Node>, s: UnixStream) -> Result<(), String> {
+async fn talk<S: AsyncRead + AsyncWrite + Send + 'static>(n: &Arc<Node>, s: S) -> Result<End, String> {
     let mut link: Link<FromNode, ToNode> = Link::new(s);
     let closed = |_| "closed".to_owned();
-    link.out.send(FromNode::Hello(hello(n))).await.map_err(closed)?;
+    let me = n.clone();
+    let hello = sys::blocking(move || joining::hello(&me.s, &me.cores.key)).await;
+    link.out.send(FromNode::Hello(hello)).await.map_err(closed)?;
     link.out.send(FromNode::Holding(n.holding())).await.map_err(closed)?;
+    // Nobody hears anything else, and gives no order, before he has proven to lead.
+    loop {
+        match link.inn.recv().await {
+            None => return Ok(End::Closed),
+            Some(ToNode::NotLeader { leader }) => return Ok(End::Elsewhere(leader)),
+            Some(ToNode::Refused { why }) => return Err(format!("the core refused this node: {why}")),
+            Some(ToNode::Cores(l)) => n.cores.set(l),
+            Some(ToNode::Welcome { protocol, installation, now, term, history }) => {
+                welcome(n, protocol, &installation, now)?;
+                n.cores.listen_to(term, &history)?;
+                break;
+            }
+            Some(_) => return Err("the core gives orders before it says who it is".into()),
+        }
+    }
     let (to, mut from) = mpsc::unbounded_channel();
     {
         // From here on every change is sent, after everything that is known now.
@@ -66,6 +128,8 @@ async fn talk(n: &Arc<Node>, s: UnixStream) -> Result<(), String> {
         let volumes = n.out.volumes.lock().unwrap();
         copies.values().for_each(|c| drop(to.send(FromNode::Copy(c.clone()))));
         volumes.values().for_each(|v| drop(to.send(FromNode::Volume(v.clone()))));
+        let _ = to.send(FromNode::Proxy(n.edge.state()));
+        n.past.all().into_iter().for_each(|p| drop(to.send(FromNode::Numbers(Box::new(p)))));
         *n.out.live.lock().unwrap() = Some(to);
     }
     let queue = || {
@@ -78,7 +142,8 @@ async fn talk(n: &Arc<Node>, s: UnixStream) -> Result<(), String> {
         tokio::select! {
             Some(m) = from.recv() => link.out.send(m).await.map_err(closed)?,
             m = link.inn.recv() => match m {
-                None => return Ok(()),
+                None => return Ok(End::Closed),
+                Some(ToNode::NotLeader { leader }) => return Ok(End::Elsewhere(leader)),
                 Some(m) => order(n, m, &rules.0, &proxy.0).await?,
             },
         }
@@ -94,18 +159,7 @@ impl Drop for Abort {
 type Queue = mpsc::UnboundedSender<Lane>;
 async fn order(n: &Arc<Node>, m: ToNode, rules: &Queue, proxy: &Queue) -> Result<(), String> {
     match m {
-        ToNode::Welcome { protocol, installation, now } => {
-            if installation != n.s.installation {
-                return Err(format!("this core belongs to installation `{installation}`, not to ours"));
-            }
-            if protocol != PROTOCOL {
-                return Err(format!("the core speaks protocol {protocol}, we speak {PROTOCOL}"));
-            }
-            let ours = kermanich_hold::logs::now_ms();
-            if ours.abs_diff(now) > 60_000 {
-                log!("the clocks of core and node differ by {} s", ours.abs_diff(now) / 1000);
-            }
-        }
+        ToNode::Welcome { .. } => return Err("the core says twice who it is".into()),
         ToNode::Assign(a) => n.assign(*a).await,
         ToNode::Stop { copy, reason } => {
             let n = n.clone();
@@ -120,32 +174,152 @@ async fn order(n: &Arc<Node>, m: ToNode, rules: &Queue, proxy: &Queue) -> Result
         ToNode::Session { session, order } => sessions::order(n, session, order),
         ToNode::Refused { why } => return Err(format!("the core refused this node: {why}")),
         ToNode::Keep { .. } | ToNode::AllSent { .. } => {}
+        ToNode::NotLeader { .. } => {}
+        ToNode::Cores(l) => n.cores.set(l),
+        ToNode::Joining(_) => return Err("this machine has joined already".into()),
+        ToNode::Network(s) => drop(rules.send(Lane::Network(*s))),
+        ToNode::NetworkChange(c) => drop(rules.send(Lane::NetworkChange(*c))),
+        ToNode::ServicesChange(c) => drop(rules.send(Lane::ServicesChange(*c))),
+        ToNode::DoYouSee { question, node } => {
+            let seen = n.neighbours.saw().contains(&node);
+            n.out.send(FromNode::Seen { question, node, seen });
+        }
+    }
+    Ok(())
+}
+fn welcome(n: &Node, protocol: u32, installation: &str, now: u64) -> Result<(), String> {
+    if installation != n.s.installation {
+        return Err(format!("this core belongs to installation `{installation}`, not to ours"));
+    }
+    if !(PROTOCOL..=PROTOCOL_MAX).contains(&protocol) {
+        return Err(format!("the core speaks protocol {protocol}, we speak {PROTOCOL} to {PROTOCOL_MAX}"));
+    }
+    let ours = kermanich_hold::logs::now_ms();
+    if ours.abs_diff(now) > 60_000 {
+        log!("the clocks of core and node differ by {} s", ours.abs_diff(now) / 1000);
     }
     Ok(())
 }
 async fn in_order(n: Arc<Node>, mut orders: mpsc::UnboundedReceiver<Lane>) {
     while let Some(o) = orders.recv().await {
-        match o {
-            Lane::Services(s) => {
-                let t = n.traffic.clone();
-                match sys::blocking(move || t.lock().unwrap().set_services(s)).await {
-                    Ok(()) => n.edge.follow(&n.traffic).await,
-                    Err(e) => {
-                        log!("services: {e}");
-                        continue;
+        let done = match o {
+            Lane::Services(s) => set_services(&n, s).await,
+            Lane::ServicesChange(c) => {
+                let held = n.traffic.lock().unwrap().list().0.unwrap_or_default();
+                match held.changed(&c) {
+                    Some(s) => set_services(&n, s).await,
+                    None => {
+                        n.out.send(FromNode::SendWhole(List::Services));
+                        false
+                    }
+                }
+            }
+            Lane::Network(s) => set_network(&n, s).await,
+            Lane::NetworkChange(c) => {
+                let held = n.traffic.lock().unwrap().network().clone();
+                match held.changed(&c) {
+                    Some(s) => set_network(&n, s).await,
+                    None => {
+                        n.out.send(FromNode::SendWhole(List::Network));
+                        false
                     }
                 }
             }
             Lane::Edge(e) => {
                 let revision = e.revision;
-                if let Err(why) = n.edge.set(&n, e).await {
+                let r = n.edge.set(&n, e).await;
+                if let Err(why) = &r {
                     log!("edge proxy: refused: {why}");
-                    n.out.send(FromNode::EdgeRefused { revision, why });
-                    continue;
+                    n.out.send(FromNode::EdgeRefused { revision, why: why.clone() });
                 }
+                r.is_ok()
+            }
+        };
+        if done {
+            let (services, network) = {
+                let t = n.traffic.lock().unwrap();
+                (t.revision(), t.network().revision)
+            };
+            n.out.send(FromNode::Applied { services, edge: n.edge.revision(), network });
+        }
+    }
+}
+async fn set_services(n: &Arc<Node>, s: Services) -> bool {
+    let (t, revision) = (n.traffic.clone(), s.revision);
+    let before = t.lock().unwrap().list();
+    let r = match sys::blocking(move || t.lock().unwrap().set_services(s)).await {
+        Ok(()) => n.edge.follow(n).await,
+        Err(e) => Err(e),
+    };
+    let Err(why) = r else { return true };
+    log!("services: refused: {why}");
+    let t = n.traffic.clone();
+    let back = sys::blocking(move || t.lock().unwrap().take_back(before)).await;
+    if let Err(e) = back.and(n.edge.follow(n).await) {
+        log!("services: the previous list: {e}");
+    }
+    n.out.send(FromNode::ServicesRefused { revision, why });
+    false
+}
+async fn set_network(n: &Arc<Node>, s: NetworkState) -> bool {
+    let (me, revision) = (n.clone(), s.revision);
+    let before = n.traffic.lock().unwrap().network().clone();
+    let r = sys::blocking(move || {
+        let mut t = me.traffic.lock().unwrap();
+        let old = t.network().clone();
+        t.set_network(s)?;
+        let r = me.tunnel.set(t.network());
+        if let Err(why) = r {
+            let _ = t.set_network(old);
+            let _ = me.tunnel.set(t.network());
+            t.stuck = Some(why.clone());
+            return Err(why);
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(why) = r {
+        log!("network: refused: {why}");
+        n.out.send(FromNode::NetworkRefused { revision, why });
+        return false;
+    }
+    if n.traffic.lock().unwrap().network().host != before.host {
+        tokio::spawn(undo_if_locked_out(n.clone(), revision, before));
+    }
+    if let Err(e) = n.edge.follow(n).await {
+        log!("proxy: {e}");
+    }
+    n.wake_all();
+    true
+}
+/// After a change of the machine's own firewall a new connection to a core has to work within a
+/// minute. Otherwise the old firewall returns.
+async fn undo_if_locked_out(n: Arc<Node>, revision: u64, before: NetworkState) {
+    let cores = n.cores.all();
+    if cores.is_empty() {
+        return;
+    }
+    for _ in 0..12 {
+        for c in &cores {
+            let dial = tokio::net::TcpStream::connect(c.address);
+            if matches!(tokio::time::timeout(Duration::from_secs(2), dial).await, Ok(Ok(_))) {
+                return;
             }
         }
-        let services = n.traffic.lock().unwrap().revision();
-        n.out.send(FromNode::Applied { services, edge: n.edge.revision() });
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
+    let t = n.traffic.clone();
+    let r = sys::blocking(move || {
+        let mut t = t.lock().unwrap();
+        let now = t.network().clone();
+        // Somebody has changed it again meanwhile, with a minute of its own.
+        if now.revision != revision {
+            return Ok(());
+        }
+        t.set_network(NetworkState { host: before.host, ..now })
+    })
+    .await;
+    let why = "no core can be reached since the change of the machine's firewall, so the old one is back";
+    log!("network: {why} ({r:?})");
+    n.out.send(FromNode::NetworkRefused { revision, why: why.into() });
 }

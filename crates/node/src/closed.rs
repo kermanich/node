@@ -1,0 +1,336 @@
+//! Who may talk to whom, as rules for the kernel. The same state is checked twice: on the node of the
+//! caller and on the node of the copy that is called. Both know their own copies without being told.
+//!
+//! Packets of a permitted direction are looked up one by one, so a permission that is taken back also
+//! ends open connections. Only answers rest on the connection.
+use crate::{
+    edge, net,
+    traffic::{Picture, View, shares},
+    tunnel,
+};
+use kermanich_model::Id;
+use kermanich_proto::network::{Allow, End, HostPort, NetworkState};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    net::Ipv4Addr,
+};
+
+/// Parts of the table in `traffic.rs`. All empty while nothing is enforced.
+#[derive(Default)]
+pub struct Rules {
+    pub sets: String,
+    pub allowed: String,
+    pub host: String,
+}
+
+fn block(t: &str) -> Result<(Ipv4Addr, u32), String> {
+    let (a, n) = t.split_once('/').unwrap_or((t, "32"));
+    let no = || format!("`{t}` is not a block of IPv4 addresses");
+    let (a, n) = (a.parse().map_err(|_| no())?, n.parse::<u32>().map_err(|_| no())?);
+    if n > 32 || !net::within(a, (a, n)) { Err(no()) } else { Ok((a, n)) }
+}
+/// Everything that becomes part of a rule or of the tunnel's settings is read strictly.
+pub fn check(s: &NetworkState) -> Result<(), String> {
+    for p in &s.peers {
+        let copies = net::RANGES[0];
+        if p.address.octets()[3] != 1 || !net::within(p.address, copies) {
+            return Err(format!("node `{}` has the address {}", p.name, p.address));
+        }
+        if p.address == net::node_address() {
+            return Err(format!("node `{}` has the addresses of this node", p.name));
+        }
+        if p.key.len() != 44 || !p.key.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)) {
+            return Err(format!("node `{}` has no usable tunnel key", p.name));
+        }
+        if let Some(a) = p.lasting.iter().find(|a| !net::within(**a, net::RANGES[1])) {
+            return Err(format!("{a} is no lasting address"));
+        }
+    }
+    if s.packet_size != 0 && !(1280..=65_000).contains(&s.packet_size) {
+        return Err(format!("packets of {} bytes are not possible", s.packet_size));
+    }
+    for e in s.allows.iter().flat_map(|a| [&a.from, &a.to]) {
+        if let End::Addresses(t) = e {
+            block(t)?;
+        }
+    }
+    for t in s.host.iter().flatten().flat_map(|h| &h.from) {
+        block(t)?;
+    }
+    Ok(())
+}
+
+fn elements(l: &BTreeSet<String>) -> String {
+    if l.is_empty() {
+        return String::new();
+    }
+    format!("elements = {{ {} }};", l.iter().map(String::as_str).collect::<Vec<_>>().join(", "))
+}
+fn set(name: &str, kind: &str, l: &BTreeSet<String>) -> String {
+    format!("\tset {name} {{ type {kind}; {} }}\n", elements(l))
+}
+/// Addresses of each workload and the workload of each address. What this node knows itself wins.
+struct Who {
+    of: BTreeMap<Id, BTreeSet<Ipv4Addr>>,
+    is: BTreeMap<Ipv4Addr, Id>,
+}
+fn who(p: &Picture) -> Who {
+    let far = p.network.copies.iter().filter(|c| c.node != *p.view.node);
+    let mut is: BTreeMap<Ipv4Addr, Id> = far.map(|c| (c.address, c.workload.clone())).collect();
+    is.extend(p.own.values().cloned());
+    let mut of: BTreeMap<Id, BTreeSet<Ipv4Addr>> = BTreeMap::new();
+    for (a, w) in &is {
+        of.entry(w.clone()).or_default().insert(*a);
+    }
+    Who { of, is }
+}
+fn is_workload(e: &End, w: &Id) -> bool {
+    matches!(e, End::AnyWorkload) || matches!(e, End::Workload(x) if x == w)
+}
+/// Calls of services that go through the proxy: who may call which address and port. One permitted
+/// copy behind the port is enough; the proxy's own connection is checked again, as the caller's.
+fn calls(p: &Picture, w: &Who) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for s in p.services {
+        for (i, port) in s.ports.iter().enumerate() {
+            if !p.proxied.contains_key(&(s.id.clone(), port.port)) {
+                continue;
+            }
+            let v = View { ..p.view };
+            let to: BTreeSet<(Ipv4Addr, u16)> = shares(s, i, v).into_iter().flat_map(|s| s.copies).collect();
+            let opens = |a: &&Allow| {
+                let port = |at: u16| a.port.is_none_or(|x| x == at);
+                !a.udp
+                    && to.iter().any(|t| port(t.1) && w.is.get(&t.0).is_some_and(|w| is_workload(&a.to, w)))
+            };
+            let open: Vec<&Allow> = p.network.allows.iter().filter(opens).collect();
+            for (address, me) in p.own.values() {
+                if open.iter().any(|a| is_workload(&a.from, me)) || to.iter().any(|t| t.0 == *address) {
+                    out.insert(format!("{address} . {} . {}", s.address, port.port));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn rules(p: &Picture) -> Rules {
+    if !p.network.enforce {
+        return Rules::default();
+    }
+    let w = who(p);
+    let nodes: Vec<Ipv4Addr> =
+        std::iter::once(net::node_address()).chain(p.network.peers.iter().map(|p| p.address)).collect();
+    let at = |last: u8| -> BTreeSet<String> {
+        let one = |a: &Ipv4Addr| Ipv4Addr::from_bits(net::first_of(*a).to_bits() + u32::from(last));
+        nodes.iter().map(|a| one(a).to_string()).collect()
+    };
+    let here: BTreeSet<Ipv4Addr> = p.own.values().map(|o| o.0).collect();
+    let (mut ways, mut open) = (BTreeSet::new(), BTreeSet::new());
+    let mut lines = String::new();
+    let ours = format!("{}, {}, {}", net::COPIES, net::LASTING, net::SERVICES);
+    for a in &p.network.allows {
+        let proto = if a.udp { "udp" } else { "tcp" };
+        if let (End::Workload(from), End::Workload(to)) = (&a.from, &a.to) {
+            let (Some(from), Some(to)) = (w.of.get(from), w.of.get(to)) else { continue };
+            for f in from {
+                for t in to.iter().filter(|t| here.contains(f) || here.contains(t)) {
+                    match a.port {
+                        Some(n) => ways.insert(format!("{f} . {t} . {proto} . {n}")),
+                        None => open.insert(format!("{f} . {t} . {proto}")),
+                    };
+                }
+            }
+            continue;
+        }
+        let end = |e: &End, side: &str| -> Option<String> {
+            Some(match e {
+                End::Workload(x) => {
+                    let l: Vec<String> = w.of.get(x)?.iter().map(Ipv4Addr::to_string).collect();
+                    format!("ip {side} {{ {} }}", l.join(", "))
+                }
+                End::AnyWorkload => format!(
+                    "ip {side} {{ {}, {} }} ip {side} != @nodes ip {side} != @edges",
+                    net::COPIES,
+                    net::LASTING
+                ),
+                End::Outside => {
+                    // Other nodes count as ours, also under the addresses of their own network.
+                    let mut not = format!("{ours}, 169.254.0.0/16, 168.63.129.16, 127.0.0.0/8");
+                    for e in p.network.peers.iter().filter_map(|p| p.endpoint) {
+                        if let std::net::IpAddr::V4(a) = e.ip() {
+                            let _ = write!(not, ", {a}");
+                        }
+                    }
+                    format!("ip {side} != {{ {not} }}")
+                }
+                End::Addresses(b) => format!("ip {side} {b} ip {side} != {{ {ours}, 169.254.0.0/16 }}"),
+                End::Nodes => format!("ip {side} @nodes"),
+                End::Edge => format!("ip {side} @edges"),
+            })
+        };
+        let (Some(from), Some(to)) = (end(&a.from, "saddr"), end(&a.to, "daddr")) else { continue };
+        let port = a.port.map_or(format!("meta l4proto {proto}"), |n| format!("{proto} dport {n}"));
+        let _ = writeln!(lines, "\t\t{from} {to} {port} accept");
+    }
+    let known: BTreeSet<String> = w.is.keys().map(Ipv4Addr::to_string).collect();
+    let nodes: BTreeSet<String> = at(0).into_iter().chain(at(1)).collect();
+    let pair = "ipv4_addr . ipv4_addr . inet_proto";
+    let sets = [
+        set("known", "ipv4_addr", &known),
+        set("nodes", "ipv4_addr", &nodes),
+        set("edges", "ipv4_addr", &at(2)),
+        set("ways", &format!("{pair} . inet_service"), &ways),
+        set("open", pair, &open),
+        set("calls", "ipv4_addr . ipv4_addr . inet_service", &calls(p, &w)),
+        "\tcounter refused { }\n\tcounter unknown { }\n".into(),
+        format!(
+            "\tchain permitted {{\n\t\tip saddr . ip daddr . meta l4proto . th dport @ways accept\n\
+             \t\tip saddr . ip daddr . meta l4proto @open accept\n{lines}\t}}\n"
+        ),
+        "\tchain refuse {\n\t\tcounter name refused\n\t\tmeta l4proto tcp reject with tcp reset\n\
+         \t\treject with icmp admin-prohibited\n\t}\n"
+            .into(),
+    ];
+    let (proxy, link, tunnel) = (edge::address(), edge::link(), tunnel::LINK);
+    let answers = "ct direction reply ct state { established, related } accept\n\t\tct state related accept";
+    let stranger = format!(
+        "iifname \"{tunnel}\" ip saddr != @known ip saddr != @nodes ip saddr != @edges counter name unknown drop"
+    );
+    let allowed = format!(
+        "\t\t{answers}
+\t\tip saddr . ip daddr @self accept
+\t\tiifname \"{link}\" ip saddr {} accept
+\t\tiifname \"kc*\" iifname != \"{link}\" ip daddr {proxy} ip saddr . ct original ip daddr . ct original proto-dst @calls accept
+\t\tiifname \"kc*\" iifname != \"{link}\" ip daddr {proxy} goto refuse
+\t\tiifname != {{ \"kc*\", \"{tunnel}\" }} ip daddr {proxy} tcp dport {{ {}, {} }} accept
+\t\tjump permitted
+\t\t{stranger}
+\t\tip saddr {{ {ours} }} goto refuse
+\t\tip daddr {{ {ours} }} goto refuse
+",
+        net::machine_address(),
+        edge::HTTP,
+        edge::HTTPS,
+    );
+    let me = net::node_address();
+    let mut host = format!(
+        "\t\tiifname \"kc*\" ip daddr {} meta l4proto {{ tcp, udp }} th dport 53 accept
+\t\tiifname {{ \"kc*\", \"{tunnel}\" }} ct direction reply ct state {{ established, related }} accept
+\t\tiifname {{ \"kc*\", \"{tunnel}\" }} ct state related accept
+\t\tiifname \"{tunnel}\" ip saddr @nodes ip daddr {me} tcp dport {} accept
+\t\tiifname {{ \"kc*\", \"{tunnel}\" }} jump permitted
+\t\t{stranger}
+\t\tiifname {{ \"kc*\", \"{tunnel}\" }} goto refuse
+",
+        net::RESOLVER,
+        crate::neighbours::PORT,
+    );
+    if let Some(open) = &p.network.host {
+        host += &machine(open);
+    }
+    Rules { sets: sets.concat(), allowed, host }
+}
+/// The machine itself: closed for everything that comes in, except what keeps it on the network.
+fn machine(open: &[HostPort]) -> String {
+    let mut t = format!(
+        "\t\tiifname \"lo\" accept
+\t\tct state {{ established, related }} accept
+\t\tmeta l4proto {{ icmp, ipv6-icmp }} accept
+\t\tudp dport {{ 68, 546, {} }} accept
+",
+        tunnel::PORT
+    );
+    for h in open {
+        let proto = if h.udp { "udp" } else { "tcp" };
+        let from = match h.from.is_empty() {
+            true => String::new(),
+            false => format!("ip saddr {{ {} }} ", h.from.join(", ")),
+        };
+        let _ = writeln!(t, "\t\t{from}{proto} dport {} accept", h.port);
+    }
+    t + "\t\tcounter name refused drop\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        neighbours::Far,
+        traffic::{Local, Own, Proxied, ruleset},
+    };
+    use kermanich_proto::network::{CopyAt, Peer};
+
+    fn id(n: u128) -> Id {
+        Id::from_parts(9, n)
+    }
+    fn allow(from: End, to: End, port: Option<u16>) -> Allow {
+        Allow { from, to, port, udp: false, because: "a.yaml:1".into() }
+    }
+    fn state(allows: Vec<Allow>) -> NetworkState {
+        let far = |n: u8, w| CopyAt {
+            copy: id(n.into()),
+            node: id(2),
+            address: Ipv4Addr::new(100, 64, 1, n),
+            workload: id(w),
+        };
+        NetworkState {
+            enforce: true,
+            copies: vec![far(5, 100), far(6, 200)],
+            allows,
+            peers: vec![Peer {
+                node: id(2),
+                name: "n2".into(),
+                key: "a".repeat(43) + "=",
+                endpoint: Some("10.0.0.2:14600".parse().unwrap()),
+                address: Ipv4Addr::new(100, 64, 1, 1),
+                lasting: vec![],
+            }],
+            ..Default::default()
+        }
+    }
+    fn text(s: &NetworkState) -> String {
+        let own = Own::from([(id(50), (Ipv4Addr::new(100, 64, 0, 5), id(100)))]);
+        let (local, far) = (BTreeMap::<Id, Local>::new(), BTreeMap::<Id, Far>::new());
+        let view = View { local: &local, far: &far, node: &id(1) };
+        let proxied = Proxied::new();
+        ruleset(&Picture { services: &[], view, network: s, own: &own, edge: None, proxied: &proxied }, "x")
+    }
+    #[test]
+    fn only_pairs_with_an_end_here() {
+        let t = text(&state(vec![
+            allow(End::Workload(id(100)), End::Workload(id(200)), Some(8080)),
+            allow(End::Workload(id(200)), End::Workload(id(200)), None),
+        ]));
+        assert!(t.contains("{ type ipv4_addr . ipv4_addr . inet_proto . inet_service; elements = { 100.64.0.5 . 100.64.1.6 . tcp . 8080 }; }"), "{t}");
+        assert!(!t.contains("100.64.1.5 . 100.64.1.6"), "both ends are elsewhere");
+        let open = NetworkState { enforce: false, ..state(vec![]) };
+        assert!(!text(&open).contains("refuse"));
+    }
+    #[test]
+    fn outside_is_never_us() {
+        let t = text(&state(vec![allow(End::AnyWorkload, End::Outside, Some(443))]));
+        let line = t.lines().find(|l| l.contains("dport 443")).unwrap();
+        for no in ["100.64.0.0/11", "100.104.0.0/13", "169.254.0.0/16", "10.0.0.2"] {
+            assert!(line.contains(no), "{no}: {line}");
+        }
+    }
+    #[test]
+    fn nothing_unexpected_gets_into_a_rule() {
+        let with = |t: &str| check(&state(vec![allow(End::AnyWorkload, End::Addresses(t.into()), None)]));
+        assert!(with("203.0.113.0/24").is_ok() && with("1.2.3.4").is_ok());
+        for bad in ["", "1.2.3.4/33", "::/0", "1.2.3.4 } accept", "a.example"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        let mut s = state(vec![]);
+        s.peers[0].address = Ipv4Addr::new(100, 64, 0, 1);
+        assert!(check(&s).is_err(), "our own range");
+        let mut s = state(vec![]);
+        s.peers[0].lasting = vec![Ipv4Addr::new(100, 64, 0, 9)];
+        assert!(check(&s).is_err(), "a lasting address from somebody's range");
+        let mut s = state(vec![]);
+        s.peers[0].key = format!("{}\n[Peer]", "a".repeat(37));
+        assert!(check(&s).is_err());
+    }
+}

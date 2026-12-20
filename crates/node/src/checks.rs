@@ -40,6 +40,8 @@ pub async fn watch<H: Host>(
     a: Arc<Assignment>,
     i: usize,
     already_started: bool,
+    // What the copy's worker believes. An agent may have ended between the first two results.
+    was_ready: bool,
     out: mpsc::Sender<(String, Found)>,
 ) {
     let c = &a.containers[i];
@@ -64,7 +66,7 @@ pub async fn watch<H: Host>(
     }
     let ready = async {
         let Some(k) = &c.ready else { return say(Found::Ready(true, String::new())).await };
-        let (mut bad, mut said) = (0, already_started);
+        let (mut bad, mut said) = (0, already_started && was_ready);
         loop {
             match one(&*h, &a, c, k, begin).await {
                 Ok(()) => {

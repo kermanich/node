@@ -296,6 +296,13 @@ async fn recovers_from_every_state_on_disk() {
     }
 }
 #[tokio::test(start_paused = true)]
+async fn an_agent_that_ended_before_the_first_ready_is_followed_by_one_that_says_it() {
+    let m = machine();
+    m.holder(&one());
+    let _to = m.start(one(), Kept { ready: false, ..running() });
+    m.until("ready", |s| s.ready).await;
+}
+#[tokio::test(start_paused = true)]
 async fn a_restart_of_the_agent_keeps_readiness() {
     let f = machine();
     f.holder(&one());

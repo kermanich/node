@@ -1,0 +1,274 @@
+//! What nodes tell each other directly, inside the tunnel: which of their copies are ready, and that
+//! nothing more is sent to a copy that is about to stop. None of this needs the core.
+//!
+//! Each node asks every other one. Who answers is known from the address, because the tunnel takes it
+//! only from the right node.
+use crate::{joining::give_up_in_time, log, net, node::Node, sys, traffic::Local};
+use kermanich_model::Id;
+use kermanich_proto::{network::Peer, wire::Link};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, TcpSocket, TcpStream},
+    sync::{mpsc, watch},
+    time::{Instant, sleep, timeout, timeout_at},
+};
+
+pub const PORT: u16 = 14620;
+const EVERY: Duration = Duration::from_secs(1);
+/// Three answers that did not come.
+const SILENT: Duration = Duration::from_secs(3);
+/// A copy does not wait longer than this for others to stop sending.
+const CONFIRM: Duration = Duration::from_secs(10);
+
+/// Copies of the node that answers. One that is not in the list has gone.
+pub type Here = BTreeMap<Id, Standing>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Standing {
+    Ready,
+    NotReady,
+    Leaving,
+}
+/// What this node knows about another one.
+pub enum Far {
+    /// It does not answer at all.
+    Silent,
+    /// It answers, but has not said anything about its copies.
+    Unknown,
+    Here(Here),
+}
+impl Far {
+    /// How a copy there counts. `None`: as any other.
+    pub fn local(&self, copy: &Id) -> Option<Local> {
+        match self {
+            Far::Silent => Some(Local::NotReady),
+            Far::Unknown => None,
+            Far::Here(l) => match l.get(copy) {
+                Some(Standing::Ready) => None,
+                Some(Standing::NotReady) => Some(Local::NotReady),
+                Some(Standing::Leaving) | None => Some(Local::Leaving),
+            },
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+enum Says {
+    /// Every second. `None`: as before.
+    Here(Option<Here>),
+    /// Is sent after the list says `Leaving`, and wants an answer.
+    NoMore { question: u64, copy: Id },
+}
+#[derive(Serialize, Deserialize)]
+struct Confirmed(u64);
+
+#[derive(Default)]
+pub struct Neighbours {
+    /// Who sends to copies here: their connection, or when it ended.
+    senders: Mutex<BTreeMap<Id, Result<mpsc::UnboundedSender<Says>, Instant>>>,
+    /// Open questions, and who still has to answer.
+    open: Mutex<BTreeMap<u64, Vec<Id>>>,
+    counter: AtomicU64,
+    changed: watch::Sender<u64>,
+    heard: Mutex<BTreeMap<Id, Instant>>,
+}
+impl Neighbours {
+    /// Something about a copy here has changed.
+    pub fn tell(&self) {
+        self.changed.send_modify(|n| *n += 1);
+    }
+    /// Nodes that answered within the last 3 s.
+    pub fn saw(&self) -> Vec<Id> {
+        let h = self.heard.lock().unwrap();
+        h.iter().filter(|(_, t)| t.elapsed() < SILENT).map(|(n, _)| n.clone()).collect()
+    }
+    /// Returns when no other node sends anything new to this copy. A node that has lost us stops by
+    /// itself after 3 s, so that is waited for as well.
+    pub async fn no_more(&self, copy: &Id) {
+        let question = self.counter.fetch_add(1, Ordering::Relaxed);
+        let begin = Instant::now();
+        {
+            let senders = self.senders.lock().unwrap();
+            let ask = |to: &mpsc::UnboundedSender<Says>| {
+                to.send(Says::NoMore { question, copy: copy.clone() }).is_ok()
+            };
+            let asked = senders.iter().filter(|s| s.1.as_ref().is_ok_and(ask)).map(|s| s.0.clone());
+            self.open.lock().unwrap().insert(question, asked.collect());
+        }
+        loop {
+            let waiting = {
+                let senders = self.senders.lock().unwrap();
+                let asked = self.open.lock().unwrap().get(&question).cloned().unwrap_or_default();
+                let lost = |s: &Instant| s.elapsed() < SILENT + EVERY;
+                let left = |n: &Id| senders.get(n).is_some_and(|s| !s.as_ref().is_err_and(|t| !lost(t)));
+                let gone = senders.iter().filter(|s| s.1.as_ref().is_err_and(lost)).map(|s| s.0.clone());
+                let mut l: Vec<Id> = asked.into_iter().filter(left).chain(gone).collect();
+                l.dedup();
+                l
+            };
+            if waiting.is_empty() {
+                break;
+            }
+            if begin.elapsed() > CONFIRM {
+                log!("copy {copy}: {} nodes did not confirm that they send nothing more", waiting.len());
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        self.open.lock().unwrap().remove(&question);
+    }
+}
+
+/// Answers the others.
+pub async fn serve(n: Arc<Node>) {
+    loop {
+        let Ok(l) = TcpListener::bind((net::node_address(), PORT)).await else {
+            sleep(EVERY).await;
+            continue;
+        };
+        while let Ok((s, from)) = l.accept().await {
+            let IpAddr::V4(from) = from.ip() else { continue };
+            let peer = n.traffic.lock().unwrap().network().peers.iter().find(|p| p.address == from).cloned();
+            let Some(p) = peer else { continue };
+            let n = n.clone();
+            tokio::spawn(async move { answer(&n, p.node, s).await });
+        }
+        sleep(EVERY).await;
+    }
+}
+async fn answer(n: &Node, node: Id, s: TcpStream) {
+    give_up_in_time(&s);
+    let mut l: Link<Says, Confirmed> = Link::new(s);
+    let (to, mut orders) = mpsc::unbounded_channel();
+    let me = to.clone();
+    n.neighbours.senders.lock().unwrap().insert(node.clone(), Ok(to));
+    let mut changed = n.neighbours.changed.subscribe();
+    let mut last = None;
+    loop {
+        let here = n.traffic.lock().unwrap().standings();
+        let say = Says::Here((last.as_ref() != Some(&here)).then(|| here.clone()));
+        last = Some(here);
+        if l.out.send(say).await.is_err() {
+            break;
+        }
+        let next = Instant::now() + EVERY;
+        let goes_on = loop {
+            tokio::select! {
+                r = timeout_at(next, changed.changed()) => break r.is_err() || r.is_ok_and(|r| r.is_ok()),
+                Some(o) = orders.recv() => if l.out.send(o).await.is_err() { break false },
+                c = l.inn.recv() => match c {
+                    Some(Confirmed(q)) => {
+                        if let Some(w) = n.neighbours.open.lock().unwrap().get_mut(&q) {
+                            w.retain(|x| *x != node);
+                        }
+                    }
+                    None => break false,
+                },
+            }
+        };
+        if !goes_on {
+            break;
+        }
+    }
+    let mut s = n.neighbours.senders.lock().unwrap();
+    // A newer connection of the same node stays.
+    if s.get(&node).is_some_and(|x| x.as_ref().is_ok_and(|x| x.same_channel(&me))) {
+        s.insert(node, Err(Instant::now()));
+    }
+}
+
+/// Asks every other node, for as long as it is one.
+pub async fn ask_all(n: Arc<Node>) {
+    let mut tasks: BTreeMap<Id, (Peer, tokio::task::AbortHandle)> = BTreeMap::new();
+    loop {
+        let peers = n.traffic.lock().unwrap().network().peers.clone();
+        tasks.retain(|id, (_, t)| {
+            let stays = peers.iter().any(|p| p.node == *id);
+            if !stays {
+                t.abort();
+                n.neighbours.heard.lock().unwrap().remove(id);
+            }
+            stays
+        });
+        for p in peers {
+            if tasks.get(&p.node).is_none_or(|t| t.0.address != p.address) {
+                if let Some(old) = tasks.remove(&p.node) {
+                    old.1.abort();
+                }
+                let (me, q) = (n.clone(), p.clone());
+                let t = tokio::spawn(async move { ask(&me, &q).await }).abort_handle();
+                tasks.insert(p.node.clone(), (p, t));
+            }
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+enum End {
+    /// No answer at all: the machine or the way to it is gone.
+    Silent,
+    /// Somebody answered that nobody listens. Only the agent is away, its copies work.
+    NoAgent,
+}
+async fn ask(n: &Node, p: &Peer) {
+    let mut silent = None;
+    loop {
+        let end = match connect(p).await {
+            Ok(s) => listen(n, p, s, &mut silent).await,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => End::NoAgent,
+            Err(_) => End::Silent,
+        };
+        match end {
+            End::Silent if silent != Some(true) => {
+                log!("node {} does not answer, so it gets no new connections", p.name);
+                silent = Some(true);
+                n.far(&p.node, Far::Silent).await;
+            }
+            End::NoAgent if silent == Some(true) => {
+                silent = None;
+                n.far(&p.node, Far::Unknown).await;
+            }
+            _ => {}
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+async fn connect(p: &Peer) -> std::io::Result<TcpStream> {
+    let s = TcpSocket::new_v4()?;
+    s.bind((net::node_address(), 0).into())?;
+    let late = |_| std::io::ErrorKind::TimedOut.into();
+    timeout(SILENT, s.connect(SocketAddr::from((p.address, PORT)))).await.map_err(late).flatten()
+}
+async fn listen(n: &Node, p: &Peer, s: TcpStream, silent: &mut Option<bool>) -> End {
+    let mut l: Link<Confirmed, Says> = Link::new(s);
+    loop {
+        let Ok(m) = timeout(SILENT, l.inn.recv()).await else { return End::Silent };
+        let Some(m) = m else { return End::NoAgent };
+        n.neighbours.heard.lock().unwrap().insert(p.node.clone(), Instant::now());
+        match m {
+            Says::Here(list) => {
+                if silent.replace(false) == Some(true) {
+                    log!("node {} answers again", p.name);
+                }
+                if let Some(list) = list {
+                    n.far(&p.node, Far::Here(list)).await;
+                }
+            }
+            Says::NoMore { question, copy } => {
+                let address = n.far_leaves(&p.node, &copy).await;
+                if let Some(a) = address {
+                    sys::blocking(move || net::forget_udp(a)).await;
+                }
+                if l.out.send(Confirmed(question)).await.is_err() {
+                    return End::NoAgent;
+                }
+            }
+        }
+    }
+}

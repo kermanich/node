@@ -4,13 +4,17 @@ use crate::{
     copy::{Held, Host, Kept, Msg, Step, Trouble, Worker},
     edge::{self, EdgeProxy},
     images::{self, Images},
-    log, net,
+    joining::Cores,
+    log,
+    neighbours::{Far, Neighbours},
+    net,
     sandbox::{self, Sandbox, Slot},
     secrets::{Secrets, find},
     sessions::Sessions,
     settings::Settings,
     sys,
     traffic::{Local, Names, Traffic},
+    tunnel::Tunnel,
     volumes::{Lvm, Volumes},
 };
 use kermanich_hold::{
@@ -77,7 +81,11 @@ pub struct Node {
     pub names: Names,
     pub out: Outbox,
     pub edge: EdgeProxy,
+    pub past: crate::numbers::Past,
     pub sessions: Sessions,
+    pub cores: Cores,
+    pub tunnel: Tunnel,
+    pub neighbours: Neighbours,
     slots: Mutex<Slots>,
     workers: Mutex<HashMap<Id, mpsc::UnboundedSender<Msg>>>,
     revisions: Mutex<BTreeMap<Id, u64>>,
@@ -100,8 +108,8 @@ impl Node {
         dir(s.run.join("copies"), 0o711)?;
         dir(s.run.join("volumes"), 0o700)?;
         let names = Names::default();
-        let traffic = Traffic::new(&s.data, &s.run, s.hosts_file.clone(), names.clone())?;
-        let courier = s.peers.join("courier.sock");
+        let traffic = Traffic::new(&s.data, &s.run, s.hosts_file.clone(), names.clone(), s.node.clone())?;
+        let courier = if s.joined.is_some() { &s.run } else { &s.peers }.join("courier.sock");
         let freed = read_json(&s.data.join("slots")).unwrap_or_default().unwrap_or_default();
         Ok(Arc::new(Node {
             images: Images::new(s.data.join("images"), &s.plain_http)?,
@@ -111,7 +119,11 @@ impl Node {
             names,
             out: Outbox::default(),
             edge: EdgeProxy::new(&s)?,
+            past: Default::default(),
             sessions: Sessions::default(),
+            cores: Cores::new(&s.data)?,
+            tunnel: Tunnel::new(&s.data, &s.run),
+            neighbours: Neighbours::default(),
             slots: Mutex::new(Slots { freed, last: FIRST_SLOT - 1, ..Default::default() }),
             workers: Mutex::default(),
             revisions: Mutex::default(),
@@ -126,7 +138,13 @@ impl Node {
     }
     pub fn sandbox(&self, copy: &Id) -> Sandbox {
         let run = self.s.run.join("copies").join(copy.as_str());
-        Sandbox { node_name: self.s.name.clone(), copy: copy.to_string(), run, keep: self.keep(copy) }
+        Sandbox {
+            node_name: self.s.name.clone(),
+            copy: copy.to_string(),
+            run,
+            keep: self.keep(copy),
+            packet_size: 0,
+        }
     }
     /// A control group name below a container for one check or session.
     pub fn sub_group(&self) -> String {
@@ -184,6 +202,10 @@ impl Node {
             match self.load(&id) {
                 Ok((a, k)) => {
                     if let Some(s) = k.slot {
+                        let who = (own_address(&a, Slot(s)), a.workload_id.clone());
+                        if !edge::is_proxy(&id) {
+                            self.traffic.lock().unwrap().set_own_quietly(&id, who);
+                        }
                         self.slots.lock().unwrap().used.insert(s, id.clone());
                     }
                     found.push((a, k));
@@ -374,11 +396,36 @@ impl Node {
         let known = self.revisions.lock().unwrap();
         let mut l: Vec<Held2> = known
             .iter()
-            .filter(|(c, _)| **c != edge::copy_id())
+            .filter(|(c, _)| !edge::is_proxy(c))
             .map(|(c, r)| Held2 { copy: c.clone(), revision: *r })
             .collect();
         l.extend(self.damaged.lock().unwrap().iter().map(|c| Held2 { copy: c.clone(), revision: 0 }));
         l
+    }
+    /// Proxies that an earlier version of this program, or other settings, left behind.
+    pub fn other_proxies(&self, mine: &Id) -> Vec<Id> {
+        let l = fs::read_dir(self.s.data.join("copies")).into_iter().flatten().flatten();
+        let ids = l.filter_map(|e| Id::parse(&e.file_name().to_string_lossy()));
+        ids.filter(|c| edge::is_proxy(c) && c != mine).collect()
+    }
+    /// Another node has said something about its copies, or nothing for too long.
+    pub async fn far(&self, node: &Id, f: Far) {
+        let (t, id) = (self.traffic.clone(), node.clone());
+        if let Err(e) = sys::blocking(move || t.lock().unwrap().set_far(&id, f)).await {
+            log!("services: {e}");
+        }
+        if let Err(e) = self.edge.follow(self).await {
+            log!("proxy: {e}");
+        }
+    }
+    /// Returns when nothing here sends to this copy of another node.
+    pub async fn far_leaves(&self, node: &Id, copy: &Id) -> Option<Ipv4Addr> {
+        let (t, id, c) = (self.traffic.clone(), node.clone(), copy.clone());
+        let r = sys::blocking(move || t.lock().unwrap().far_leaves(&id, &c)).await;
+        if let Err(e) = self.edge.follow(self).await {
+            log!("proxy: {e}");
+        }
+        r.map_err(|e| log!("services: {e}")).ok().flatten()
     }
     /// Images that some assignment names. `None` when an assignment cannot be read: then nothing
     /// may be removed.
@@ -393,13 +440,23 @@ impl Node {
         Some(used)
     }
     fn blocking_build(&self, a: &Assignment, slot: Slot) -> Result<(), Trouble> {
-        let bx = self.sandbox(&a.copy);
+        let mut bx = self.sandbox(&a.copy);
         let mut list = Vec::new();
         for c in &a.containers {
             let i =
                 self.images.ready(&c.image).ok_or(("ImageUnavailable", format!("{} has gone", c.image)))?;
             let layers = i.layers.iter().map(|l| self.images.layer(l)).collect();
             list.push((i, layers));
+        }
+        {
+            let mut t = self.traffic.lock().unwrap();
+            if let Some(why) = &t.stuck {
+                return Err(("RulesNotLoaded", format!("the kernel did not take the last rules: {why}")));
+            }
+            if !edge::is_proxy(&a.copy) {
+                t.set_own(&a.copy, Some((own_address(a, slot), a.workload_id.clone())))
+                    .map_err(|e| ("RulesNotLoaded", e))?;
+            }
         }
         let opened = match a.secrets.is_empty() {
             true => Opened { values: vec![] },
@@ -409,7 +466,8 @@ impl Node {
         for v in a.volumes.iter().map(|m| &m.volume).collect::<BTreeSet<_>>() {
             mounts.insert(v.to_string(), self.volumes.lock().unwrap().attach(v, &a.copy)?);
         }
-        let extra = if a.copy == edge::copy_id() { self.edge.folders() } else { vec![] };
+        let extra = if edge::is_proxy(&a.copy) { self.edge.folders() } else { vec![] };
+        bx.packet_size = self.traffic.lock().unwrap().network().packet_size;
         bx.build(a, slot, &list, &opened, &mounts, &extra)
     }
     /// Opens the envelope on disk and checks that it has every version that is asked for.
@@ -489,7 +547,7 @@ impl Host for Node {
         }
     }
     fn slot(&self, copy: &Id) -> Option<u8> {
-        if *copy == edge::copy_id() {
+        if edge::is_proxy(copy) {
             return Some(edge::SLOT);
         }
         let now = self.now();
@@ -544,6 +602,10 @@ impl Host for Node {
         {
             log!("copy {}: cannot remove its folder: {e}", s.copy);
         }
+        let (t, c) = (self.traffic.clone(), s.copy.clone());
+        if let Err(e) = sys::blocking(move || t.lock().unwrap().set_own(&c, None)).await {
+            log!("network: {e}");
+        }
         self.revisions.lock().unwrap().remove(&s.copy);
         self.workers.lock().unwrap().remove(&s.copy);
         if let Some(n) = slot {
@@ -563,22 +625,42 @@ impl Host for Node {
             Some(false) => Some(Local::NotReady),
             Some(true) => None,
         };
-        if *copy == edge::copy_id() {
+        if edge::is_proxy(copy) {
             return;
         }
         let (t, c) = (self.traffic.clone(), copy.clone());
         match sys::blocking(move || t.lock().unwrap().set_local(&c, local)).await {
-            Ok(false) => {}
-            Ok(true) => self.edge.follow(&self.traffic).await,
+            Ok(false) => return,
+            Ok(true) => self.neighbours.tell(),
             Err(e) => log!("services: {e}"),
+        }
+        // Envoy has to confirm as well, but a copy does not wait for ever.
+        match tokio::time::timeout(Duration::from_secs(10), self.edge.follow(self)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log!("proxy: {e}"),
+            Err(_) => log!("proxy: copy {copy}: not confirmed within 10 s, going on"),
+        }
+        if ready.is_none() {
+            self.neighbours.no_more(copy).await;
+            // A flow without connection has no end of its own: the next packet finds another copy.
+            let at = self.out.copies.lock().unwrap().get(copy).and_then(|s| s.address);
+            if let Some(a) = at {
+                sys::blocking(move || net::forget_udp(a)).await;
+            }
         }
     }
     async fn probe(&self, a: &Assignment, c: &Container, p: &Probe, limit: Duration) -> Result<(), String> {
         let address = {
             let s = self.slots.lock().unwrap();
             let own = s.used.iter().find(|u| *u.1 == a.copy).map(|u| *u.0);
-            Slot(if a.copy == edge::copy_id() { edge::SLOT } else { own.ok_or("the copy has no address")? })
-                .address()
+            own_address(
+                a,
+                Slot(if edge::is_proxy(&a.copy) {
+                    edge::SLOT
+                } else {
+                    own.ok_or("the copy has no address")?
+                }),
+            )
         };
         match p {
             Probe::Running { .. } => Ok(()),
@@ -620,7 +702,7 @@ impl Host for Node {
         String::from_utf8_lossy(&all[all.len().saturating_sub(4096)..]).into_owned()
     }
     fn report(&self, s: CopyState) {
-        if s.copy == edge::copy_id() {
+        if edge::is_proxy(&s.copy) {
             if !s.reason.is_empty() {
                 log!("edge proxy: {} {}", s.reason, s.text);
             }
@@ -636,6 +718,10 @@ impl Host for Node {
     fn now(&self) -> u64 {
         logs::now_ms()
     }
+}
+/// Where others find the copy.
+pub fn own_address(a: &Assignment, slot: Slot) -> Ipv4Addr {
+    a.lasting_address.unwrap_or_else(|| slot.address())
 }
 /// Control group of one command. Whatever the command left behind is killed with it.
 pub struct Group(pub PathBuf);
@@ -668,10 +754,13 @@ pub async fn look_after(n: Arc<Node>) {
         if let Err(e) = sandbox::prepare_group() {
             log!("control groups: {e}");
         }
-        let t = n.traffic.clone();
+        let (t, me) = (n.traffic.clone(), n.clone());
         let r = sys::blocking(move || {
             net::prepare_host()?;
-            t.lock().unwrap().apply()
+            let mut t = t.lock().unwrap();
+            t.apply()?;
+            me.tunnel.look(&t.network().peers);
+            me.tunnel.set(t.network())
         });
         if let Err(e) = r.await {
             log!("network: {e}");

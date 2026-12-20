@@ -1,16 +1,24 @@
-//! The edge proxy: Envoy as a container of ours, with the same safety as any copy. The machine's
-//! ports lead to it through the service rules. It reads its configuration from files that are
-//! replaced by rename, so it goes on without the agent.
+//! The proxy: Envoy as a container of ours, with the same safety as any copy. It serves routes from
+//! outside and, since build 2, calls of `http` and `grpc` services by programs of this node.
+//!
+//! It reads its configuration from files that are replaced by rename, so it goes on without the
+//! agent, and it can start again without it. Every change is read back from its statistics. While it
+//! does not answer, the kernel leads calls to the copies directly.
 use crate::{
-    log,
+    copy::Host,
+    log, mesh,
+    mesh::{INSIDE, Port},
     node::Node,
     sandbox::Slot,
     settings::Settings,
     sys,
-    traffic::{EdgePorts, Traffic},
+    traffic::{EdgePorts, Proxied, Traffic},
     unpack::hex,
 };
-use kermanich_hold::plan::{read_json, write_file, write_json};
+use kermanich_hold::{
+    logs::now_ms,
+    plan::{read_json, write_file, write_json},
+};
 use kermanich_model::Id;
 use kermanich_proto::node::*;
 use serde_json::{Value, json};
@@ -22,13 +30,14 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
+    time::{Instant, sleep},
 };
 
 pub const SLOT: u8 = 2;
@@ -36,11 +45,22 @@ pub const HTTP: u16 = 8080;
 pub const HTTPS: u16 = 8443;
 /// User of the official image.
 const USER: u32 = 101;
-const INSIDE: &str = "/etc/edge";
+/// A change that Envoy does not confirm within this time counts as not made.
+const CONFIRM: Duration = Duration::from_secs(10);
+/// After a failure the kernel serves until Envoy has been healthy for this long.
+const PROBATION: Duration = Duration::from_secs(30);
+/// Requests of a version that gets no more may still run. Its cluster stays this long.
+const REST_MS: u64 = 600_000;
 
-/// Reserved ID. The core never hears of this copy.
-pub fn copy_id() -> Id {
-    Id::from_parts(0, 0xed6e)
+/// IDs without a time are reserved for our proxy. The core never hears of these copies.
+pub fn is_proxy(copy: &Id) -> bool {
+    copy.as_str().starts_with("0000000000")
+}
+pub fn address() -> Ipv4Addr {
+    Slot(SLOT).address()
+}
+pub fn link() -> String {
+    Slot(SLOT).link()
 }
 
 pub struct EdgeProxy {
@@ -50,20 +70,55 @@ pub struct EdgeProxy {
     /// Keys, certificates and the last accepted configuration.
     keep: PathBuf,
     ca: PathBuf,
-    image: String,
+    /// The proxy as a copy. Another image or other settings of ours give it another ID, and then it
+    /// replaces the one before.
+    assignment: Assignment,
     one: tokio::sync::Mutex<State>,
     /// Of the accepted configuration, readable while the next one is tried.
     revision: AtomicU64,
+    /// Something here needs the proxy, so it has to run.
+    needed: AtomicBool,
+    /// Calls of `follow`, and how many of them the last round has covered, with its result.
+    asked: AtomicU64,
+    answered: Mutex<(u64, Result<(), String>)>,
+    /// Whether calls between programs go through it.
+    carries: Mutex<ProxyState>,
+    /// Which version each cluster stands for, for the numbers.
+    pub ways: Mutex<BTreeMap<String, (Id, u16, String)>>,
 }
 #[derive(Default)]
 struct State {
     accepted: Option<Edge>,
-    /// The one before. Its clusters stay, for requests on connections that are still open.
-    before: Option<Edge>,
     loaded: bool,
-    serial: u64,
     /// Files as last written, to leave unchanged ones alone.
     files: BTreeMap<String, Vec<u8>>,
+    /// Where Envoy listens for each port of a service. Stays the same as long as the port exists.
+    ports: BTreeMap<String, u16>,
+    last_port: u16,
+    /// Clusters that nothing leads to any more, and since when.
+    resting: BTreeMap<String, u64>,
+}
+/// Everything that Envoy should have now.
+#[derive(Default)]
+struct Drawing {
+    files: BTreeMap<String, Vec<u8>>,
+    /// File, its name in Envoy's statistics, and its version.
+    want: Vec<(String, String, String)>,
+    proxied: Proxied,
+    ways: BTreeMap<String, (Id, u16, String)>,
+}
+impl Drawing {
+    fn put(&mut self, name: &str, stat: String, resources: Value) {
+        let (version, bytes) = mesh::file(resources);
+        self.want.push((format!("{name}.json"), stat, version));
+        self.files.insert(format!("{name}.json"), bytes);
+    }
+}
+enum Said {
+    InForce,
+    Refused(String),
+    /// No answer, so nobody knows. The kernel has to serve.
+    Silent(String),
 }
 
 impl EdgeProxy {
@@ -76,194 +131,248 @@ impl EdgeProxy {
         for d in [&config, &admin] {
             sys::chown(d, owner, owner)?;
         }
-        let one = tokio::sync::Mutex::default();
-        let keep = s.data.join("edge");
         Ok(EdgeProxy {
             config,
             admin,
-            keep,
+            keep: s.data.join("edge"),
             ca: s.data.join("edge-ca.pem"),
-            image: s.envoy.clone(),
-            one,
+            assignment: assignment(&s.envoy),
+            one: Default::default(),
             revision: AtomicU64::new(0),
+            needed: AtomicBool::new(false),
+            asked: AtomicU64::new(0),
+            answered: Mutex::new((0, Ok(()))),
+            carries: Mutex::new(ProxyState { serves: false, why: "not needed".into(), at: now_ms() }),
+            ways: Mutex::default(),
         })
     }
     pub fn folders(&self) -> Vec<(PathBuf, String, bool)> {
         vec![(self.config.clone(), INSIDE.into(), true), (self.admin.clone(), "/run/edge".into(), false)]
     }
-    fn assignment(&self) -> Assignment {
-        let check = Check {
-            probe: Probe::Tcp { port: HTTP },
-            every_ms: 1000,
-            timeout_ms: 1000,
-            failures: 3,
-            within_ms: 300_000,
-        };
-        let main = Container {
-            name: "main".into(),
-            role: Role::Main,
-            after: vec![],
-            image: self.image.clone(),
-            command: Some(
-                ["envoy", "-c", "/etc/edge/envoy.json", "--log-level", "warn"].map(String::from).into(),
-            ),
-            args: None,
-            workdir: None,
-            user: Some((USER, USER)),
-            env: vec![],
-            files: vec![],
-            ports: vec![],
-            scratch: vec![],
-            cpu_milli: 500,
-            cpu_max_milli: None,
-            memory_bytes: 512 << 20,
-            processes: 256,
-            started: Some(check.clone()),
-            ready: Some(check),
-            stuck: None,
-            stop_signal: None,
-            relax: vec![],
-        };
-        Assignment {
-            copy: copy_id(),
-            // Another image or other settings of ours are a new revision of the same copy.
-            revision: 1,
-            workload: "System/edge".into(),
-            workload_id: copy_id(),
-            namespace_path: "/".into(),
-            version: self.image.clone(),
-            restart: Restart::Always,
-            containers: vec![main],
-            volumes: vec![],
-            secrets: vec![],
-            search_domain: "internal".into(),
-            grace_seconds: 10,
-        }
-    }
-
     /// Reads what was in force before the restart and writes the files again, because they are in
     /// memory. Called before the copies start.
-    pub async fn recover(&self, traffic: &Arc<Mutex<Traffic>>) {
+    pub async fn recover(&self, n: &Arc<Node>) {
         let mut st = self.one.lock().await;
         st.loaded = true;
+        st.ports = read_json(&self.keep.join("ports")).ok().flatten().unwrap_or_default();
         match read_json::<Edge>(&self.keep.join("accepted")) {
-            Ok(None) => return,
+            Ok(None) => {}
             Ok(Some(e)) => {
                 self.revision.store(e.revision, Ordering::Relaxed);
                 st.accepted = Some(e);
             }
-            Err(e) => return log!("edge proxy: its last configuration cannot be read: {e}"),
+            Err(e) => log!("edge proxy: its last configuration cannot be read: {e}"),
         }
-        st.serial = kermanich_hold::logs::now_ms();
-        let e = st.accepted.clone().expect("just set");
-        if let Err(e) = self.write(&mut st, &e, traffic).await {
+        let e = self.accepted(&st);
+        let d = match self.draw(&mut st, &e, &n.traffic) {
+            Ok(d) => d,
+            Err(e) => return log!("edge proxy: {e}"),
+        };
+        if d.proxied.is_empty() && e.hosts.is_empty() {
+            return;
+        }
+        // A proxy that went on without us keeps its work. Nothing changes for callers.
+        let proxied = d.proxied.clone();
+        if matches!(self.write(&mut st, n, d).await, Said::InForce) && !proxied.is_empty() {
+            n.traffic.lock().unwrap().set_proxied_quietly(proxied);
+            *self.carries.lock().unwrap() = ProxyState { serves: true, why: String::new(), at: now_ms() };
+        }
+        if let Err(e) = set_ports(&n.traffic, &e).await {
             log!("edge proxy: {e}");
         }
-        if let Err(e) = set_ports(traffic, &e).await {
-            log!("edge proxy: {e}");
-        }
+    }
+    fn accepted(&self, st: &State) -> Edge {
+        st.accepted.clone().unwrap_or(Edge { revision: 0, http_port: 0, https_port: 0, hosts: vec![] })
     }
 
     /// A new configuration from the core. An error means that the previous one is in force.
     pub async fn set(&self, n: &Arc<Node>, new: Edge) -> Result<(), String> {
-        let mut st = self.one.lock().await;
         check(&new)?;
-        st.serial = st.serial.max(kermanich_hold::logs::now_ms()) + 1;
-        let since = self.write(&mut st, &new, &n.traffic).await?;
-        let version = st.serial;
-        if new.hosts.is_empty() && st.accepted.is_none() {
+        if new.hosts.is_empty() && self.one.lock().await.accepted.is_none() {
             // Nothing to serve and nothing to take back, so no proxy is needed.
             return Ok(());
         }
-        n.assign(self.assignment()).await;
-        let r = self.confirm(version, &since).await;
-        let r = match r {
-            Ok(()) => set_ports(&n.traffic, &new).await,
-            e => e,
+        self.needed.store(true, Ordering::Relaxed);
+        {
+            // The first files, so that it can start.
+            let mut st = self.one.lock().await;
+            if st.files.is_empty() {
+                let d = self.draw(&mut st, &Edge { hosts: vec![], ..new.clone() }, &n.traffic)?;
+                self.put(&mut st, &d, |_| true)?;
+            }
+        }
+        // The first start includes getting the image.
+        let begin = Instant::now();
+        while self.admin("/ready").await.is_err() {
+            if begin.elapsed() > Duration::from_secs(300) {
+                return Err("the edge proxy did not start within 5 minutes".into());
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        let mut st = self.one.lock().await;
+        let d = self.draw(&mut st, &new, &n.traffic)?;
+        let r = match self.write(&mut st, n, d).await {
+            Said::InForce => set_ports(&n.traffic, &new).await,
+            Said::Refused(why) | Said::Silent(why) => Err(why),
         };
         if let Err(why) = r {
-            let back = st.accepted.clone().unwrap_or(Edge { hosts: vec![], ..new });
-            st.serial += 1;
-            self.write(&mut st, &back, &n.traffic).await?;
+            let back = self.accepted(&st);
+            let d = self.draw(&mut st, &back, &n.traffic)?;
+            let _ = self.write(&mut st, n, d).await;
             return Err(why);
         }
         write_json(&self.keep.join("accepted"), &new, 0o600).map_err(|e| e.to_string())?;
         self.revision.store(new.revision, Ordering::Relaxed);
-        st.before = st.accepted.replace(new.clone());
-        // Copies may have come or gone while nobody could follow them.
-        self.write(&mut st, &new, &n.traffic).await.map(drop)
+        st.accepted = Some(new);
+        Ok(())
     }
-    /// Takes over changed targets, and returns when Envoy uses them.
-    pub async fn follow(&self, traffic: &Arc<Mutex<Traffic>>) {
-        // A copy never waits long for a configuration that Envoy has not confirmed. Whoever holds
-        // the lock looks at the targets again at the end.
-        let Ok(mut st) = tokio::time::timeout(Duration::from_secs(3), self.one.lock()).await else { return };
-        let Some(e) = st.accepted.clone() else { return };
-        let before = st.files.clone();
-        if let Err(e) = self.write(&mut st, &e, traffic).await {
-            return log!("edge proxy: {e}");
-        }
-        if st.files == before {
-            return;
-        }
-        let want = clusters(&e, traffic);
-        for _ in 0..100 {
-            match self.admin("/clusters").await {
-                Ok(t) if want.iter().all(|(c, to)| addresses(&t, c) == *to) => return,
-                Ok(_) => tokio::time::sleep(Duration::from_millis(30)).await,
-                // Without a running proxy nothing goes to the old targets.
-                Err(_) => return,
+    /// Takes over changed services and copies, and returns when Envoy uses them. Fine as well when
+    /// the kernel serves instead. An error means that Envoy refused and goes on as before.
+    pub async fn follow(&self, n: &Node) -> Result<(), String> {
+        let mine = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut st = self.one.lock().await;
+        {
+            // Whoever had the lock has looked after this call was made.
+            let last = self.answered.lock().unwrap();
+            if last.0 >= mine {
+                return last.1.clone();
             }
         }
-        log!("edge proxy: it did not take over the changed copies within 3 s");
+        if !st.loaded {
+            return Ok(());
+        }
+        let covers = self.asked.load(Ordering::SeqCst);
+        let r = self.bring(&mut st, n, false).await;
+        *self.answered.lock().unwrap() = (covers, r.clone());
+        r
+    }
+    async fn bring(&self, st: &mut State, n: &Node, turn_on: bool) -> Result<(), String> {
+        let e = self.accepted(st);
+        let d = self.draw(st, &e, &n.traffic)?;
+        if !d.proxied.is_empty() {
+            self.needed.store(true, Ordering::Relaxed);
+        }
+        if !self.needed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let proxied = d.proxied.clone();
+        let on = turn_on || self.carries.lock().unwrap().serves;
+        match self.write(st, n, d).await {
+            Said::InForce if on => {
+                lead(n, proxied).await?;
+                self.say(n, true, "");
+                Ok(())
+            }
+            Said::InForce => Ok(()),
+            Said::Silent(why) => {
+                if on {
+                    lead(n, Proxied::new()).await?;
+                    self.say(n, false, &why);
+                }
+                Ok(())
+            }
+            Said::Refused(why) => Err(why),
+        }
+    }
+    fn say(&self, n: &Node, serves: bool, why: &str) {
+        let mut c = self.carries.lock().unwrap();
+        if c.serves != serves || c.why != why {
+            log!("proxy: {}", if serves { "serves calls between programs" } else { why });
+            *c = ProxyState { serves, why: why.into(), at: now_ms() };
+            n.out.send(FromNode::Proxy(c.clone()));
+        }
+    }
+    pub fn state(&self) -> ProxyState {
+        self.carries.lock().unwrap().clone()
+    }
+    /// Looks at the proxy all the time. If it does not answer, the kernel takes over.
+    pub async fn watch(&self, n: Arc<Node>) {
+        let (mut failed, mut healthy_since, mut broke) = (0, None, false);
+        loop {
+            sleep(Duration::from_millis(250)).await;
+            if !self.needed.load(Ordering::Relaxed) {
+                continue;
+            }
+            let old = n.other_proxies(&self.assignment.copy);
+            if !old.is_empty() {
+                // Only one can have the address. The kernel serves meanwhile.
+                if let Err(e) = lead(&n, Proxied::new()).await {
+                    log!("proxy: {e}");
+                    continue;
+                }
+                self.say(&n, false, "Envoy is replaced");
+                for c in old {
+                    n.stop(c, "another proxy takes its place".into()).await;
+                }
+                sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            n.assign(self.assignment.clone()).await;
+            if self.admin("/ready").await.is_ok() {
+                failed = 0;
+                let since = *healthy_since.get_or_insert_with(Instant::now);
+                if !self.state().serves && (!broke || since.elapsed() > PROBATION) {
+                    let mut st = self.one.lock().await;
+                    if let Err(why) = self.bring(&mut st, &n, true).await {
+                        self.say(&n, false, &format!("refused: {why}"));
+                        drop(st);
+                        sleep(Duration::from_secs(5)).await;
+                    }
+                }
+                continue;
+            }
+            failed += 1;
+            if failed < 2 {
+                continue;
+            }
+            healthy_since = None;
+            if self.state().serves {
+                broke = true;
+                let why = "Envoy does not answer, the kernel leads connections until it is healthy again";
+                // Not behind the lock: whoever has it waits for the same proxy.
+                match lead(&n, Proxied::new()).await {
+                    Ok(()) => self.say(&n, false, why),
+                    Err(e) => log!("proxy: {e}"),
+                }
+            } else if !broke {
+                self.say(&n, false, "Envoy is starting");
+            }
+        }
     }
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)
     }
     pub async fn look_after(&self, n: &Arc<Node>) {
-        // While a new configuration is tried, there is nothing to look at.
-        let Ok((loaded, serves)) = self.one.try_lock().map(|s| (s.loaded, s.accepted.is_some())) else {
-            return;
-        };
-        if !loaded {
-            return;
+        // Certificates that get old are made again, and clusters that rested long enough go.
+        if let Err(e) = self.follow(n).await {
+            log!("proxy: {e}");
         }
-        // Certificates that get old are made again.
-        self.follow(&n.traffic).await;
-        let ready = n.load_kept(&copy_id()).is_some_and(|k| k.ready);
-        if serves && !ready {
-            log!("edge proxy: not ready");
+        if self.needed.load(Ordering::Relaxed) && !n.load_kept(&self.assignment.copy).is_some_and(|k| k.ready)
+        {
+            log!("proxy: not ready");
         }
     }
 
-    /// What the proxy has counted for each address. `None` while it serves nothing.
+    /// What the proxy has counted for each address. `None` while nothing needs it.
     pub async fn counters(&self) -> Option<String> {
-        if self.revision() == 0 {
+        if !self.needed.load(Ordering::Relaxed) {
             return None;
         }
         self.admin("/clusters").await.ok()
     }
-
-    /// Waits until Envoy says that it uses this version, or that it refused it.
-    async fn confirm(&self, version: u64, since: &str) -> Result<(), String> {
-        let begin = tokio::time::Instant::now();
-        loop {
-            if let Ok(t) = self.admin("/stats?filter=version_text").await {
-                if uses(&t, "cluster_manager.cds", version) && uses(&t, "listener_manager.lds", version) {
-                    return Ok(());
-                }
-                if let Ok(d) = self.admin("/config_dump").await
-                    && let Some(why) = refusal(&d, since)
-                {
-                    return Err(why);
-                }
-            }
-            // The first start includes getting the image.
-            if begin.elapsed() > Duration::from_secs(300) {
-                return Err("the edge proxy did not confirm the configuration within 5 minutes".into());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    /// What it has counted for each cluster, and for how long it runs, in seconds.
+    pub async fn counts(&self) -> Result<(BTreeMap<String, HttpCounts>, u64), String> {
+        if !self.needed.load(Ordering::Relaxed) {
+            return Err("the proxy has not been needed yet".into());
         }
+        let no = |e: io::Error| format!("the proxy gives no numbers: {e}");
+        let up = self.admin("/stats?filter=%5Eserver.uptime%24").await.map_err(no)?;
+        let up = up.trim().strip_prefix("server.uptime: ").and_then(|n| n.parse().ok());
+        let mut c = mesh::counts(&self.admin("/stats/prometheus?filter=%5Ekerm%5C.").await.map_err(no)?);
+        for (name, n) in mesh::active(&self.admin("/stats?filter=upstream_rq_active").await.map_err(no)?) {
+            c.entry(name).or_default().active = n;
+        }
+        Ok((c, up.ok_or("the proxy does not say how long it runs")?))
     }
     async fn admin(&self, path: &str) -> io::Result<String> {
         let ask = async {
@@ -274,80 +383,214 @@ impl EdgeProxy {
             s.read_to_end(&mut t).await?;
             Ok::<_, io::Error>(t)
         };
-        body(&tokio::time::timeout(Duration::from_secs(2), ask).await??)
-            .ok_or_else(|| io::Error::other("the edge proxy gave no readable answer"))
+        body(&tokio::time::timeout(Duration::from_secs(1), ask).await??)
+            .ok_or_else(|| io::Error::other("the proxy gave no readable answer"))
     }
 
-    /// Writes what changed, and gives the time just before Envoy could see the last file.
-    async fn write(&self, st: &mut State, e: &Edge, traffic: &Arc<Mutex<Traffic>>) -> Result<String, String> {
-        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        let mut put =
-            |name: &str, v: Value| files.insert(name.into(), serde_json::to_vec(&v).unwrap_or_default());
-        put("envoy.json", bootstrap());
-        let mut all = clusters(e, traffic);
-        for old in [&st.accepted, &st.before].into_iter().flatten() {
-            all.extend(clusters(old, traffic));
+    // ---- what it should have ----
+
+    fn draw(&self, st: &mut State, e: &Edge, traffic: &Arc<Mutex<Traffic>>) -> Result<Drawing, String> {
+        let mut d = Drawing::default();
+        d.files.insert("envoy.json".into(), bootstrap().to_string().into_bytes());
+        let (mut ports, mut listeners) = (BTreeMap::new(), vec![]);
+        {
+            let t = traffic.lock().unwrap();
+            let routed: BTreeSet<(&Id, u16)> =
+                e.hosts.iter().flat_map(|h| &h.rules).map(|r| (&r.service, r.port)).collect();
+            for s in t.services() {
+                for (i, p) in s.ports.iter().enumerate().filter(|p| !p.1.udp) {
+                    let ours = mesh::is_ours(s, i);
+                    if ours || routed.contains(&(&s.id, p.port)) {
+                        let grpc = p.protocol == "grpc";
+                        let shares = t.shares(s, i);
+                        let one = Port { service: s.id.clone(), port: p.port, grpc, shares };
+                        if ours {
+                            listeners.push(one.key());
+                        }
+                        ports.insert(one.key(), one);
+                    }
+                }
+            }
         }
-        for (c, to) in &all {
-            put(&format!("{c}.json"), endpoints(c, to));
+        // Clusters and who is in them.
+        let mut clusters: BTreeSet<String> = BTreeSet::new();
+        for p in ports.values() {
+            for s in &p.shares {
+                let c = p.cluster(&s.version);
+                d.put(&c, format!("cluster.{c}"), mesh::endpoints(&c, &s.copies));
+                d.ways.insert(c.clone(), (p.service.clone(), p.port, s.version.clone()));
+                clusters.insert(c);
+            }
         }
+        let now = now_ms();
+        st.resting.retain(|c, since| !clusters.contains(c) && now.abs_diff(*since) < REST_MS);
+        let before: Vec<String> = self.ways.lock().unwrap().keys().cloned().collect();
+        for c in before.into_iter().filter(|c| !clusters.contains(c)) {
+            if st.files.contains_key(&format!("{c}.json")) {
+                st.resting.entry(c).or_insert(now);
+            }
+        }
+        for c in st.resting.keys() {
+            d.put(c, format!("cluster.{c}"), mesh::endpoints(c, &[]));
+            clusters.insert(c.clone());
+        }
+        let cds = clusters.iter().map(|c| mesh::cluster(c)).collect();
+        d.put("cds", "cluster_manager.cds".into(), Value::Array(cds));
+        // Routes and listeners of services.
+        self.give_ports(st, &listeners)?;
+        let mut all = Vec::new();
+        for (k, p) in ports.iter().filter(|p| listeners.contains(p.0)) {
+            let (table, at) = (format!("r-{k}"), st.ports[k]);
+            d.put(&table, format!("http.{table}.rds.{table}"), mesh::route_table(&table, &mesh::routes(p)));
+            all.push(mesh::listener(p, at));
+            d.proxied.insert((p.service.clone(), p.port), at);
+        }
+        // Routes from outside.
         let mut certificates = Vec::new();
         for h in &e.hosts {
             let (name, cert, key) = self.certificate(&h.hosts)?;
-            files.insert(format!("{name}.crt"), cert);
-            files.insert(format!("{name}.key"), key);
+            d.files.insert(format!("{name}.crt"), cert);
+            d.files.insert(format!("{name}.key"), key);
             certificates.push(name);
         }
-        files.insert("cds.json".into(), serde_json::to_vec(&cds(all.keys(), st.serial)).unwrap_or_default());
-        files.insert(
-            "lds.json".into(),
-            serde_json::to_vec(&lds(e, &certificates, st.serial)).unwrap_or_default(),
-        );
-        // Files that others point to come first; `cds` before `lds`, which names the clusters.
-        let last = |n: &str| match n {
-            "cds.json" => 1,
-            "lds.json" => 2,
-            _ => 0,
-        };
-        let mut names: Vec<&String> = files.keys().collect();
-        names.sort_by_key(|n| last(n));
-        let owner = Slot(SLOT).first_id() + USER;
-        let mut since = timestamp();
-        for n in names {
-            if n == "lds.json" {
-                self.clusters_known(st.serial).await;
-                since = timestamp();
-            }
-            if st.files.get(n) != Some(&files[n]) {
-                // Prepared elsewhere, so that Envoy only ever sees the finished file appear.
-                let tmp = self.admin.parent().unwrap_or(&self.admin).join("new");
-                fs::write(&tmp, &files[n])
-                    .and_then(|()| {
-                        fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o400))
-                    })
-                    .and_then(|()| sys::chown(&tmp, owner, owner))
-                    .and_then(|()| fs::rename(&tmp, self.config.join(n)))
-                    .map_err(|e| format!("cannot write {n}: {e}"))?;
-            }
+        for (table, hosts) in tables(e, &ports) {
+            let stat = if table == PLAIN { "http" } else { "https" };
+            d.put(&table, format!("http.{stat}.rds.{table}"), mesh::route_table(&table, &hosts));
         }
-        for f in fs::read_dir(&self.config).map_err(|e| e.to_string())?.flatten() {
-            if !files.contains_key(&*f.file_name().to_string_lossy()) {
-                let _ = fs::remove_file(f.path());
-            }
-        }
-        st.files = files;
-        Ok(since)
+        all.extend(edge_listeners(e, &certificates));
+        d.put("lds", "listener_manager.lds".into(), Value::Array(all));
+        Ok(d)
     }
-    /// Routes come after the clusters they lead to. Short, because a proxy that does not run yet
-    /// reads both in the right order by itself.
-    async fn clusters_known(&self, version: u64) {
-        for _ in 0..50 {
-            match self.admin("/stats?filter=version_text").await {
-                Ok(t) if !uses(&t, "cluster_manager.cds", version) => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                _ => return,
+    fn give_ports(&self, st: &mut State, keys: &[String]) -> Result<(), String> {
+        let before = st.ports.clone();
+        st.ports.retain(|k, _| keys.contains(k));
+        for k in keys {
+            if st.ports.contains_key(k) {
+                continue;
             }
+            let used: BTreeSet<u16> = st.ports.values().chain(before.values()).copied().collect();
+            // One after the other, so that a port rests as long as possible.
+            let last = st.last_port.max(before.values().copied().max().unwrap_or(0)).max(mesh::FIRST_PORT);
+            let free =
+                (last + 1..=mesh::LAST_PORT).chain(mesh::FIRST_PORT..=last).find(|p| !used.contains(p));
+            st.last_port = free.ok_or("the proxy has no port left for another service")?;
+            st.ports.insert(k.clone(), st.last_port);
+        }
+        if st.ports != before {
+            write_json(&self.keep.join("ports"), &st.ports, 0o600).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Writes the files that changed and that `which` names.
+    fn put(&self, st: &mut State, d: &Drawing, which: impl Fn(&str) -> bool) -> Result<bool, String> {
+        let owner = Slot(SLOT).first_id() + USER;
+        let mut changed = false;
+        for (n, b) in d.files.iter().filter(|f| which(f.0)) {
+            if st.files.get(n) == Some(b) {
+                continue;
+            }
+            // Prepared elsewhere, so that Envoy only ever sees the finished file appear.
+            let tmp = self.admin.parent().unwrap_or(&self.admin).join("new");
+            fs::write(&tmp, b)
+                .and_then(|()| fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o400)))
+                .and_then(|()| sys::chown(&tmp, owner, owner))
+                .and_then(|()| fs::rename(&tmp, self.config.join(n)))
+                .map_err(|e| format!("cannot write {n}: {e}"))?;
+            st.files.insert(n.clone(), b.clone());
+            changed = true;
+        }
+        Ok(changed)
+    }
+    /// Copies first, then clusters, then the routes that name them, listeners last. Then reads
+    /// back.
+    async fn write(&self, st: &mut State, n: &Node, d: Drawing) -> Said {
+        let is_table = |f: &str| f.starts_with("r-") || f.starts_with("e-");
+        let up = self.statistics().await.ok();
+        let rejected = up.as_ref().map(|t| rejections(t));
+        let (before, since) = (st.files.clone(), timestamp());
+        let late = |f: &str| is_table(f) || f == "lds.json" || f == "cds.json";
+        let steps = async {
+            self.put(st, &d, |f| !late(f))?;
+            if self.put(st, &d, |f| f == "cds.json")? && up.is_some() {
+                let cds: Vec<_> = d.want.iter().filter(|w| w.0 == "cds.json").cloned().collect();
+                // A proxy that refuses says so below, with all the rest.
+                let _ = self.confirm(&cds, None, &since, Duration::from_secs(2)).await;
+            }
+            self.put(st, &d, is_table)?;
+            self.put(st, &d, |f| f == "lds.json")
+        };
+        if let Err(e) = steps.await {
+            return Said::Refused(e);
+        }
+        *self.ways.lock().unwrap() = {
+            let resting = st.resting.keys();
+            let mut old = self.ways.lock().unwrap().clone();
+            old.retain(|c, _| resting.clone().any(|r| r == c));
+            old.extend(d.ways.clone());
+            old
+        };
+        let said = match up {
+            None => Said::Silent("Envoy does not run".into()),
+            Some(_) => self.confirm(&d.want, rejected, &since, CONFIRM).await,
+        };
+        if let Said::Refused(why) = said {
+            // What it did not take is put back, so that it also starts again with what works.
+            let now = self.statistics().await.unwrap_or_default();
+            for (f, stat, version) in &d.want {
+                if let Some(b) = before.get(f).filter(|_| !uses(&now, stat, version)) {
+                    let old = Drawing { files: [(f.clone(), b.clone())].into(), ..Default::default() };
+                    let _ = self.put(st, &old, |_| true);
+                }
+            }
+            let said = n.last_output(&self.assignment.copy, "main");
+            let line = said.lines().rev().find(|l| l.contains("reject")).unwrap_or_default();
+            return Said::Refused(if why.is_empty() { format!("Envoy refused it: {line}") } else { why });
+        }
+        for f in fs::read_dir(&self.config).into_iter().flatten().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if !d.files.contains_key(&name) {
+                let _ = fs::remove_file(f.path());
+                st.files.remove(&name);
+            }
+        }
+        said
+    }
+    async fn statistics(&self) -> io::Result<String> {
+        self.admin("/stats?filter=version_text%7Cupdate_rejected").await
+    }
+    /// Waits until Envoy says that it uses all of this, or that it refused some of it.
+    async fn confirm(
+        &self,
+        want: &[(String, String, String)],
+        rejected: Option<u64>,
+        since: &str,
+        limit: Duration,
+    ) -> Said {
+        let begin = Instant::now();
+        loop {
+            let t = match self.statistics().await {
+                Ok(t) => t,
+                Err(e) => return Said::Silent(format!("Envoy does not answer: {e}")),
+            };
+            let lacks = want.iter().find(|w| !uses(&t, &w.1, &w.2));
+            let Some(lacks) = lacks else {
+                // Its main thread has it. The others get it through their queues, within a moment.
+                sleep(Duration::from_millis(20)).await;
+                return Said::InForce;
+            };
+            if rejected.is_some_and(|r| rejections(&t) > r) {
+                let dump = self.admin("/config_dump").await.unwrap_or_default();
+                return Said::Refused(refusal(&dump, since).unwrap_or_default());
+            }
+            if begin.elapsed() > limit {
+                return Said::Silent(format!(
+                    "Envoy did not confirm {} within {} s",
+                    lacks.0,
+                    limit.as_secs()
+                ));
+            }
+            sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -401,9 +644,70 @@ impl EdgeProxy {
     }
 }
 
+fn assignment(image: &str) -> Assignment {
+    let check = Check {
+        probe: Probe::Tcp { port: HTTP },
+        every_ms: 1000,
+        timeout_ms: 1000,
+        failures: 3,
+        within_ms: 300_000,
+    };
+    let main = Container {
+        name: "main".into(),
+        role: Role::Main,
+        after: vec![],
+        image: image.into(),
+        command: Some(
+            ["envoy", "-c", "/etc/edge/envoy.json", "--log-level", "warn"].map(String::from).into(),
+        ),
+        args: None,
+        workdir: None,
+        user: Some((USER, USER)),
+        env: vec![],
+        files: vec![],
+        ports: vec![],
+        scratch: vec![],
+        cpu_milli: 500,
+        cpu_max_milli: None,
+        memory_bytes: 768 << 20,
+        processes: 256,
+        started: Some(check.clone()),
+        ready: Some(check),
+        stuck: None,
+        stop_signal: None,
+        relax: vec![crate::bundle::CALLERS.into()],
+    };
+    let mut a = Assignment {
+        copy: Id::from_parts(0, 0),
+        revision: 1,
+        workload: "System/edge".into(),
+        workload_id: Id::from_parts(0, 0),
+        namespace_path: "/".into(),
+        version: image.into(),
+        restart: Restart::Always,
+        containers: vec![main],
+        volumes: vec![],
+        secrets: vec![],
+        search_domain: "internal".into(),
+        grace_seconds: 10,
+        needs: vec![],
+        name: None,
+        lasting_address: None,
+        host: None,
+        certificate: false,
+    };
+    let all = Sha256::digest(kermanich_proto::wire::encode(&a).expect("an assignment can be written"));
+    a.copy = Id::from_parts(0, u128::from_be_bytes(all[..16].try_into().expect("16 bytes")) >> 48);
+    a
+}
+/// Changes which services the kernel leads to the proxy.
+async fn lead(n: &Node, p: Proxied) -> Result<(), String> {
+    let t = n.traffic.clone();
+    sys::blocking(move || t.lock().unwrap().set_proxied(p)).await
+}
 async fn set_ports(traffic: &Arc<Mutex<Traffic>>, e: &Edge) -> Result<(), String> {
     let ports = (!e.hosts.is_empty()).then(|| EdgePorts {
-        address: Slot(SLOT).address(),
+        address: address(),
         http: e.http_port,
         https: e.https_port,
     });
@@ -437,22 +741,6 @@ fn check(e: &Edge) -> Result<(), String> {
     }
     Ok(())
 }
-fn cluster(r: &EdgeRule) -> String {
-    format!("s-{}-{}", r.service, r.port)
-}
-fn clusters(e: &Edge, traffic: &Arc<Mutex<Traffic>>) -> BTreeMap<String, BTreeSet<(Ipv4Addr, u16)>> {
-    let t = traffic.lock().unwrap();
-    let rules = e.hosts.iter().flat_map(|h| &h.rules);
-    rules.map(|r| (cluster(r), t.targets(&r.service, r.port).into_iter().collect())).collect()
-}
-/// Addresses of a cluster in the text of Envoy's `/clusters`.
-fn addresses(text: &str, cluster: &str) -> BTreeSet<(Ipv4Addr, u16)> {
-    let lines = text.lines().filter_map(|l| l.strip_prefix(cluster)?.strip_prefix("::"));
-    lines
-        .filter_map(|l| l.split("::").next()?.parse::<std::net::SocketAddrV4>().ok())
-        .map(|a| (*a.ip(), a.port()))
-        .collect()
-}
 /// Body of a complete answer with code 200, also when it came in chunks.
 fn body(answer: &[u8]) -> Option<String> {
     let end = answer.windows(4).position(|w| w == b"\r\n\r\n")?;
@@ -477,8 +765,13 @@ fn body(answer: &[u8]) -> Option<String> {
     }
 }
 /// Whether Envoy's statistics name this version as the one in use.
-fn uses(stats: &str, what: &str, version: u64) -> bool {
-    stats.lines().any(|l| l == format!("{what}.version_text: \"{version}\""))
+fn uses(stats: &str, what: &str, version: &str) -> bool {
+    let name = format!("{what}.version_text: \"");
+    stats.lines().any(|l| l.strip_prefix(&name).and_then(|v| v.strip_suffix('"')) == Some(version))
+}
+fn rejections(stats: &str) -> u64 {
+    let n = |l: &str| l.split_once(".update_rejected: ")?.1.trim().parse::<u64>().ok();
+    stats.lines().filter_map(n).sum()
 }
 /// Now, as Envoy writes it, without the `Z`. Such texts sort by time.
 fn timestamp() -> String {
@@ -513,15 +806,17 @@ fn refusal(dump: &str, since: &str) -> Option<String> {
     (!out.is_empty()).then(|| out.join("; "))
 }
 
-fn file_source(name: &str) -> Value {
-    json!({"path_config_source": {"path": format!("{INSIDE}/{name}"), "watched_directory": {"path": INSIDE}},
-           "resource_api_version": "V3"})
-}
 fn bootstrap() -> Value {
     json!({
         "node": {"id": "edge", "cluster": "edge"},
         "admin": {"address": {"pipe": {"path": "/run/edge/admin.sock", "mode": 384}}},
-        "dynamic_resources": {"lds_config": file_source("lds.json"), "cds_config": file_source("cds.json")},
+        "dynamic_resources": {"lds_config": mesh::source("lds"), "cds_config": mesh::source("cds")},
+        // The two listeners for outside together may take less than half, so a flood leaves room for
+        // calls between programs.
+        "layered_runtime": {"layers": [{"name": "limits", "static_layer": {
+            "envoy.resource_limits.listener.http.connection_limit": 4000,
+            "envoy.resource_limits.listener.https.connection_limit": 4000,
+        }}]},
         "overload_manager": {"resource_monitors": [{
             "name": "envoy.resource_monitors.global_downstream_max_connections",
             "typed_config": {
@@ -531,27 +826,7 @@ fn bootstrap() -> Value {
         }]},
     })
 }
-fn endpoints(cluster: &str, to: &BTreeSet<(Ipv4Addr, u16)>) -> Value {
-    let one = |(a, p): &(Ipv4Addr, u16)| json!({"endpoint": {"address": {"socket_address": {"address": a.to_string(), "port_value": p}}}});
-    let version = hex(&Sha256::digest(format!("{to:?}")))[..16].to_owned();
-    json!({"version_info": version, "resources": [{
-        "@type": "type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment",
-        "cluster_name": cluster,
-        "endpoints": [{"lb_endpoints": to.iter().map(one).collect::<Vec<_>>()}],
-    }]})
-}
-fn cds<'a>(names: impl Iterator<Item = &'a String>, serial: u64) -> Value {
-    let one = |c: &String| {
-        json!({
-            "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
-            "name": c, "type": "EDS", "connect_timeout": "2s", "lb_policy": "LEAST_REQUEST",
-            "eds_cluster_config": {"eds_config": file_source(&format!("{c}.json"))},
-            "common_lb_config": {"healthy_panic_threshold": {"value": 0}},
-        })
-    };
-    json!({"version_info": serial.to_string(), "resources": names.map(one).collect::<Vec<_>>()})
-}
-fn routes(h: &EdgeHost) -> Value {
+fn routes(h: &EdgeHost, ports: &BTreeMap<String, Port>) -> Value {
     let mut rules: Vec<&EdgeRule> = h.rules.iter().collect();
     // An exact path wins over a prefix, a longer prefix over a shorter one.
     rules.sort_by_key(|r| (r.path.ends_with('/'), std::cmp::Reverse(r.path.len())));
@@ -561,19 +836,44 @@ fn routes(h: &EdgeHost) -> Value {
             Some(p) => json!({"path_separated_prefix": p}),
             None => json!({"path": r.path}),
         };
-        json!({"match": m, "route": {
-            "cluster": cluster(r),
+        let nobody = Port { service: r.service.clone(), port: r.port, grpc: false, shares: vec![] };
+        let to = ports.get(&nobody.key()).unwrap_or(&nobody);
+        json!({"match": m, "route": to.to(json!({
             "timeout": format!("{}.{:03}s", r.timeout_ms / 1000, r.timeout_ms % 1000),
             // Only failures where the program cannot have seen the request.
             "retry_policy": {"retry_on": "connect-failure,refused-stream,reset-before-request", "num_retries": 2},
-        }})
+        }))})
     };
     Value::Array(rules.iter().map(one).collect())
 }
-fn manager(name: &str, hosts: Vec<Value>, https: bool) -> Value {
-    json!({"name": "http", "typed_config": {
-        "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
-        "stat_prefix": name,
+/// Name of the route table for requests without TLS. Each host with TLS has its own.
+const PLAIN: &str = "e-http";
+fn table(h: &EdgeHost) -> String {
+    format!("e-{}", &hex(&Sha256::digest(h.hosts.join(" ")))[..16])
+}
+fn tables(e: &Edge, ports: &BTreeMap<String, Port>) -> Vec<(String, Value)> {
+    let plain = |h: &EdgeHost| {
+        let routes = match h.http {
+            HttpMode::Redirect => {
+                let mut to = json!({"https_redirect": true});
+                if e.https_port != 443 {
+                    to["port_redirect"] = e.https_port.into();
+                }
+                json!([{"match": {"prefix": "/"}, "redirect": to}])
+            }
+            _ => routes(h, ports),
+        };
+        json!({"name": h.route, "domains": h.hosts, "routes": routes})
+    };
+    let served = e.hosts.iter().filter(|h| h.http != HttpMode::Off).map(plain).collect();
+    let secure =
+        |h: &EdgeHost| (table(h), json!([{"name": h.route, "domains": h.hosts, "routes": routes(h, ports)}]));
+    std::iter::once((PLAIN.into(), Value::Array(served))).chain(e.hosts.iter().map(secure)).collect()
+}
+fn manager(table: &str, https: bool) -> Value {
+    let stat = if https { "https" } else { "http" };
+    let more = json!({
+        "stat_prefix": stat,
         "use_remote_address": true,
         "strip_any_host_port": true,
         "normalize_path": true,
@@ -583,38 +883,16 @@ fn manager(name: &str, hosts: Vec<Value>, https: bool) -> Value {
         "common_http_protocol_options": {"idle_timeout": "300s", "headers_with_underscores_action": "REJECT_REQUEST"},
         "request_headers_timeout": "10s",
         "upgrade_configs": [{"upgrade_type": "websocket"}],
-        // We keep the order ourselves. A route without its cluster answers 503 and refuses nothing.
-        "route_config": {"name": name, "virtual_hosts": hosts, "validate_clusters": false},
-        "http_filters": [{"name": "router", "typed_config": {
-            "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"}}],
         "codec_type": if https { "AUTO" } else { "HTTP1" },
-    }})
+    });
+    mesh::manager(table, true, more)
 }
-fn lds(e: &Edge, certificates: &[String], serial: u64) -> Value {
-    let plain: Vec<Value> = e
-        .hosts
-        .iter()
-        .filter(|h| h.http != HttpMode::Off)
-        .map(|h| {
-            let routes = match h.http {
-                HttpMode::Redirect => {
-                    let mut to = json!({"https_redirect": true});
-                    if e.https_port != 443 {
-                        to["port_redirect"] = e.https_port.into();
-                    }
-                    json!([{"match": {"prefix": "/"}, "redirect": to}])
-                }
-                _ => routes(h),
-            };
-            json!({"name": h.route, "domains": h.hosts, "routes": routes})
-        })
-        .collect();
+fn edge_listeners(e: &Edge, certificates: &[String]) -> Vec<Value> {
     let chains: Vec<Value> = e
         .hosts
         .iter()
         .zip(certificates)
         .map(|(h, c)| {
-            let host = json!({"name": h.route, "domains": h.hosts, "routes": routes(h)});
             json!({
                 "filter_chain_match": {"server_names": h.hosts},
                 "transport_socket": {"name": "tls", "typed_config": {
@@ -628,7 +906,7 @@ fn lds(e: &Edge, certificates: &[String], serial: u64) -> Value {
                         }],
                     },
                 }},
-                "filters": [manager("https", vec![host], true)],
+                "filters": [manager(&table(h), true)],
             })
         })
         .collect();
@@ -646,11 +924,11 @@ fn lds(e: &Edge, certificates: &[String], serial: u64) -> Value {
         }
         l
     };
-    let mut all = vec![listener("http", HTTP, json!([{"filters": [manager("http", plain, false)]}]), false)];
+    let mut all = vec![listener("http", HTTP, json!([{"filters": [manager(PLAIN, false)]}]), false)];
     if !chains.is_empty() {
         all.push(listener("https", HTTPS, Value::Array(chains), true));
     }
-    json!({"version_info": serial.to_string(), "resources": all})
+    all
 }
 
 #[cfg(test)]
@@ -682,7 +960,7 @@ mod tests {
     }
     #[test]
     fn exact_before_long_before_short() {
-        let r = routes(&host("a", &["x"], &["/", "/api/", "/api/v2/", "/health"]));
+        let r = routes(&host("a", &["x"], &["/", "/api/", "/api/v2/", "/health"]), &BTreeMap::new());
         let m: Vec<_> = r.as_array().unwrap().iter().map(|r| r["match"].clone()).collect();
         assert_eq!(
             m,
@@ -701,12 +979,11 @@ mod tests {
         assert_eq!(body(whole).as_deref(), Some("abcde"));
         assert_eq!(body(&whole[..whole.len() - 12]), None);
         assert_eq!(body(b"HTTP/1.1 426 Upgrade\r\n\r\nx"), None);
-        let t = "s-a-80::observability_name::s-a-80\ns-a-80::100.64.0.5:8080::cx_active::0\ns-a-80::100.64.0.5:8080::weight::1\n";
-        assert_eq!(addresses(t, "s-a-80"), BTreeSet::from([(Ipv4Addr::new(100, 64, 0, 5), 8080)]));
         let d = r#"{"configs":[{"dynamic_listeners":[{"name":"http","error_state":{"last_update_attempt":"2026-12-19T19:46:04.680Z","details":"no"}}]}]}"#;
         assert_eq!(refusal(d, "2026-12-19T19:46:04.679"), Some("no".into()));
         assert_eq!(refusal(d, "2026-12-19T19:46:04.681"), None);
         assert!(timestamp().as_str() > "2026-01-01T" && timestamp().len() == 23);
-        assert!(uses("a.version_text: \"12\"\n", "a", 12) && !uses("a.version_text: \"123\"\n", "a", 12));
+        assert!(uses("a.version_text: \"12\"\n", "a", "12") && !uses("a.version_text: \"123\"\n", "a", "12"));
+        assert_eq!(rejections("a.update_rejected: 2\nb.update_rejected: 1\na.version_text: \"x\"\n"), 3);
     }
 }

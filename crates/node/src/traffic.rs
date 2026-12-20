@@ -3,10 +3,17 @@
 //! The table carries the flags `owner` and `persist`. A long-running `nft -i` holds it, so nobody
 //! else can change or flush it, and it stays when we stop. Every change replaces the whole table in
 //! one transaction and is read back.
-use crate::{log, net, sys};
+use crate::{
+    closed, edge, log,
+    neighbours::{Far, Here, Standing},
+    net, sys, tunnel,
+};
 use kermanich_hold::plan::{read_json, write_file, write_json};
 use kermanich_model::Id;
-use kermanich_proto::node::{Service, Services};
+use kermanich_proto::{
+    network::NetworkState,
+    node::{Service, Services, Target},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -21,7 +28,7 @@ use std::{
 };
 
 /// Names that the resolver answers. Shared with it.
-pub type Names = Arc<RwLock<HashMap<String, Ipv4Addr>>>;
+pub type Names = Arc<RwLock<HashMap<String, Vec<Ipv4Addr>>>>;
 
 /// What the node itself knows about a copy and applies at once, before the core does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +55,16 @@ pub struct Traffic {
     /// The file could not be read, so nobody knows what the rules in the kernel should be.
     damaged: bool,
     local: BTreeMap<Id, Local>,
+    /// Other nodes, as they say themselves.
+    far: BTreeMap<Id, Far>,
+    /// Copies on this node. Nobody has to tell us who they are.
+    own: Own,
+    network: NetworkState,
+    /// The last network that came did not fit, and why. New copies wait.
+    pub stuck: Option<String>,
     edge: Option<EdgePorts>,
+    node: Id,
+    proxied: Proxied,
     nft: Option<Child>,
     serial: u64,
     now: String,
@@ -74,36 +90,111 @@ pub fn accept(old: Option<&Services>, new: Services) -> (Option<Services>, Vec<S
     }
     (Some(new), kept)
 }
-/// The copies that get traffic, after what the node knows itself.
-fn targets(s: &Service, port: usize, local: &BTreeMap<Id, Local>) -> Vec<(Ipv4Addr, u16)> {
-    let all = || s.ports[port].targets.iter().filter(|t| local.get(&t.copy) != Some(&Local::Leaving));
-    let mut l: Vec<_> = all().filter(|t| !local.contains_key(&t.copy)).map(|t| (t.address, t.port)).collect();
-    if l.is_empty() {
-        l = all().map(|t| (t.address, t.port)).collect();
+/// Address and workload of each copy here.
+pub type Own = BTreeMap<Id, (Ipv4Addr, Id)>;
+/// What is known about copies beyond the list of services.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub local: &'a BTreeMap<Id, Local>,
+    pub far: &'a BTreeMap<Id, Far>,
+    pub node: &'a Id,
+}
+impl View<'_> {
+    fn of(&self, t: &Target) -> Option<Local> {
+        match &t.node {
+            Some(n) if n != self.node => self.far.get(n).and_then(|f| f.local(&t.copy)),
+            _ => self.local.get(&t.copy).copied(),
+        }
     }
-    l.sort();
-    l.dedup();
-    l
+}
+/// One version of a service and the part of the traffic that it gets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Share {
+    pub version: String,
+    pub weight: u64,
+    pub copies: Vec<(Ipv4Addr, u16)>,
+}
+/// Who gets traffic, after what the node knows itself. Versions without a usable copy are left out,
+/// so their share goes to the others. Never a share without copies or with weight 0.
+pub fn shares(s: &Service, port: usize, v: View) -> Vec<Share> {
+    let here = |t: &&Target| !s.same_node_only || t.node.as_ref().is_none_or(|n| n == v.node);
+    let stays = |t: &&Target| v.of(t) != Some(Local::Leaving);
+    let all: Vec<&Target> = s.ports[port].targets.iter().filter(here).filter(stays).collect();
+    let ready: Vec<&Target> = all.iter().copied().filter(|t| v.of(t).is_none()).collect();
+    let mut by: BTreeMap<&str, Vec<(Ipv4Addr, u16)>> = BTreeMap::new();
+    for t in if ready.is_empty() { all } else { ready } {
+        by.entry(&t.version).or_default().push((t.address, t.port));
+    }
+    for l in by.values_mut() {
+        l.sort();
+        l.dedup();
+    }
+    let weight = |v: &str, copies: usize| match s.split.is_empty() {
+        true => copies as u64,
+        false => s.split.iter().filter(|p| p.version == v).map(|p| u64::from(p.weight)).sum(),
+    };
+    by.into_iter()
+        .map(|(v, copies)| Share { version: v.into(), weight: weight(v, copies.len()), copies })
+        .filter(|s| s.weight > 0)
+        .collect()
+}
+/// Divides `SLOTS` places by weight, the largest remainders first, and at least one for each.
+const SLOTS: u64 = 128;
+fn places(shares: &[Share]) -> Vec<(Ipv4Addr, u16)> {
+    // All copies weigh the same: one place for each is exact.
+    if shares.iter().all(|s| s.weight == s.copies.len() as u64) {
+        return shares.iter().flat_map(|s| s.copies.clone()).collect();
+    }
+    let sum: u64 = shares.iter().map(|s| s.weight).sum();
+    let mut n: Vec<u64> = shares.iter().map(|s| (SLOTS * s.weight / sum).max(1)).collect();
+    while n.iter().sum::<u64>() != SLOTS {
+        let given: u64 = n.iter().sum();
+        // How much each still lacks, times `sum`.
+        let lack = |i: &usize| (SLOTS * shares[*i].weight) as i128 - (n[*i] * sum) as i128;
+        let all = 0..shares.len();
+        if given < SLOTS {
+            let i = all.max_by_key(lack).unwrap_or(0);
+            n[i] += 1;
+        } else {
+            let Some(i) = all.filter(|i| n[*i] > 1).min_by_key(lack) else { break };
+            n[i] -= 1;
+        }
+    }
+    let one =
+        |(s, n): (&Share, u64)| (0..n as usize).map(|i| s.copies[i % s.copies.len()]).collect::<Vec<_>>();
+    shares.iter().zip(n).flat_map(one).collect()
 }
 
+/// Everything that the rules are made of.
+pub struct Picture<'a> {
+    pub services: &'a [Service],
+    pub view: View<'a>,
+    pub network: &'a NetworkState,
+    pub own: &'a Own,
+    pub edge: Option<EdgePorts>,
+    /// Ports of services that Envoy serves now, and where it listens for them.
+    pub proxied: &'a Proxied,
+}
+pub type Proxied = BTreeMap<(Id, u16), u16>;
+
 /// The complete table as text. The same input gives the same text.
-pub fn ruleset(
-    services: &[Service],
-    local: &BTreeMap<Id, Local>,
-    edge: Option<EdgePorts>,
-    comment: &str,
-) -> String {
+pub fn ruleset(p: &Picture, comment: &str) -> String {
     let (mut map, mut chains, mut own) = (Vec::new(), String::new(), BTreeSet::new());
-    for s in services {
-        for (i, p) in s.ports.iter().enumerate() {
-            let to = targets(s, i, local);
+    let proxy = edge::address();
+    for s in p.services {
+        for (i, port) in s.ports.iter().enumerate() {
+            let to = places(&shares(s, i, p.view));
             if to.is_empty() {
                 continue;
             }
-            let proto = if p.udp { "udp" } else { "tcp" };
+            let proto = if port.udp { "udp" } else { "tcp" };
             let chain = format!("s{}", map.len());
-            map.push(format!("{} . {proto} . {} : goto {chain}", s.address, p.port));
+            map.push(format!("{} . {proto} . {} : goto {chain}", s.address, port.port));
             own.extend(to.iter().map(|t| format!("{} . {}", t.0, t.0)));
+            if let Some(at) = p.proxied.get(&(s.id.clone(), port.port)).filter(|_| !port.udp) {
+                let _ = writeln!(chains, "\tchain {chain} {{ meta l4proto tcp dnat ip to {proxy}:{at}; }}");
+                continue;
+            }
             let list: Vec<String> =
                 to.iter().enumerate().map(|(i, (a, p))| format!("{i} : {a} . {p}")).collect();
             let _ = writeln!(
@@ -118,7 +209,7 @@ pub fn ruleset(
         true => String::new(),
         false => format!("elements = {{ {} }};", l.join(", ")),
     };
-    let edge = edge.map_or(String::new(), |e| {
+    let edge = p.edge.map_or(String::new(), |e| {
         let one = |from: u16, to: u16| {
             format!(
                 "\t\tfib daddr type local ip daddr != {} tcp dport {from} dnat ip to {}:{to}\n",
@@ -128,15 +219,20 @@ pub fn ruleset(
         };
         let mut s = String::new();
         if e.http > 0 {
-            s += &one(e.http, crate::edge::HTTP);
+            s += &one(e.http, edge::HTTP);
         }
         if e.https > 0 {
-            s += &one(e.https, crate::edge::HTTPS);
+            s += &one(e.https, edge::HTTPS);
         }
         s
     });
     let (map, own) = (elements(map), elements(own.into_iter().collect()));
     let (copies, services) = (net::COPIES, net::SERVICES);
+    let (me, outsider, link, mark) = (net::node_address(), net::machine_address(), edge::link(), net::MARK);
+    let first = crate::mesh::FIRST_PORT;
+    let (tunnel, lasting) = (tunnel::LINK, net::LASTING);
+    let ours = format!("{copies}, {lasting}, {services}");
+    let closed::Rules { sets, allowed, host } = closed::rules(p);
     let select = "ip daddr . meta l4proto . th dport vmap @ports";
     format!(
         "add table inet kermanich {{ flags owner, persist; }}
@@ -146,9 +242,18 @@ table inet kermanich {{
 	comment \"{comment}\"
 	map ports {{ type ipv4_addr . inet_proto . inet_service : verdict; {map} }}
 	set self {{ type ipv4_addr . ipv4_addr; {own} }}
-{chains}	chain guard {{
+{sets}{chains}	chain guard {{
 		type filter hook prerouting priority raw; policy accept;
-		iifname \"kc*\" fib saddr . iif oif missing drop
+		iifname \"{link}\" ip saddr {{ {proxy}, {outsider} }} accept
+		iifname \"{link}\" fib saddr oifname != \"kc*\" drop
+		iifname \"kc*\" iifname != \"{link}\" fib saddr . iif oif missing drop
+		iifname != {{ \"lo\", \"kc*\", \"{tunnel}\" }} ip saddr {{ {ours} }} drop
+		iifname != {{ \"lo\", \"kc*\", \"{tunnel}\" }} ip daddr {{ {ours} }} drop
+	}}
+	chain returns {{
+		type filter hook prerouting priority mangle; policy accept;
+		iifname \"{link}\" ip saddr != {proxy} ct state new ct mark set {mark}
+		iifname != \"{link}\" ct direction reply ct mark {mark} meta mark set {mark}
 	}}
 	chain from_outside {{
 		type nat hook prerouting priority dstnat - 5; policy accept;
@@ -162,7 +267,8 @@ table inet kermanich {{
 		type nat hook postrouting priority srcnat - 5; policy accept;
 		ip saddr . ip daddr @self masquerade
 		ip saddr 127.0.0.0/8 oifname \"kc*\" masquerade
-		ip saddr {copies} ip daddr != 100.64.0.0/10 masquerade
+		ip saddr {me} oifname \"{link}\" tcp dport >= {first} snat ip to {outsider}
+		ip saddr {{ {copies}, {lasting} }} ip daddr != 100.64.0.0/10 masquerade
 	}}
 	chain nobody {{
 		meta l4proto tcp reject with tcp reset
@@ -171,7 +277,9 @@ table inet kermanich {{
 	chain forward {{
 		type filter hook forward priority filter; policy accept;
 		ip daddr {services} goto nobody
-	}}
+		iifname \"kc*\" ip daddr 169.254.0.0/16 goto nobody
+		tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
+{allowed}	}}
 	chain output {{
 		type filter hook output priority filter; policy accept;
 		ip daddr {services} goto nobody
@@ -179,10 +287,75 @@ table inet kermanich {{
 	chain input {{
 		type filter hook input priority filter; policy accept;
 		iifname \"kc*\" ip daddr 127.0.0.0/8 ct state != {{ established, related }} drop
-	}}
+{host}	}}
 }}
 "
     )
+}
+
+/// Counts connections by service port and copy. A table of its own, because the other one is
+/// replaced with each change, and counts that begin again say nothing. The kernel fills the sets
+/// itself, so they never have to follow the services.
+fn counting() -> String {
+    let services = net::SERVICES;
+    let key = |copy: &str| {
+        format!("{{ ct original ip daddr . meta l4proto . ct original proto-dst . {copy} counter }}")
+    };
+    let set = |n: &str| {
+        format!(
+            "add set inet {COUNTS} {n} {{ type ipv4_addr . inet_proto . inet_service . ipv4_addr; size 65536; flags dynamic,timeout; timeout 1d; }}\n"
+        )
+    };
+    let ours = format!("ct original ip daddr {services}");
+    format!(
+        "add table inet {COUNTS} {{ flags owner, persist; }}
+{}{}{}add chain inet {COUNTS} opening {{ type nat hook postrouting priority srcnat - 10; policy accept; }}
+add chain inet {COUNTS} answers {{ type filter hook prerouting priority mangle + 5; policy accept; }}
+flush chain inet {COUNTS} opening
+flush chain inet {COUNTS} answers
+add rule inet {COUNTS} opening {ours} update @opened {}
+add rule inet {COUNTS} answers ct direction original accept
+add rule inet {COUNTS} answers {ours} tcp flags & (syn | ack) == syn | ack update @answered {}
+add rule inet {COUNTS} answers {ours} tcp flags & rst == rst ct status & assured == 0 update @refused {}
+",
+        set("opened"),
+        set("answered"),
+        set("refused"),
+        key("ip daddr"),
+        key("ct reply ip saddr"),
+        key("ct reply ip saddr"),
+    )
+}
+/// The name changes with the layout, because a set cannot change its type.
+const COUNTS: &str = "kermanich_counts_1";
+/// Service address, port, copy.
+pub type Way = (Ipv4Addr, bool, u16, Ipv4Addr);
+/// What the kernel has counted: opened, answered, refused.
+pub fn counted() -> Result<BTreeMap<Way, [u64; 3]>, String> {
+    let text = sys::run("nft", &["-j", "list", "table", "inet", COUNTS])?;
+    read_counts(&text).ok_or_else(|| "nft gave no readable list".into())
+}
+fn read_counts(text: &str) -> Option<BTreeMap<Way, [u64; 3]>> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mut out: BTreeMap<Way, [u64; 3]> = BTreeMap::new();
+    let mut sets = 0;
+    for s in v.get("nftables")?.as_array()?.iter().filter_map(|o| o.get("set")) {
+        let Some(i) = ["opened", "answered", "refused"].iter().position(|n| s["name"] == *n) else {
+            continue;
+        };
+        sets += 1;
+        for e in s.get("elem").and_then(|e| e.as_array()).into_iter().flatten() {
+            let e = &e["elem"];
+            let key = e["val"]["concat"].as_array()?;
+            let [to, proto, port, copy] = &key[..] else { return None };
+            let udp = proto == "udp" || *proto == 17;
+            let ip = |v: &serde_json::Value| v.as_str()?.parse::<Ipv4Addr>().ok();
+            let way = (ip(to)?, udp, u16::try_from(port.as_u64()?).ok()?, ip(copy)?);
+            out.entry(way).or_default()[i] = e["counter"]["packets"].as_u64()?;
+        }
+    }
+    // Sets that are not there are not the same as empty ones.
+    (sets == 3).then_some(out)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -196,16 +369,24 @@ impl Traffic {
         run: &std::path::Path,
         hosts: PathBuf,
         names: Names,
+        node: Id,
     ) -> io::Result<Traffic> {
         let file = data.join("services");
         // With a damaged file the rules in the kernel stay as they are until the core sends a list.
-        let (saved, damaged): (Saved, bool) = match read_json(&file) {
+        let (saved, mut damaged): (Saved, bool) = match read_json(&file) {
             Ok(s) => (s.unwrap_or_default(), false),
             Err(e) => {
                 log!("services: the last list cannot be read: {e}");
                 (Saved::default(), true)
             }
         };
+        let network = read_json(&data.join("network")).unwrap_or_else(|e| {
+            // The rules in the kernel stay, see `damaged`.
+            log!("network: the last state cannot be read: {e}");
+            damaged = true;
+            None
+        });
+        let network = network.unwrap_or_default();
         Ok(Traffic {
             file,
             rules: run.join("rules.nft"),
@@ -214,7 +395,13 @@ impl Traffic {
             services: saved.services,
             damaged,
             local: BTreeMap::new(),
+            far: BTreeMap::new(),
+            own: Own::new(),
+            network,
+            stuck: None,
             edge: None,
+            node,
+            proxied: Proxied::new(),
             nft: None,
             serial: std::process::id().into(),
             now: String::new(),
@@ -226,10 +413,20 @@ impl Traffic {
     pub fn services(&self) -> &[Service] {
         self.services.as_ref().map_or(&[], |s| &s.services)
     }
-    /// Addresses of a service's copies right now, for the edge proxy.
-    pub fn targets(&self, service: &Id, port: u16) -> Vec<(Ipv4Addr, u16)> {
-        let Some(s) = self.services().iter().find(|s| s.id == *service) else { return vec![] };
-        s.ports.iter().position(|p| p.port == port && !p.udp).map_or(vec![], |i| targets(s, i, &self.local))
+    /// Who gets traffic of this port right now, for the proxy.
+    pub fn shares(&self, s: &Service, port: usize) -> Vec<Share> {
+        shares(s, port, self.view())
+    }
+    pub fn set_proxied(&mut self, p: Proxied) -> Result<(), String> {
+        if self.proxied == p {
+            return Ok(());
+        }
+        self.proxied = p;
+        self.apply()
+    }
+    /// Before the first `apply`.
+    pub fn set_proxied_quietly(&mut self, p: Proxied) {
+        self.proxied = p;
     }
     pub fn set_services(&mut self, new: Services) -> Result<(), String> {
         if self.damaged && new.services.is_empty() && !new.on_purpose_empty {
@@ -245,6 +442,82 @@ impl Traffic {
         self.services = saved.services;
         self.damaged = false;
         self.apply()
+    }
+    /// After a refusal: the list as it was before, so that the proxy and the kernel stay alike.
+    pub fn list(&self) -> (Option<Services>, bool) {
+        (self.services.clone(), self.damaged)
+    }
+    pub fn take_back(&mut self, (old, damaged): (Option<Services>, bool)) -> Result<(), String> {
+        let saved = Saved { services: old };
+        write_json(&self.file, &saved, 0o600).map_err(|e| format!("cannot write down the services: {e}"))?;
+        (self.services, self.damaged) = (saved.services, damaged);
+        self.apply()
+    }
+    fn view(&self) -> View<'_> {
+        View { local: &self.local, far: &self.far, node: &self.node }
+    }
+    pub fn network(&self) -> &NetworkState {
+        &self.network
+    }
+    /// Written down first. After a refusal the old state is in force.
+    pub fn set_network(&mut self, new: NetworkState) -> Result<(), String> {
+        let r = self.take_network(new);
+        self.stuck = r.as_ref().err().cloned();
+        r
+    }
+    fn take_network(&mut self, new: NetworkState) -> Result<(), String> {
+        if new.is_empty() && !new.on_purpose_empty {
+            return Err("the state is empty and does not say that it is meant".into());
+        }
+        closed::check(&new)?;
+        let file = self.file.with_file_name("network");
+        let keep =
+            |s: &NetworkState| write_json(&file, s, 0o600).map_err(|e| format!("cannot write it down: {e}"));
+        keep(&new)?;
+        self.far.retain(|n, _| new.peers.iter().any(|p| p.node == *n));
+        let old = std::mem::replace(&mut self.network, new);
+        if let Err(e) = self.apply() {
+            self.network = old;
+            keep(&self.network)?;
+            let _ = self.apply();
+            return Err(e);
+        }
+        Ok(())
+    }
+    /// The rules know a new copy before its program starts.
+    pub fn set_own(&mut self, copy: &Id, who: Option<(Ipv4Addr, Id)>) -> Result<(), String> {
+        let before = match who.clone() {
+            Some(w) => self.own.insert(copy.clone(), w),
+            None => self.own.remove(copy),
+        };
+        if before == who { Ok(()) } else { self.apply() }
+    }
+    pub fn set_own_quietly(&mut self, copy: &Id, who: (Ipv4Addr, Id)) {
+        self.own.insert(copy.clone(), who);
+    }
+    pub fn set_far(&mut self, node: &Id, f: Far) -> Result<(), String> {
+        self.far.insert(node.clone(), f);
+        self.apply()
+    }
+    /// The copy's address, so that flows to it can be forgotten.
+    pub fn far_leaves(&mut self, node: &Id, copy: &Id) -> Result<Option<Ipv4Addr>, String> {
+        if let Some(Far::Here(l)) = self.far.get_mut(node) {
+            l.insert(copy.clone(), Standing::Leaving);
+        } else {
+            self.far.insert(node.clone(), Far::Here([(copy.clone(), Standing::Leaving)].into()));
+        }
+        self.apply()?;
+        let mut all = self.services().iter().flat_map(|s| &s.ports).flat_map(|p| &p.targets);
+        Ok(all.find(|t| t.copy == *copy).map(|t| t.address))
+    }
+    /// What other nodes may know about the copies here.
+    pub fn standings(&self) -> Here {
+        let of = |c: &Id| match self.local.get(c) {
+            None => Standing::Ready,
+            Some(Local::NotReady) => Standing::NotReady,
+            Some(Local::Leaving) => Standing::Leaving,
+        };
+        self.own.keys().map(|c| (c.clone(), of(c))).collect()
     }
     /// True when something changed.
     pub fn set_local(&mut self, copy: &Id, what: Option<Local>) -> Result<bool, String> {
@@ -271,23 +544,27 @@ impl Traffic {
         if self.damaged && sys::run("nft", &["--terse", "list", "table", "inet", "kermanich"]).is_ok() {
             return Ok(());
         }
-        let mut names: HashMap<String, Ipv4Addr> = HashMap::new();
+        let mut names: HashMap<String, Vec<Ipv4Addr>> = HashMap::new();
         for s in self.services() {
-            names.extend(s.names.iter().map(|n| (n.to_ascii_lowercase(), s.address)));
+            names.extend(s.names.iter().map(|n| (n.to_ascii_lowercase(), vec![s.address])));
+        }
+        for n in &self.network.names {
+            names.insert(n.name.to_ascii_lowercase(), n.addresses.clone());
         }
         if let Err(e) = write_hosts(&self.hosts, &names) {
             log!("cannot write names to {}: {e}", self.hosts.display());
         }
         *self.names.write().unwrap() = names;
-        let plain = ruleset(self.services(), &self.local, self.edge, "");
+        self.count();
+        let plain = self.ruleset("");
         if plain == self.now && self.in_force() {
             return Ok(());
         }
         self.serial += 1;
-        let text = ruleset(self.services(), &self.local, self.edge, &self.mark());
+        let text = self.ruleset(&self.mark());
         fs::write(&self.rules, text).map_err(|e| format!("{}: {e}", self.rules.display()))?;
         for attempt in 0..2 {
-            self.send()?;
+            self.send(&self.rules.clone())?;
             for _ in 0..100 {
                 if self.in_force() {
                     self.now = plain;
@@ -303,6 +580,31 @@ impl Traffic {
         let check = sys::run("nft", &["--check", "--file", &self.rules.to_string_lossy()]);
         Err(format!("the kernel did not take the rules: {}", check.err().unwrap_or_default()))
     }
+    fn ruleset(&self, comment: &str) -> String {
+        let p = Picture {
+            services: self.services(),
+            view: self.view(),
+            network: &self.network,
+            own: &self.own,
+            edge: self.edge,
+            proxied: &self.proxied,
+        };
+        ruleset(&p, comment)
+    }
+    /// Without it only the numbers are missing, so a failure stops nothing.
+    fn count(&mut self) {
+        let there =
+            self.nft.is_some() && sys::run("nft", &["--terse", "list", "table", "inet", COUNTS]).is_ok();
+        if there {
+            return;
+        }
+        let file = self.rules.with_file_name("counts.nft");
+        if let Err(e) =
+            fs::write(&file, counting()).map_err(|e| e.to_string()).and_then(|()| self.send(&file))
+        {
+            log!("counting connections: {e}");
+        }
+    }
     fn mark(&self) -> String {
         format!("kermanich {}", self.serial)
     }
@@ -310,7 +612,7 @@ impl Traffic {
         let mark = format!("comment \"{}\"", self.mark());
         sys::run("nft", &["--terse", "list", "table", "inet", "kermanich"]).is_ok_and(|t| t.contains(&mark))
     }
-    fn send(&mut self) -> Result<(), String> {
+    fn send(&mut self, file: &std::path::Path) -> Result<(), String> {
         if self.nft.as_mut().is_none_or(|c| !matches!(c.try_wait(), Ok(None))) {
             let c = Command::new("nft")
                 .arg("-i")
@@ -322,7 +624,7 @@ impl Traffic {
                 .map_err(|e| format!("cannot run nft: {e}"))?;
             self.nft = Some(c);
         }
-        let line = format!("include \"{}\"\n", self.rules.display());
+        let line = format!("include \"{}\"\n", file.display());
         let to = self.nft.as_mut().and_then(|c| c.stdin.as_mut()).ok_or("nft has no input")?;
         to.write_all(line.as_bytes()).map_err(|e| format!("nft: {e}"))
     }
@@ -339,12 +641,12 @@ const BEGIN: &str = "# kermanich begin: written by kermanich-node, do not edit";
 const END: &str = "# kermanich end";
 /// Programs on the machine itself find services through a block in `/etc/hosts`. It works with
 /// every C library and also while the agent is down.
-fn write_hosts(file: &std::path::Path, names: &HashMap<String, Ipv4Addr>) -> io::Result<()> {
+fn write_hosts(file: &std::path::Path, names: &HashMap<String, Vec<Ipv4Addr>>) -> io::Result<()> {
     let old = fs::read_to_string(file)?;
     let new = hosts_text(&old, names);
     if new == old { Ok(()) } else { write_file(file, new.as_bytes(), 0o644) }
 }
-fn hosts_text(old: &str, names: &HashMap<String, Ipv4Addr>) -> String {
+fn hosts_text(old: &str, names: &HashMap<String, Vec<Ipv4Addr>>) -> String {
     let mut inside = false;
     let mut out = String::new();
     for l in old.lines() {
@@ -361,7 +663,7 @@ fn hosts_text(old: &str, names: &HashMap<String, Ipv4Addr>) -> String {
     if !names.is_empty() {
         let sorted: BTreeMap<_, _> = names.iter().collect();
         let _ = writeln!(out, "{BEGIN}");
-        for (n, a) in sorted {
+        for (n, a) in sorted.into_iter().flat_map(|(n, l)| l.iter().map(move |a| (n, a))) {
             let _ = writeln!(out, "{a} {n}");
         }
         let _ = writeln!(out, "{END}");
@@ -372,14 +674,19 @@ fn hosts_text(old: &str, names: &HashMap<String, Ipv4Addr>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kermanich_proto::node::{ServicePort, Target};
+    use kermanich_proto::node::{Part, ServicePort};
 
     fn id(n: u128) -> Id {
         Id::from_parts(9, n)
     }
     fn service(n: u8, targets: &[u8]) -> Service {
-        let target =
-            |t: &u8| Target { copy: id((*t).into()), address: Ipv4Addr::new(100, 64, 0, *t), port: 8080 };
+        let target = |t: &u8| Target {
+            copy: id((*t).into()),
+            address: Ipv4Addr::new(100, 64, 0, *t),
+            port: 8080,
+            version: "v1".into(),
+            node: None,
+        };
         Service {
             id: id(u128::from(n) + 1000),
             names: vec![format!("s{n}.laptop.internal")],
@@ -391,6 +698,8 @@ mod tests {
                 targets: targets.iter().map(target).collect(),
             }],
             no_targets_because: None,
+            split: vec![],
+            same_node_only: false,
         }
     }
     fn services(revision: u64, services: Vec<Service>) -> Services {
@@ -417,21 +726,117 @@ mod tests {
     #[test]
     fn rules_follow_targets_and_local_knowledge() {
         let l = [service(1, &[5, 6]), service(2, &[])];
-        let r = ruleset(&l, &BTreeMap::new(), None, "x");
+        let none = Proxied::new();
+        let me = id(1);
+        let (network, own) = (NetworkState::default(), Own::new());
+        let rules = |local: &BTreeMap<Id, Local>, proxied: &Proxied| {
+            let view = View { local, far: &BTreeMap::new(), node: &me };
+            ruleset(&Picture { services: &l, view, network: &network, own: &own, edge: None, proxied }, "x")
+        };
+        let r = rules(&BTreeMap::new(), &none);
         assert!(r.contains("100.112.0.1 . tcp . 80 : goto s0"));
         assert!(r.contains("mod 2 map { 0 : 100.64.0.5 . 8080, 1 : 100.64.0.6 . 8080 }"));
         assert!(!r.contains("100.112.0.2"), "a service without copies is refused by the general rule");
         assert!(r.contains("100.64.0.5 . 100.64.0.5"));
         let leaving = BTreeMap::from([(id(5), Local::Leaving)]);
-        assert!(ruleset(&l, &leaving, None, "x").contains("mod 1 map { 0 : 100.64.0.6 . 8080 }"));
+        assert!(rules(&leaving, &none).contains("mod 1 map { 0 : 100.64.0.6 . 8080 }"));
         let both = BTreeMap::from([(id(5), Local::NotReady), (id(6), Local::NotReady)]);
-        assert!(ruleset(&l, &both, None, "x").contains("mod 2"), "all not ready: the check is wrong");
-        let none = BTreeMap::from([(id(5), Local::Leaving), (id(6), Local::Leaving)]);
-        assert!(!ruleset(&l, &none, None, "x").contains("goto s0"));
+        assert!(rules(&both, &none).contains("mod 2"), "all not ready: the check is wrong");
+        let gone = BTreeMap::from([(id(5), Local::Leaving), (id(6), Local::Leaving)]);
+        assert!(!rules(&gone, &none).contains("goto s0"));
+        let proxied = Proxied::from([((l[0].id.clone(), 80), 10_003)]);
+        assert!(rules(&BTreeMap::new(), &proxied).contains("dnat ip to 100.64.0.2:10003"));
+        assert!(!rules(&gone, &proxied).contains("goto s0"), "nobody is there: refused, not proxied");
+    }
+    #[test]
+    fn weights_become_places() {
+        let part = |v: &str, weight| Part { version: v.into(), weight };
+        let mut s = service(1, &[5, 6, 7]);
+        s.ports[0].targets[2].version = "v2".into();
+        let me = id(1);
+        let of = |s: &Service, local: &BTreeMap<Id, Local>| {
+            shares(s, 0, View { local, far: &BTreeMap::new(), node: &me })
+        };
+        let count = |s: &Service, last: u8| {
+            places(&of(s, &BTreeMap::new())).iter().filter(|t| t.0.octets()[3] == last).count()
+        };
+        assert_eq!([5, 6, 7].map(|n| count(&s, n)), [1, 1, 1], "no split: all copies the same");
+        for (old, new, want) in [(95, 5, 6), (75, 25, 32), (1, 1, 64), (999, 1, 1), (1, 0, 0)] {
+            s.split = vec![part("v1", old), part("v2", new)];
+            let n = [5, 6, 7].map(|n| count(&s, n));
+            assert_eq!(n[2], want, "{old}:{new}");
+            assert!(n[0].abs_diff(n[1]) <= 1 && (n.iter().sum::<usize>() == 128), "{n:?}");
+        }
+        s.split = vec![part("v1", 0), part("v2", 7)];
+        assert_eq!([5, 6, 7].map(|n| count(&s, n) > 0), [false, false, true]);
+        // The share of a version without a copy goes to the other one, and not to one without a name.
+        s.split = vec![part("v1", 95), part("v2", 5)];
+        let away = BTreeMap::from([(id(7), Local::NotReady)]);
+        assert_eq!(of(&s, &away).iter().map(|s| s.version.as_str()).collect::<Vec<_>>(), ["v1"]);
+        s.split = vec![part("v1", 100)];
+        assert_eq!(of(&s, &BTreeMap::new()).len(), 1);
+        // Many versions, some with almost nothing.
+        let many: Vec<Share> = (0..100u8)
+            .map(|n| Share {
+                version: n.to_string(),
+                weight: if n == 0 { 1_000_000 } else { 1 },
+                copies: vec![(Ipv4Addr::new(1, 1, 1, n), 1)],
+            })
+            .collect();
+        assert_eq!(places(&many).len(), 128);
+    }
+    #[test]
+    fn same_node_only_stays_here() {
+        let mut s = service(1, &[5, 6]);
+        s.same_node_only = true;
+        s.ports[0].targets[0].node = Some(id(1));
+        s.ports[0].targets[1].node = Some(id(2));
+        let at = |n| shares(&s, 0, View { local: &BTreeMap::new(), far: &BTreeMap::new(), node: &id(n) });
+        assert_eq!(at(1)[0].copies.len(), 1);
+        assert_eq!(at(3), []);
+    }
+    #[test]
+    fn another_node_speaks_for_its_copies() {
+        let mut s = service(1, &[5, 6, 7]);
+        s.ports[0].targets[1].node = Some(id(2));
+        s.ports[0].targets[2].node = Some(id(2));
+        let of = |f: Far| {
+            let far = BTreeMap::from([(id(2), f)]);
+            let l = shares(&s, 0, View { local: &BTreeMap::new(), far: &far, node: &id(1) });
+            l[0].copies.iter().map(|c| c.0.octets()[3]).collect::<Vec<_>>()
+        };
+        assert_eq!(of(Far::Unknown), [5, 6, 7], "only its agent is away");
+        assert_eq!(of(Far::Silent), [5]);
+        let here = |a, b| Far::Here([(id(6), a), (id(7), b)].into());
+        assert_eq!(of(here(Standing::Ready, Standing::NotReady)), [5, 6]);
+        assert_eq!(of(Far::Here([(id(6), Standing::Ready)].into())), [5, 6], "not in its list: it has gone");
+        s.ports[0].targets.remove(0);
+        let far = BTreeMap::from([(id(2), Far::Silent)]);
+        let l = shares(&s, 0, View { local: &BTreeMap::new(), far: &far, node: &id(1) });
+        assert_eq!(l[0].copies.len(), 2, "nobody else is left, so they are tried");
+    }
+    #[test]
+    fn counts_of_the_kernel() {
+        let e = |n: u64| {
+            format!(
+                r#"{{"elem":{{"val":{{"concat":["100.112.0.1","tcp",80,"100.64.0.5"]}},"timeout":86400,"expires":1,"counter":{{"packets":{n},"bytes":1}}}}}}"#
+            )
+        };
+        let set = |n: &str, e: &str| format!(r#"{{"set":{{"family":"inet","name":"{n}","elem":[{e}]}}}}"#);
+        let all = format!(
+            r#"{{"nftables":[{{"metainfo":{{}}}},{},{},{}]}}"#,
+            set("opened", &e(7)),
+            set("answered", &e(5)),
+            r#"{"set":{"name":"refused"}}"#
+        );
+        let c = read_counts(&all).unwrap();
+        let way = (Ipv4Addr::new(100, 112, 0, 1), false, 80, Ipv4Addr::new(100, 64, 0, 5));
+        assert_eq!(c, BTreeMap::from([(way, [7, 5, 0])]));
+        assert_eq!(read_counts(r#"{"nftables":[]}"#), None, "no table is not the same as no traffic");
     }
     #[test]
     fn hosts_block_is_replaced_and_the_rest_stays() {
-        let names = HashMap::from([("b.internal".to_owned(), Ipv4Addr::new(1, 1, 1, 1))]);
+        let names = HashMap::from([("b.internal".to_owned(), vec![Ipv4Addr::new(1, 1, 1, 1)])]);
         let one = hosts_text("127.0.0.1 localhost\n", &names);
         assert!(one.starts_with("127.0.0.1 localhost\n# kermanich") && one.contains("1.1.1.1 b.internal"));
         assert_eq!(hosts_text(&one, &names), one);

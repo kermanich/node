@@ -55,6 +55,11 @@ pub fn assignment(name: &str, containers: Vec<Container>) -> Assignment {
         secrets: vec![],
         search_domain: "shop.laptop.internal".into(),
         grace_seconds: 5,
+        needs: vec![],
+        name: None,
+        lasting_address: None,
+        host: None,
+        certificate: false,
     }
 }
 pub fn http_check(path: &str) -> Check {
@@ -93,7 +98,13 @@ pub fn nginx(name: &str, text: &str) -> Assignment {
     assignment(name, vec![c])
 }
 pub fn service(id: &Id, name: &str, last: u8, port: u16, to: &[&CopyState]) -> Service {
-    let target = |c: &&CopyState| Target { copy: c.copy.clone(), address: c.address.unwrap(), port: 8080 };
+    let target = |c: &&CopyState| Target {
+        copy: c.copy.clone(),
+        address: c.address.unwrap(),
+        port: 8080,
+        version: "v1".into(),
+        node: None,
+    };
     Service {
         id: id.clone(),
         names: vec![format!("{name}.shop.laptop.internal")],
@@ -105,6 +116,8 @@ pub fn service(id: &Id, name: &str, last: u8, port: u16, to: &[&CopyState]) -> S
             targets: to.iter().map(target).collect(),
         }],
         no_targets_because: to.is_empty().then(|| "scaled to zero".into()),
+        split: vec![],
+        same_node_only: false,
     }
 }
 pub fn services(revision: u64, l: Vec<Service>) -> Services {

@@ -11,10 +11,47 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// First address of this node's range for copies, `100.64.0.0/24` in build 1.
-pub const NODE_ADDRESS: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+static NODE: std::sync::OnceLock<Ipv4Addr> = std::sync::OnceLock::new();
+/// First address of this node's range of 256 for copies. `100.64.0.1` on a machine that never joined.
+pub fn node_address() -> Ipv4Addr {
+    *NODE.get().unwrap_or(&Ipv4Addr::new(100, 64, 0, 1))
+}
+/// Once, before anything else.
+pub fn set_node_address(a: Ipv4Addr) {
+    let _ = NODE.set(a);
+}
+/// Stands for programs of the machine when they call through the proxy. No interface has it, so
+/// answers can be led back to the proxy.
+pub fn machine_address() -> Ipv4Addr {
+    first_of(node_address())
+}
+/// Connections that the proxy makes in the name of a caller. Their answers belong to the proxy, not
+/// to the caller.
+pub const MARK: &str = "0x6b01";
+const MARK_TABLE: &str = "1403";
+/// So that the proxy's link has an address. Without one the kernel drops senders that are not ours,
+/// also with the loose check (`fib_validate_source`, "no_addr").
+const PROXY_LINK: &str = "169.254.53.9";
 pub const COPIES: &str = "100.64.0.0/11";
 pub const SERVICES: &str = "100.112.0.0/14";
+/// Addresses that a copy keeps wherever it runs.
+pub const LASTING: &str = "100.104.0.0/13";
+pub const RANGES: [(Ipv4Addr, u32); 3] = [
+    (Ipv4Addr::new(100, 64, 0, 0), 11),
+    (Ipv4Addr::new(100, 104, 0, 0), 13),
+    (Ipv4Addr::new(100, 112, 0, 0), 14),
+];
+pub fn within(a: Ipv4Addr, (b, bits): (Ipv4Addr, u32)) -> bool {
+    let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+    a.to_bits() & mask == b.to_bits() & mask
+}
+pub fn is_ours(a: Ipv4Addr) -> bool {
+    RANGES.iter().any(|r| within(a, *r))
+}
+/// `100.64.3.0` for any address of that node's range.
+pub fn first_of(a: Ipv4Addr) -> Ipv4Addr {
+    Ipv4Addr::from_bits(a.to_bits() & !255)
+}
 /// The resolver, and the next hop of every copy.
 pub const RESOLVER: Ipv4Addr = Ipv4Addr::new(169, 254, 53, 1);
 const DUMMY: &str = "kerm0";
@@ -43,24 +80,55 @@ pub fn prepare_host() -> Result<(), String> {
     if !Path::new("/sys/class/net").join(DUMMY).exists() {
         sys::run("ip", &["link", "add", DUMMY, "type", "dummy"])?;
     }
+    let node = node_address();
     batch(&format!(
         "address replace {RESOLVER}/32 dev {DUMMY}\n\
-         address replace {NODE_ADDRESS}/32 dev {DUMMY}\n\
+         address replace {node}/32 dev {DUMMY}\n\
          link set {DUMMY} up\n\
-         route replace {SERVICES} dev {DUMMY} src {NODE_ADDRESS}\n"
+         route replace {SERVICES} dev {DUMMY} src {node}\n"
     ))?;
+    if !sys::run("ip", &["rule", "show", "fwmark", MARK])?.contains(MARK_TABLE) {
+        sys::run("ip", &["rule", "add", "fwmark", MARK, "lookup", MARK_TABLE, "pref", "99"])?;
+    }
     sys::sysctl("net/ipv4/ip_forward", "1").map_err(|e| format!("ip_forward: {e}"))
 }
+/// The proxy speaks with the addresses of its callers. On the machine the answers are led to its
+/// link, and inside everything that arrives counts as its own.
+fn for_callers(link: &str) -> Result<(), String> {
+    sys::sysctl(&format!("net/ipv4/conf/{link}/rp_filter"), "2").map_err(|e| e.to_string())?;
+    batch(&format!(
+        "address replace {PROXY_LINK}/32 dev {link}\n\
+         route replace default dev {link} table {MARK_TABLE}\n"
+    ))
+}
 
-pub fn connect(slot: Slot, net_ns: &Path) -> Result<(), String> {
+/// Addresses of other nodes lead into the tunnel. Ours that nobody has are refused at once.
+pub fn lead_into(tunnel: &str, size: u32) -> Result<(), String> {
+    let node = node_address();
+    sys::sysctl(&format!("net/ipv6/conf/{tunnel}/disable_ipv6"), "1").map_err(|e| e.to_string())?;
+    batch(&format!(
+        "link set {tunnel} mtu {size} up\n\
+         route replace {COPIES} dev {tunnel} src {node}\n\
+         route replace {LASTING} dev {tunnel} src {node}\n\
+         route replace unreachable {}/24\n",
+        machine_address()
+    ))
+}
+
+/// `lasting`: the address that programs use instead of the one of this place. `size`: largest packet, 0
+/// for the usual one.
+pub fn connect(slot: Slot, net_ns: &Path, lasting: Option<Ipv4Addr>, size: u32) -> Result<(), String> {
+    let node = node_address();
+    let proxy = slot.0 == crate::edge::SLOT;
     let (link, address) = (slot.link(), slot.address());
     let mac = format!("02:6b:01:00:00:{:02x}", slot.0);
     let err = |e: std::io::Error| e.to_string();
     // Both addresses are given at creation. udev replaces one that the kernel made up, at any
     // moment later, also after we have set ours.
     let ns = net_ns.to_string_lossy();
-    let near = ["link", "add", &link, "address", NODE_MAC, "type", "veth"];
-    let far = ["peer", "name", "eth0", "address", &mac, "netns", &ns];
+    let size = if size > 0 { size } else { 1500 }.to_string();
+    let near = ["link", "add", &link, "address", NODE_MAC, "mtu", &size, "type", "veth"];
+    let far = ["peer", "name", "eth0", "address", &mac, "mtu", &size, "netns", &ns];
     sys::run("ip", &[near, far].concat())?;
     let conf = |k: &str| format!("net/ipv4/conf/{link}/{k}");
     sys::sysctl(&format!("net/ipv6/conf/{link}/disable_ipv6"), "1").map_err(err)?;
@@ -69,8 +137,17 @@ pub fn connect(slot: Slot, net_ns: &Path) -> Result<(), String> {
     batch(&format!(
         "link set {link} up\n\
          neigh replace {address} lladdr {mac} dev {link} nud permanent\n\
-         route replace {address}/32 dev {link} src {NODE_ADDRESS}\n"
+         route replace {address}/32 dev {link} src {node}\n"
     ))?;
+    if let Some(a) = lasting {
+        batch(&format!(
+            "neigh replace {a} lladdr {mac} dev {link} nud permanent\n\
+             route replace {a}/32 dev {link} src {node}\n"
+        ))?;
+    }
+    if proxy {
+        for_callers(&link)?;
+    }
     let ns = File::open(net_ns).map_err(err)?;
     // Only this thread enters the copy's namespace, and it ends afterwards.
     std::thread::spawn(move || {
@@ -84,14 +161,20 @@ pub fn connect(slot: Slot, net_ns: &Path) -> Result<(), String> {
         ] {
             sys::sysctl(k, v).map_err(|e| format!("{k}: {e}"))?;
         }
+        let from = lasting.unwrap_or(address);
+        let more = lasting.map(|a| format!("address add {a}/32 dev eth0\n")).unwrap_or_default();
         batch(&format!(
             "link set lo up\n\
              link set eth0 up\n\
-             address add {address}/32 dev eth0\n\
+             address add {address}/32 dev eth0\n{more}\
              neigh replace {RESOLVER} lladdr {NODE_MAC} dev eth0 nud permanent\n\
-             route add {RESOLVER}/32 dev eth0 scope link src {address}\n\
-             route add default via {RESOLVER} dev eth0 src {address}\n"
-        ))
+             route add {RESOLVER}/32 dev eth0 scope link src {from}\n\
+             route add default via {RESOLVER} dev eth0 src {from}\n"
+        ))?;
+        if proxy {
+            batch("rule add iif eth0 lookup 100\nroute add local default dev lo table 100\n")?;
+        }
+        Ok(())
     })
     .join()
     .map_err(|_| "the network thread failed".to_owned())?

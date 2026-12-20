@@ -6,6 +6,7 @@ use hpke::{
 use kermanich_model::Id;
 use kermanich_proto::{
     Fault,
+    network::{List, NetworkState},
     node::*,
     secrets::{Hidden, Opened, Reply, Request, Sealed, VersionRef},
     wire::{self, Link},
@@ -30,26 +31,37 @@ pub struct Seen {
     pub volumes: BTreeMap<Id, VolumeState>,
     pub holding: Option<Vec<Held>>,
     pub hellos: u32,
+    pub hello: Option<Hello>,
+    pub network_refused: BTreeMap<u64, String>,
+    pub answers: BTreeMap<(u64, Id), bool>,
+    pub asked_for_whole: Vec<List>,
     pub applied: (u64, u64),
+    pub network: u64,
     pub refused: BTreeMap<u64, String>,
     /// Output, how it ended, and bytes of input that the program took.
     pub output: BTreeMap<Id, (Vec<u8>, Option<End>, u64)>,
     pub pulse: Option<Pulse>,
+    pub services_refused: BTreeMap<u64, String>,
+    pub proxy: Option<ProxyState>,
+    pub numbers: Option<Numbers>,
 }
 #[derive(Default)]
-struct Wanted {
-    copies: BTreeMap<Id, Assignment>,
+pub struct Wanted {
+    pub copies: BTreeMap<Id, Assignment>,
     volumes: BTreeMap<Id, VolumeOrder>,
-    services: Option<Services>,
+    pub services: Option<Services>,
     edge: Option<Edge>,
+    network: Option<NetworkState>,
     node_key: Option<Vec<u8>>,
     secrets: BTreeMap<VersionRef, Vec<(String, String)>>,
 }
 #[derive(Default)]
 pub struct Core {
     pub seen: Mutex<Seen>,
-    wanted: Mutex<Wanted>,
+    pub wanted: Mutex<Wanted>,
     out: Mutex<Option<mpsc::UnboundedSender<ToNode>>>,
+    /// What it says about itself in `Welcome`.
+    pub term: std::sync::atomic::AtomicU64,
     /// Confirms no output, like somebody who does not read.
     pub slow: std::sync::atomic::AtomicBool,
 }
@@ -68,23 +80,32 @@ impl Core {
         tokio::spawn(async move {
             while let Ok((s, _)) = nodes.accept().await {
                 me.talk(Link::new(s)).await;
-                *me.out.lock().unwrap() = None;
             }
         });
-        let me = c.clone();
-        tokio::spawn(wire::serve(courier, move |_, q: Request, _| {
+        c.serve_courier(courier);
+        c
+    }
+    pub fn serve_courier(self: &Arc<Self>, l: UnixListener) {
+        let me = self.clone();
+        tokio::spawn(wire::serve(l, move |_, q: Request, _| {
             let me = me.clone();
             async move { me.courier(q) }
         }));
-        c
     }
-    async fn talk(&self, mut l: Link<ToNode, FromNode>) {
+    pub async fn talk(&self, l: Link<ToNode, FromNode>) {
+        self.talk_until(l).await;
+        *self.out.lock().unwrap() = None;
+    }
+    async fn talk_until(&self, mut l: Link<ToNode, FromNode>) {
         let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
         let (to, mut from) = mpsc::unbounded_channel();
         let installation = INSTALLATION.into();
-        to.send(ToNode::Welcome { protocol: PROTOCOL, installation, now }).unwrap();
+        let term = self.term.load(std::sync::atomic::Ordering::Relaxed);
+        let history = "h".into();
+        to.send(ToNode::Welcome { protocol: PROTOCOL_MAX, installation, now, term, history }).unwrap();
         {
             let w = self.wanted.lock().unwrap();
+            w.network.iter().for_each(|s| to.send(ToNode::Network(Box::new(s.clone()))).unwrap());
             w.volumes.values().for_each(|v| to.send(ToNode::Volume(v.clone())).unwrap());
             w.copies.values().for_each(|a| to.send(ToNode::Assign(Box::new(a.clone()))).unwrap());
             w.services.iter().for_each(|s| to.send(ToNode::Services(s.clone())).unwrap());
@@ -106,8 +127,9 @@ impl Core {
         let mut s = self.seen.lock().unwrap();
         match m {
             FromNode::Hello(h) => {
-                assert_eq!(h.protocol_max, PROTOCOL);
+                assert!(h.protocol_min <= PROTOCOL && PROTOCOL <= h.protocol_max);
                 s.hellos += 1;
+                s.hello = Some(h);
             }
             FromNode::Holding(h) => {
                 s.holding = Some(h.clone());
@@ -131,8 +153,26 @@ impl Core {
             }
             FromNode::Volume(v) => drop(s.volumes.insert(v.volume.clone(), v)),
             FromNode::Pulse(p) => s.pulse = Some(p),
-            FromNode::Applied { services, edge } => s.applied = (services, edge),
+            FromNode::Applied { services, edge, network } => {
+                (s.applied, s.network) = ((services, edge), network)
+            }
             FromNode::EdgeRefused { revision, why } => drop(s.refused.insert(revision, why)),
+            FromNode::ServicesRefused { revision, why } => drop(s.services_refused.insert(revision, why)),
+            FromNode::Proxy(p) => s.proxy = Some(p),
+            FromNode::Numbers(n) => s.numbers = Some(*n),
+            FromNode::NetworkRefused { revision, why } => drop(s.network_refused.insert(revision, why)),
+            FromNode::Seen { question, node, seen } => drop(s.answers.insert((question, node), seen)),
+            FromNode::SendWhole(l) => {
+                s.asked_for_whole.push(l);
+                let w = self.wanted.lock().unwrap();
+                match l {
+                    List::Services => w.services.iter().for_each(|s| self.send(ToNode::Services(s.clone()))),
+                    List::Network => {
+                        w.network.iter().for_each(|s| self.send(ToNode::Network(Box::new(s.clone()))))
+                    }
+                }
+            }
+            FromNode::Join(_) => panic!("a node that joined asks to join"),
             FromNode::Session { session, event } => {
                 let o = s.output.entry(session.clone()).or_default();
                 match event {
@@ -196,6 +236,15 @@ impl Core {
     pub fn services(&self, s: Services) {
         self.wanted.lock().unwrap().services = Some(s.clone());
         self.send(ToNode::Services(s));
+    }
+    /// The same, but only what has changed.
+    pub fn services_change(&self, s: Services) {
+        let old = self.wanted.lock().unwrap().services.replace(s.clone()).unwrap_or_default();
+        self.send(ToNode::ServicesChange(Box::new(old.change_to(&s))));
+    }
+    pub fn network_change(&self, s: NetworkState) {
+        let old = self.wanted.lock().unwrap().network.replace(s.clone()).unwrap_or_default();
+        self.send(ToNode::NetworkChange(Box::new(old.change_to(&s))));
     }
     pub fn edge(&self, e: Edge) {
         self.wanted.lock().unwrap().edge = Some(e.clone());

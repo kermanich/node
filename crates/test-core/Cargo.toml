@@ -14,5 +14,13 @@ tokio.workspace = true
 hpke = { version = "0.15", default-features = false, features = ["alloc", "chacha", "getrandom", "hkdfsha2", "x25519"] }
 tar = { version = "0.4", default-features = false }
 sha2 = "0.11"
+h2 = "0.4"
+http = "1"
+[[bin]]
+name = "node-test-core"
+path = "src/main.rs"
+[[bin]]
+name = "node-test-probe"
+path = "src/bin/probe.rs"
 [lints]
 workspace = true

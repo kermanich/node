@@ -23,7 +23,7 @@ pub fn answer(q: &[u8], names: &Names, zone: &str) -> Option<Vec<u8>> {
     let query = q.queries.first()?.clone();
     let name = query.name().to_ascii().trim_end_matches('.').to_ascii_lowercase();
     // The machine may know other names that end in `.internal`, such as those of its cloud.
-    let found = names.read().unwrap().get(&name).copied();
+    let found = names.read().unwrap().get(&name).cloned();
     let ours =
         found.is_some() || name.strip_suffix(zone).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
     if !ours {
@@ -34,8 +34,10 @@ pub fn answer(q: &[u8], names: &Names, zone: &str) -> Option<Vec<u8>> {
     r.metadata.recursion_available = true;
     r.metadata.authoritative = true;
     match found {
-        Some(a) if query.query_type() == RecordType::A => {
-            r.add_answer(Record::from_rdata(query.name().clone(), TTL, RData::A(A(a))));
+        Some(l) if query.query_type() == RecordType::A => {
+            for a in l {
+                r.add_answer(Record::from_rdata(query.name().clone(), TTL, RData::A(A(a))));
+            }
         }
         // The name exists, but has no record of this type.
         Some(_) => {}
@@ -167,7 +169,7 @@ mod tests {
     fn answers_ours_and_leaves_the_rest() {
         let ip = Ipv4Addr::new(100, 112, 0, 1);
         let names: Names =
-            Arc::new(RwLock::new(HashMap::from([("shop.shop.laptop.internal".to_owned(), ip)])));
+            Arc::new(RwLock::new(HashMap::from([("shop.shop.laptop.internal".to_owned(), vec![ip])])));
         let r = ask("Shop.shop.laptop.internal.", RecordType::A, &names).unwrap();
         assert_eq!((r.id, r.answers.len()), (77, 1));
         assert_eq!(r.answers[0].data, RData::A(A(ip)));

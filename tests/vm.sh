@@ -24,12 +24,12 @@ fi
 built=$1
 shift
 "$here"/install.sh "$built" || exit 1
-install -m 0755 "$built"/node-test-core $core
+install -m 0755 "$built"/node-test-core "$built"/node-test-probe /usr/local/bin/
 if [ $# -gt 0 ]; then
     for s in "$@"; do run "$s"; done
     exit $failed
 fi
-for s in basic order failures jobs volumes secrets edge sessions containment hostile holders damaged rolling full-disk thirty; do
+for s in basic order failures jobs volumes secrets edge weights proxy-dies weight-changes sessions containment hostile holders damaged rolling full-disk thirty; do
     run $s
 done
 run before-reboot

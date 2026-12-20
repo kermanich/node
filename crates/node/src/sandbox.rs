@@ -8,6 +8,7 @@ use crate::{
     bundle::{self, Place},
     images::Image,
     log, net,
+    node::own_address,
     secrets::find,
     sys,
 };
@@ -35,7 +36,7 @@ pub const GROUP: &str = "kermanich";
 pub struct Slot(pub u8);
 impl Slot {
     pub fn address(self) -> Ipv4Addr {
-        let [a, b, c, _] = net::NODE_ADDRESS.octets();
+        let [a, b, c, _] = net::node_address().octets();
         Ipv4Addr::new(a, b, c, self.0)
     }
     pub fn first_id(self) -> u32 {
@@ -52,6 +53,8 @@ pub struct Sandbox {
     pub copy: String,
     pub run: PathBuf,
     pub keep: PathBuf,
+    /// Largest packet of its link, 0 for the usual one.
+    pub packet_size: u32,
 }
 /// Extra folders that only our own edge proxy gets: source, path, read-only.
 pub type Extra = Vec<(PathBuf, String, bool)>;
@@ -61,6 +64,9 @@ fn dir(p: &Path, mode: u32) -> io::Result<()> {
 }
 /// Short name that people see, also the host name: `shop-1z5abcde`.
 pub fn short_name(a: &Assignment) -> String {
+    if let Some(n) = &a.name {
+        return n.clone();
+    }
     let name = a.workload.rsplit('/').next().unwrap_or("copy");
     let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(50).collect();
     format!("{name}-{}", a.copy.short())
@@ -89,12 +95,13 @@ impl Sandbox {
         let ns = self.run.join("ns");
         sys::make_namespaces(&ns, first, IDS).map_err(io)?;
         let user_ns = fs::File::open(ns.join("user")).map_err(io)?;
-        net::connect(slot, &ns.join("net")).map_err(|e| ("NetworkProblem", e))?;
+        net::connect(slot, &ns.join("net"), a.lasting_address, self.packet_size)
+            .map_err(|e| ("NetworkProblem", e))?;
 
         let hostname = short_name(a);
         let hosts = format!(
             "127.0.0.1 localhost\n::1 localhost\n{} {hostname}.{} {hostname}\n",
-            slot.address(),
+            own_address(a, slot),
             a.search_domain
         );
         let resolv = format!("nameserver {}\nsearch {}\noptions ndots:1\n", net::RESOLVER, a.search_domain);
@@ -385,7 +392,7 @@ fn env(
                 .map_err(|_| no(format!("secret key `{key}` is not text and cannot be a variable")))?,
             EnvValue::Own(o) => match o.as_str() {
                 "name" => short_name(a),
-                "address" => slot.address().to_string(),
+                "address" => own_address(a, slot).to_string(),
                 "node" => node.to_owned(),
                 "cpu" => c.cpu_milli.div_ceil(1000).max(1).to_string(),
                 "memory" => c.memory_bytes.to_string(),

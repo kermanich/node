@@ -128,7 +128,7 @@ impl<H: Host> Worker<H> {
     fn say(&mut self, phase: Phase, reason: &str, text: &str) {
         let mut s = self.said.clone();
         (s.phase, s.reason, s.text, s.revision) = (phase, reason.into(), text.into(), self.a.revision);
-        s.address = self.k.slot.map(|n| self.h.address(n));
+        s.address = self.k.slot.map(|n| self.a.lasting_address.unwrap_or_else(|| self.h.address(n)));
         s.ready = phase == Phase::Running && self.k.ready;
         s.restarts = self.k.restarts;
         if s != self.said || s.at == 0 {
@@ -334,7 +334,8 @@ impl<H: Host> Worker<H> {
                             } else {
                                 ready.remove(&c.name);
                             }
-                            let w = checks::watch(self.h.clone(), a.clone(), i, known, found_to.clone());
+                            let was = ready.get(&c.name) == Some(&true);
+                            let w = checks::watch(self.h.clone(), a.clone(), i, known, was, found_to.clone());
                             watches.put(&c.name, one.starts, tokio::spawn(w).abort_handle());
                         }
                     }

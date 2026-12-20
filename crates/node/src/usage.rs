@@ -9,16 +9,24 @@ use std::{collections::HashMap, fs, net::Ipv4Addr, path::Path, sync::Arc, time::
 fn field(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok())
 }
-/// `None` when any number is missing: unknown is not 0.
-fn of_group(copy: &Id, g: &Path, requests: Option<(u64, u64)>) -> Option<CopyUse> {
-    let read = |f: &str| fs::read_to_string(g.join(f)).ok();
-    let files = field(&read("memory.stat")?, "inactive_file")?;
-    Some(CopyUse {
+/// `some avg10` of a pressure file, in 1/100 %. `None` also when the kernel does not measure it.
+fn pressure(text: &str) -> Option<u32> {
+    let v = text.lines().find_map(|l| l.strip_prefix("some avg10="))?.split(' ').next()?;
+    v.parse::<f32>().ok().map(|p| (p * 100.0).round() as u32)
+}
+/// An error when any number is missing: unknown is not 0.
+fn of_group(copy: &Id, g: &Path, requests: Option<(u64, u64)>) -> Result<CopyUse, String> {
+    let read = |f: &str| fs::read_to_string(g.join(f)).map_err(|e| format!("{f}: {e}"));
+    let get = |f: &str, key: &str| field(&read(f)?, key).ok_or_else(|| format!("{f}: no `{key}`"));
+    let all = read("memory.current")?.trim().parse::<u64>().map_err(|e| format!("memory.current: {e}"))?;
+    Ok(CopyUse {
         copy: copy.clone(),
-        cpu_usec: field(&read("cpu.stat")?, "usage_usec")?,
-        memory: read("memory.current")?.trim().parse::<u64>().ok()?.saturating_sub(files),
-        out_of_memory: field(&read("memory.events")?, "oom_kill")?,
+        cpu_usec: get("cpu.stat", "usage_usec")?,
+        memory: all.saturating_sub(get("memory.stat", "inactive_file")?),
+        out_of_memory: get("memory.events", "oom_kill")?,
         requests,
+        cpu_pressure: read("cpu.pressure").ok().and_then(|t| pressure(&t)),
+        memory_pressure: read("memory.pressure").ok().and_then(|t| pressure(&t)),
     })
 }
 /// Requests and failures by address, from lines such as `s-01k…-80::100.64.0.5:8080::rq_total::12`.
@@ -64,13 +72,22 @@ pub async fn keep_telling(n: Arc<Node>) {
                 of_group(copy, &me.sandbox(copy).group(), r)
             };
             let (disk_free, disk_size) = sys::disk(&me.s.data);
+            let (mut known, mut missing) = (vec![], vec![]);
+            for c in &copies {
+                match one(c) {
+                    Ok(u) => known.push(u),
+                    Err(why) => missing.push((c.0.clone(), why)),
+                }
+            }
             Pulse {
                 memory_free: sys::meminfo("MemAvailable"),
                 disk_free,
                 disk_size,
                 clock: kermanich_hold::logs::now_ms(),
                 cpu_usec: machine_cpu(),
-                copies: copies.iter().filter_map(one).collect(),
+                copies: known,
+                missing,
+                saw: me.neighbours.saw(),
             }
         });
         n.out.send(FromNode::Pulse(pulse.await));
@@ -97,10 +114,12 @@ mod tests {
         put("memory.stat", "anon 1\nfile 5\ninactive_file 100\n");
         put("memory.current", "4196\n");
         let id = Id::fresh();
-        assert_eq!(of_group(&id, &d, None), None);
+        assert!(of_group(&id, &d, None).unwrap_err().starts_with("memory.events"));
+        put("cpu.pressure", "some avg10=12.34 avg60=0.00 avg300=0.00 total=5\nfull avg10=1.00\n");
         put("memory.events", "low 0\noom 1\noom_kill 3\n");
         let u = of_group(&id, &d, Some((4, 1))).unwrap();
         assert_eq!((u.cpu_usec, u.memory, u.out_of_memory, u.requests), (500, 4096, 3, Some((4, 1))));
+        assert_eq!((u.cpu_pressure, u.memory_pressure), (Some(1234), None));
         fs::remove_dir_all(d).unwrap();
     }
 }
