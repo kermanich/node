@@ -1,6 +1,6 @@
 # kermanich node
 
-The agent on each Linux machine. It runs containers, connects them over an encrypted network that is closed unless opened, shifts traffic between versions, and looks after disks.
+The agent on each Linux machine. It runs containers, connects them over an encrypted network with rules per program, shifts traffic between versions, and looks after disks.
 
 Part of [kermanich](https://github.com/kermanich), one control plane for a cluster and the cloud around it. **Early work: not ready for production.**
 
