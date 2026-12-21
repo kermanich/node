@@ -248,6 +248,7 @@ impl Core {
             Request::Envelope { copy, node } => {
                 let of_disk = |o: &VolumeOrder| match &o.want {
                     VolumeWant::Exists { key, .. } => key.iter().cloned().collect(),
+                    VolumeWant::Attached { key, .. } => vec![key.clone()],
                     _ => vec![],
                 };
                 let wanted = (w.copies.get(&copy).map(|a| a.secrets.clone()))

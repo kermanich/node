@@ -8,19 +8,22 @@
 //!
 //! Snapshots lie in the same pool and share their blocks with the volume, until one of both changes. They are
 //! no backup. When the pool fills up they go first, because a full pool stops every volume of the machine.
-use crate::{log, settings::Settings, sys};
+use crate::{
+    log,
+    luks::{self, Content},
+    settings::Settings,
+    sys,
+};
 use kermanich_hold::plan::{read_json, write_json};
 use kermanich_model::Id;
 use kermanich_proto::{
     node::{LUKS_BYTES, Pool, SnapshotRule, SnapshotSource, VolumeIs, VolumeOrder, VolumeState, VolumeWant},
     secrets::{Hidden, VersionRef},
 };
-use rustix::mount::MountAttrFlags as M;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs, io,
-    os::fd::{AsRawFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -33,7 +36,6 @@ const POOL: &str = "pool";
 const FULL: u8 = 90;
 const LOOP_BYTES: u64 = 50 << 30;
 const LOOP_GROUP: &str = "kermanich-dev";
-const KEY_BYTES: &str = "64";
 /// A snapshot that a person asked for stays so long when the volume has no rule: 7 days, in seconds.
 const KEPT_BY_HAND: u64 = 7 * 86_400;
 /// From this part of the pool in use, in percent, somebody looks every second, there are no new snapshots, and
@@ -392,6 +394,9 @@ impl<D: Disks> Volumes<D> {
                 }
                 Ok((VolumeIs::Ready, text))
             }
+            VolumeWant::Attached { .. } | VolumeWant::Released => {
+                Err("this is an order for a disk of the cloud".into())
+            }
             VolumeWant::Trashed => {
                 if let Some(c) = &k.held_by {
                     return Err(format!("copy {c} still uses it"));
@@ -509,36 +514,6 @@ impl<D: Disks> Volumes<D> {
     }
 }
 
-/// Is the program for LUKS here? Debian has it in `cryptsetup-bin`.
-pub fn can_encrypt() -> bool {
-    sys::run("cryptsetup", &["--version"]).is_ok()
-}
-/// A key as a file for `cryptsetup` that lies in no folder and never on a disk. It goes with this value.
-struct KeyFile(OwnedFd);
-impl KeyFile {
-    fn new(k: &Hidden) -> Result<KeyFile, String> {
-        let f =
-            rustix::fs::memfd_create("key", rustix::fs::MemfdFlags::CLOEXEC).map_err(|e| e.to_string())?;
-        let mut f = fs::File::from(f);
-        io::Write::write_all(&mut f, k.reveal()).map_err(|e| e.to_string())?;
-        Ok(KeyFile(f.into()))
-    }
-    /// Only root and only while we run. No child inherits it.
-    fn path(&self) -> String {
-        format!("/proc/{}/fd/{}", std::process::id(), self.0.as_raw_fd())
-    }
-}
-fn long_enough(key: &Hidden) -> Result<(), String> {
-    let good = key.reveal().len().to_string() == KEY_BYTES;
-    good.then_some(()).ok_or_else(|| "the key does not have 512 bits".into())
-}
-/// What is directly on a logical volume.
-#[derive(Debug, PartialEq, Eq)]
-enum Content {
-    Luks,
-    FileSystem(String),
-}
-
 /// LVM through its own programs, which hold the locks and write the metadata backups.
 pub struct Lvm {
     group: Option<String>,
@@ -629,142 +604,27 @@ impl Lvm {
             false => sys::run_for(sys::LONG, "resize2fs", &[&self.inner(name)]).map(drop),
         }
     }
-    /// Name under which an encrypted volume is open.
-    fn opened(name: &str) -> String {
-        format!("kermanich-{name}")
-    }
     /// The device with the file system: the open one, or the volume itself.
     fn inner(&self, name: &str) -> String {
-        let open = format!("/dev/mapper/{}", Self::opened(name));
-        if Path::new(&open).exists() { open } else { self.device(name) }
+        luks::open_device(name).unwrap_or_else(|| self.device(name))
     }
     fn unlock(&self, name: &str, key: &Hidden) -> Result<(), String> {
-        let key = KeyFile::new(key)?;
-        let o = Self::opened(name);
-        if !Path::new("/dev/mapper").join(&o).exists() {
-            // Discards tell a reader of the raw disk which blocks are free. Without them, room that a program
-            // gives back would never return to the pool.
-            let args = ["open", "--type", "luks2", "--allow-discards", "--key-file", &key.path()];
-            let dev = self.device(name);
-            sys::run("cryptsetup", &[&args[..], &["--keyfile-size", KEY_BYTES, &dev, &o]].concat())
-                .map_err(|e| format!("its key does not open it: {e}"))?;
-        }
-        Ok(())
-    }
-    fn lock(name: &str) -> Result<(), String> {
-        let o = Self::opened(name);
-        match Path::new("/dev/mapper").join(&o).exists() {
-            true => sys::run("cryptsetup", &["close", &o]).map(drop),
-            false => Ok(()),
-        }
-    }
-    /// The key has 512 random bits, so the slow functions that protect short passwords would only cost time
-    /// and memory: 1000 rounds are the fewest that `cryptsetup` takes.
-    fn format(&self, name: &str, key: &Hidden) -> Result<(), String> {
-        long_enough(key)?;
-        let key = KeyFile::new(key)?;
-        let offset = (LUKS_BYTES / 512).to_string();
-        let label = name.trim_start_matches("part-");
-        sys::run(
-            "cryptsetup",
-            &[
-                "luksFormat",
-                "--batch-mode",
-                "--type",
-                "luks2",
-                "--cipher",
-                "aes-xts-plain64",
-                "--key-size",
-                "512",
-                "--hash",
-                "sha256",
-                "--pbkdf",
-                "pbkdf2",
-                "--pbkdf-force-iterations",
-                "1000",
-                "--sector-size",
-                "4096",
-                "--offset",
-                &offset,
-                "--subsystem",
-                "kermanich",
-                "--label",
-                label,
-                "--key-file",
-                &key.path(),
-                "--keyfile-size",
-                KEY_BYTES,
-                &self.device(name),
-            ],
-        )
-        .map(drop)
-    }
-    /// The key of the volume opens it from now on, and the old one no longer.
-    fn change_key(&self, name: &str, old: &Hidden, new: &Hidden) -> Result<(), String> {
-        long_enough(new)?;
-        let (old, new, dev) = (KeyFile::new(old)?, KeyFile::new(new)?, self.device(name));
-        sys::run(
-            "cryptsetup",
-            &[
-                "luksChangeKey",
-                "--batch-mode",
-                "--pbkdf",
-                "pbkdf2",
-                "--pbkdf-force-iterations",
-                "1000",
-                "--hash",
-                "sha256",
-                "--key-file",
-                &old.path(),
-                "--keyfile-size",
-                KEY_BYTES,
-                "--new-keyfile-size",
-                KEY_BYTES,
-                &dev,
-                &new.path(),
-            ],
-        )
-        .map_err(|e| format!("the key of the snapshot does not open it: {e}"))?;
-        let label = name.trim_start_matches("part-");
-        sys::run("cryptsetup", &["config", "--label", label, "--subsystem", "kermanich", &dev]).map(drop)
+        luks::unlock(&self.device(name), name, key)
     }
     /// Room for a new `name`: what an attempt before left behind goes.
     fn part(&self, name: &str) -> Result<String, String> {
         let part = format!("part-{name}");
         if self.list()?.contains_key(&part) {
-            Self::lock(&part)?;
+            luks::lock(&part)?;
             sys::run("lvremove", &["--yes", &format!("{}/{part}", self.group())])?;
         }
         Ok(part)
     }
-    fn content(&self, name: &str) -> Result<Content, String> {
-        let dev = self.device(name);
-        let t = sys::run("blkid", &["-p", "-o", "value", "-s", "TYPE", &dev]);
-        match t.as_deref().map(str::trim) {
-            Ok("crypto_LUKS") => Ok(Content::Luks),
-            Ok(t) if !t.is_empty() => Ok(Content::FileSystem(t.into())),
-            _ => Err("neither LUKS nor a file system can be seen on it. Nothing was changed on it".into()),
-        }
-    }
-    /// Lets an open one see that the volume below it has grown. One that is closed sees it when it opens.
     fn widen(&self, name: &str, key: Option<&Hidden>) -> Result<(), String> {
-        let o = Self::opened(name);
-        let Some(key) = key.filter(|_| Path::new("/dev/mapper").join(&o).exists()) else { return Ok(()) };
-        let key = KeyFile::new(key)?;
-        let args = ["resize", "--key-file", &key.path(), "--keyfile-size", KEY_BYTES, &o];
-        sys::run("cryptsetup", &args).map(drop)
+        key.map_or(Ok(()), |k| luks::widen(name, k))
     }
     fn at(&self, name: &str) -> PathBuf {
         self.mounts.join(name)
-    }
-}
-/// What `e2fsck -p` found. Writing to a file system with errors that are left makes them worse.
-fn usable(code: Option<i32>) -> Result<(), String> {
-    match code {
-        // 1: there were errors, and they are repaired.
-        Some(0 | 1) => Ok(()),
-        Some(4) => Err("its file system has errors that only a person can repair, with `e2fsck`".into()),
-        c => Err(format!("its file system could not be checked (e2fsck ended with {c:?})")),
     }
 }
 impl Disks for Lvm {
@@ -796,11 +656,11 @@ impl Disks for Lvm {
         let pool = format!("{g}/{POOL}");
         sys::run("lvcreate", &["--yes", "-V", &format!("{bytes}b"), "--thinpool", &pool, "-n", &part])?;
         if let Some(k) = key {
-            self.format(&part, k)?;
+            luks::format(&self.device(&part), name, k)?;
             self.unlock(&part, k)?;
         }
         sys::run_for(sys::LONG, &format!("mkfs.{filesystem}"), &["-q", "-m", "0", &self.inner(&part)])?;
-        Self::lock(&part)?;
+        luks::lock(&part)?;
         self.rename(&part, name)
     }
     fn grow(&self, name: &str, bytes: u64, key: Option<&Hidden>) -> Result<(), String> {
@@ -830,8 +690,8 @@ impl Disks for Lvm {
         let v = format!("{}/{snapshot}", self.group());
         sys::run("lvcreate", &["--yes", "-s", "-k", "n", "-n", &part, &v])?;
         sys::run("lvchange", &["-ay", "-K", &format!("{}/{part}", self.group())])?;
-        match (keys, self.content(&part)?) {
-            (Some((old, new)), Content::Luks) => self.change_key(&part, old, new)?,
+        match (keys, luks::content(&self.device(&part))?) {
+            (Some((old, new)), Content::Luks) => luks::change_key(&self.device(&part), name, old, new)?,
             (None, Content::FileSystem(_)) => {}
             (_, c) => return Err(format!("the snapshot holds {c:?}, and that was not expected")),
         }
@@ -846,7 +706,7 @@ impl Disks for Lvm {
         if sys::mounts_below(&at).map_err(|e| e.to_string())?.is_empty() {
             // `-K`: thin volumes are otherwise left out when the group is switched on.
             sys::run("lvchange", &["-ay", "-K", &format!("{}/{name}", self.group())])?;
-            match (key, self.content(name)?) {
+            match (key, luks::content(&self.device(name))?) {
                 (Some(k), Content::Luks) => {
                     self.unlock(name, k)?;
                     // It grew, and we were killed before the open one was told.
@@ -861,12 +721,7 @@ impl Disks for Lvm {
                 }
             }
             let device = self.inner(name);
-            // Repairs what a power failure left.
-            let (code, out, why) = sys::outcome(sys::LONG, "e2fsck", &["-p", &device])?;
-            usable(code).map_err(|e| format!("{e}: {} {}", out.trim(), why.trim()))?;
-            let o = [("source", device.as_str())];
-            sys::mount_new(filesystem, &at, &o, M::MOUNT_ATTR_NOSUID | M::MOUNT_ATTR_NODEV)
-                .map_err(|e| e.to_string())?;
+            luks::mount(&device, filesystem, &at)?;
             self.fill(name)?;
         }
         Ok(at)
@@ -875,7 +730,7 @@ impl Disks for Lvm {
         let at = self.at(name);
         sys::unmount_below(&at).map_err(|e| e.to_string())?;
         let _ = fs::remove_dir(&at);
-        Self::lock(name)?;
+        luks::lock(name)?;
         if Path::new(&self.device(name)).exists() {
             sys::run("lvchange", &["-an", &format!("{}/{name}", self.group())])?;
         }
@@ -903,6 +758,7 @@ fn read_pool(lvs: &str, promise: f64) -> Option<Pool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::luks::usable;
 
     #[derive(Default)]
     struct Fake {

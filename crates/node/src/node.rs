@@ -19,6 +19,7 @@ use crate::{
     sys,
     traffic::{Front, Local, Names, Traffic},
     tunnel::Tunnel,
+    ebs::{Cloud, Nvme},
     volumes::{Disks, Keys, Lvm, Volumes},
 };
 use kermanich_hold::{
@@ -82,6 +83,8 @@ pub struct Node {
     pub secrets: Arc<Secrets>,
     pub identity: Identity,
     pub volumes: Arc<Volumes<Lvm>>,
+    /// Disks of the cloud. A volume is either here or there.
+    pub cloud: Arc<Cloud<Nvme>>,
     pub traffic: Arc<Mutex<Traffic>>,
     pub front: Arc<Mutex<Front>>,
     /// As last seen. `None` also while nobody has ordered a volume, because the first look makes the pool.
@@ -128,6 +131,11 @@ impl Node {
         Ok(Arc::new(Node {
             images: Images::new(s.data.join("images"), &s.plain_http)?,
             identity: Identity::default(),
+            cloud: Arc::new(Cloud::new(
+                s.data.join("cloud-volumes"),
+                Nvme { mounts: s.run.join("volumes") },
+                Box::new(Shelf { dir: s.data.join("volume-keys"), secrets: secrets.clone() }),
+            )?),
             volumes: Arc::new(Volumes::new(
                 s.data.join("volumes"),
                 Lvm::new(&s),
@@ -442,9 +450,16 @@ impl Node {
             let all: Vec<VersionRef> = [Some(k), of_source].into_iter().flatten().cloned().collect();
             self.volume_keys(&o.volume, &all).await;
         }
-        let v = self.volumes.clone();
-        let s = sys::blocking(move || v.order(o)).await;
-        if s.state == VolumeIs::Destroyed {
+        if let VolumeWant::Attached { key, .. } = &o.want {
+            self.volume_keys(&o.volume, std::slice::from_ref(key)).await;
+        }
+        let (v, c) = (self.volumes.clone(), self.cloud.clone());
+        let s = sys::blocking(move || match &o.want {
+            VolumeWant::Attached { .. } | VolumeWant::Released => c.order(o),
+            _ => v.order(o),
+        })
+        .await;
+        if matches!(s.state, VolumeIs::Destroyed | VolumeIs::Released) {
             let _ = fs::remove_file(self.s.data.join("volume-keys").join(s.volume.as_str()));
         }
         self.volume_state(s);
@@ -468,6 +483,23 @@ impl Node {
             self.volume_keys(&id, &self.volumes.needs(&id)).await;
             let v = self.volumes.clone();
             let s = sys::blocking(move || v.state(&id)).await;
+            if last.as_ref() != Some(&s) {
+                self.volume_state(s);
+                self.wake_all();
+            }
+        }
+        let c = self.cloud.clone();
+        for id in sys::blocking(move || c.all()).await {
+            let last = self.out.volumes.lock().unwrap().get(&id).cloned();
+            if !all && last.as_ref().is_some_and(|s| s.state != VolumeIs::Failed) {
+                continue;
+            }
+            self.volume_keys(&id, &self.cloud.needs(&id)).await;
+            let c = self.cloud.clone();
+            let s = sys::blocking(move || c.state(&id)).await;
+            if s.state == VolumeIs::Released {
+                let _ = fs::remove_file(self.s.data.join("volume-keys").join(s.volume.as_str()));
+            }
             if last.as_ref() != Some(&s) {
                 self.volume_state(s);
                 self.wake_all();
@@ -565,7 +597,11 @@ impl Node {
         };
         let mut mounts = BTreeMap::new();
         for v in a.volumes.iter().map(|m| &m.volume).collect::<BTreeSet<_>>() {
-            mounts.insert(v.to_string(), self.volumes.attach(v, &a.copy)?);
+            let at = match self.cloud.has(v) {
+                true => self.cloud.attach(v, &a.copy)?,
+                false => self.volumes.attach(v, &a.copy)?,
+            };
+            mounts.insert(v.to_string(), at);
         }
         let extra = if edge::is_proxy(&a.copy) { self.edge.folders() } else { vec![] };
         bx.packet_size = self.traffic.lock().unwrap().network().packet_size;
@@ -764,7 +800,8 @@ impl Host for Node {
     async fn take_apart(&self, copy: &Id, slot: Option<u8>, all: bool) -> Result<(), String> {
         tokio::task::block_in_place(|| {
             self.sandbox(copy).take_apart(slot.map(Slot), all).map_err(|e| e.to_string())?;
-            self.volumes.detach(copy)
+            self.volumes.detach(copy)?;
+            self.cloud.detach(copy)
         })
     }
     async fn forget(&self, s: &CopyState, slot: Option<u8>) {

@@ -70,6 +70,7 @@ Every new volume is encrypted: LVM below, LUKS2 on the logical volume, `ext4` in
 | ceph-csi `a58ba323`: `internal/util/cryptsetup/cryptsetup.go`, from line 562, and `internal/util/crypto.go` | LUKS2 through `cryptsetup`, 16 MiB for the header, `resize` with the key | the key goes through memory and not through a file in `/tmp`; the offset is written down in the header; a random key needs no slow key function, so 1000 rounds of PBKDF2 instead of Argon2, which would take memory at every start |
 | same, `internal/util/crypto.go` | look with `blkid` what is on the device before anything is formatted | only a volume under construction (`part-…`) is ever formatted, never one that has its name |
 
+
 ## 3. Snapshots
 
 ```yaml
@@ -153,3 +154,5 @@ The options are `vers=4.1,proto=tcp,hard,sec=sys,timeo=600,retrans=2,nosuid,node
 | same: `staging/src/k8s.io/mount-utils/mount_helper_common.go` | unmounting with a limit | it runs `umount -f` after the limit, which throws away what was not sent yet. We take the mount out of sight (`MNT_DETACH`), and the kernel sends the rest |
 | csi-driver-nfs `996f0e39`: `pkg/nfs/nodeserver.go` | a limit for mounting | it can change owner and mode of the folder after mounting. We change nothing on the server |
 | Linux: `Documentation/filesystems/nfs/client-identifier.rst` | a name of its own for each client | – |
+
+

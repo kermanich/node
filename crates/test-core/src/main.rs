@@ -1,5 +1,6 @@
 //! `node-test-core <scenario>`: plays the core and the courier against the real agent on this
 //! machine, as root. A scenario that does not hold ends with a panic and a non-zero code.
+mod cloud;
 mod core;
 mod hard;
 mod host;
@@ -59,6 +60,7 @@ async fn main() {
         "jobs" => simple::jobs(&c).await,
         "volumes" => simple::volumes(&c).await,
         "encrypted" => simple::encrypted(&c).await,
+        "cloud-disk" => cloud::disk(&c).await,
         "secrets" => simple::secrets(&c).await,
         "edge" => simple::edge(&c).await,
         "sessions" => simple::sessions(&c).await,

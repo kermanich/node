@@ -153,8 +153,8 @@ pub fn hello(s: &Settings, key: &SecretKey) -> Hello {
         key: Some(key.public()),
         features: crate::bundle::ABLE
             .into_iter()
-            .chain([SNAPSHOTS])
-            .chain(crate::volumes::can_encrypt().then_some(ENCRYPTS))
+            .chain([SNAPSHOTS, EBS])
+            .chain(crate::luks::can_encrypt().then_some(ENCRYPTS))
             .map(String::from)
             .collect(),
         tunnel_key: tunnel::public_key(&s.data).unwrap_or_else(|e| {
