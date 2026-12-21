@@ -1,15 +1,14 @@
 # kermanich node
 
-The agent that runs containers, networks and disks on each Linux machine. Part of [kermanich](https://github.com/kermanich/design/blob/main/IDEA.md), a planned replacement for Kubernetes and Terraform Enterprise.
+The agent on each Linux machine. It runs containers, connects them over an encrypted network that is closed unless opened, shifts traffic between versions, and looks after disks.
 
-Builds 1, 2 and 4 are here: copies on one or several Linux machines, weighted traffic, one closed network. See [Install](#install). What each build leaves out is in [`CUT1.md`](CUT1.md), [`CUT2.md`](CUT2.md) and [`CUT4.md`](CUT4.md). The specs say what each 8-hour build will produce. Numbers count builds of the whole system, so some are missing here.
+Part of [kermanich](https://github.com/kermanich), one control plane for a cluster and the cloud around it. **Early work: not ready for production.**
 
-- [`spec1.md`](spec1.md): build 1
-- [`spec2.md`](spec2.md): build 2
-- [`spec4.md`](spec4.md): build 4
-- [`spec5.md`](spec5.md): build 5
+Programs keep running when the agent or the control plane is away. What each step leaves out is in [`CUT1.md`](CUT1.md), [`CUT2.md`](CUT2.md) and [`CUT4.md`](CUT4.md).
 
 ## Install
+
+The [`sdk`](https://github.com/kermanich/sdk) repository has to be checked out next to this one.
 
 Linux 6.12 or newer, x86-64 or ARM64, tested on Debian 13.
 
@@ -50,4 +49,11 @@ The new machine has to reach 14610/tcp of the core and 14600/udp of every other 
 
 Several machines: `tests/many.sh` prepares each of them, then `OTHERS=<addresses> node-test-core many-talk` (or `many-closed`, `many-moves`) runs on the first. The random choices come from `SEED`, which is printed.
 
-Licence: Apache-2.0.
+
+## Specs
+
+[`spec1.md`](spec1.md) the thin whole · [`spec2.md`](spec2.md) traffic · [`spec4.md`](spec4.md) many machines · [`spec5.md`](spec5.md) services without a cloud
+
+## Licence
+
+Apache-2.0, see [`LICENSE`](LICENSE).
