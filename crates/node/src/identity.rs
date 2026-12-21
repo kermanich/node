@@ -12,7 +12,7 @@
 use crate::{log, node::Node, sys};
 use kermanich_model::Id;
 use kermanich_proto::{
-    node::{Assignment, TokenFile},
+    node::{Assignment, Late, TokenFile},
     secrets::{Certificate, Hidden, Reply, Request, Token},
     wire,
 };
@@ -49,10 +49,11 @@ pub struct Papers {
 #[derive(Default)]
 pub struct Identity {
     ready: Mutex<BTreeMap<Id, Papers>>,
-    /// Of copies whose last renewal failed: what was said, so that it is not said each time.
-    failed: Mutex<BTreeMap<Id, String>>,
-    /// The same for tokens, with the time of the next attempt.
-    tokens: Mutex<BTreeMap<(Id, String), (String, u64)>>,
+    /// Of copies whose last renewal failed: what was said, so that it is not said each time, and until when the old
+    /// one works.
+    failed: Mutex<BTreeMap<Id, (String, u64)>>,
+    /// The same for tokens, with the time of the next attempt before the last one.
+    tokens: Mutex<BTreeMap<(Id, String), (String, u64, u64)>>,
 }
 
 fn now() -> u64 {
@@ -246,9 +247,9 @@ impl Identity {
                 }
             }
             Err(e) => {
-                let left =
-                    lives.iter().flatten().map(|l| l.1).min().unwrap_or(0).saturating_sub(now()) / 60_000;
-                let old = self.tokens.lock().unwrap().insert(key, (e.clone(), now() + AGAIN));
+                let until = lives.iter().flatten().map(|l| l.1).min().unwrap_or(0);
+                let left = until.saturating_sub(now()) / 60_000;
+                let old = self.tokens.lock().unwrap().insert(key, (e.clone(), now() + AGAIN, until));
                 if old.is_none_or(|o| o.0 != e) {
                     log!(
                         "ALERT copy {}: no new token {} ({e}). The old one works for {left} more minutes",
@@ -258,6 +259,22 @@ impl Identity {
                 }
             }
         }
+    }
+    /// What is due and could not be renewed, for the core.
+    pub fn late(&self) -> Vec<Late> {
+        let failed = self.failed.lock().unwrap();
+        let mut out: Vec<Late> = failed
+            .iter()
+            .map(|(copy, f)| Late { copy: copy.clone(), what: "certificate".into(), until: f.1 })
+            .collect();
+        let tokens = self.tokens.lock().unwrap();
+        let one = |((copy, file), f): (&(Id, String), &(String, u64, u64))| Late {
+            copy: copy.clone(),
+            what: file.clone(),
+            until: f.2,
+        };
+        out.extend(tokens.iter().map(one));
+        out
     }
     /// Nothing is ever stopped because of a certificate. The old one stays until there is a new one.
     async fn renew(&self, n: &Node, a: &Assignment) {
@@ -284,8 +301,8 @@ impl Identity {
             Err(e) => {
                 let until = known.iter().flatten().map(|l| l.1).min().unwrap_or(0);
                 let left = until.saturating_sub(now()) / 60_000;
-                let old = self.failed.lock().unwrap().insert(a.copy.clone(), e.clone());
-                if old.as_ref() != Some(&e) {
+                let old = self.failed.lock().unwrap().insert(a.copy.clone(), (e.clone(), until));
+                if old.is_none_or(|o| o.0 != e) {
                     log!(
                         "ALERT copy {}: no new certificate ({e}). The old one works for {left} more minutes",
                         a.copy
@@ -310,7 +327,9 @@ pub async fn keep_renewing(n: Arc<Node>) {
                 n.identity.renew_token(&n, a, t).await;
             }
         }
-        n.identity.tokens.lock().unwrap().retain(|(copy, _), _| all.iter().any(|a| a.copy == *copy));
+        let here = |copy: &Id| all.iter().any(|a| a.copy == *copy);
+        n.identity.tokens.lock().unwrap().retain(|(copy, _), _| here(copy));
+        n.identity.failed.lock().unwrap().retain(|copy, _| here(copy));
     }
 }
 
@@ -380,6 +399,7 @@ mod tests {
         let sets: Vec<Issued> = (1..=4).map(|n| issued(u64::MAX - n)).collect();
         sets[0].write(&dir, me).unwrap();
         let end = std::sync::atomic::AtomicBool::new(false);
+        let (saw, mut last) = (std::sync::atomic::AtomicUsize::new(0), 0);
         let seen = std::thread::scope(|s| {
             let reader = s.spawn(|| {
                 let mut seen = std::collections::BTreeSet::new();
@@ -393,17 +413,28 @@ mod tests {
                     let cert = Certificate { ca: chain.clone(), chain, from: 0, until: u64::MAX };
                     assert_eq!(check(&cert, &key), Ok(()));
                     seen.insert(cert.chain);
+                    saw.store(seen.len(), std::sync::atomic::Ordering::Relaxed);
                 }
                 seen.len()
             });
-            for n in 0..400 {
-                sets[n % 4].write(&dir, me).unwrap();
+            // On a busy machine the reader gets its first turn late, so this goes on until it saw a change.
+            let start = std::time::Instant::now();
+            for n in 0.. {
+                let enough = n >= 400 && saw.load(std::sync::atomic::Ordering::Relaxed) > 1;
+                if enough || start.elapsed() > Duration::from_secs(20) {
+                    break;
+                }
+                last = u64::MAX - 10 - n;
+                // Each with an end of its own, as real ones: the folder is named after it and never used again.
+                let mut one = sets[n as usize % 4].clone();
+                one.cert.until = last;
+                one.write(&dir, me).unwrap();
             }
             end.store(true, std::sync::atomic::Ordering::Relaxed);
             reader.join().unwrap()
         });
         assert!(seen > 1, "the reader saw changes");
-        assert_eq!(life(&dir), Some((0, u64::MAX - 4)));
+        assert_eq!(life(&dir), Some((0, last)));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 5, "old sets are removed");
         fs::remove_dir_all(dir).unwrap();
     }

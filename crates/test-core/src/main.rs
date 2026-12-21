@@ -58,6 +58,7 @@ async fn main() {
         "failures" => simple::failures(&c).await,
         "jobs" => simple::jobs(&c).await,
         "volumes" => simple::volumes(&c).await,
+        "encrypted" => simple::encrypted(&c).await,
         "secrets" => simple::secrets(&c).await,
         "edge" => simple::edge(&c).await,
         "sessions" => simple::sessions(&c).await,

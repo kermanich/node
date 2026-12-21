@@ -52,6 +52,7 @@ pub fn assignment(name: &str, containers: Vec<Container>) -> Assignment {
         restart: Restart::Always,
         containers,
         volumes: vec![],
+        shared: vec![],
         secrets: vec![],
         search_domain: "shop.laptop.internal".into(),
         grace_seconds: 5,

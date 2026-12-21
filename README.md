@@ -13,7 +13,7 @@ The [`sdk`](https://github.com/kermanich/sdk) repository has to be checked out n
 Linux 6.12 or newer, x86-64 or ARM64, tested on Debian 13.
 
 ```sh
-apt install crun nftables conntrack iproute2 lvm2 thin-provisioning-tools e2fsprogs wireguard-tools
+apt install crun cryptsetup-bin nftables conntrack iproute2 lvm2 thin-provisioning-tools e2fsprogs wireguard-tools
 cargo build --release
 tests/install.sh target/release     # as root: programs, systemd unit, example settings
 ```

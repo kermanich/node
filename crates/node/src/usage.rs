@@ -89,6 +89,7 @@ pub async fn keep_telling(n: Arc<Node>) {
                 copies: known,
                 missing,
                 saw: me.neighbours.saw(),
+                late: me.identity.late(),
             }
         });
         n.out.send(FromNode::Pulse(pulse.await));

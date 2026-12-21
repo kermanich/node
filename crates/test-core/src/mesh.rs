@@ -166,6 +166,7 @@ pub async fn edge_numbers(c: &Arc<Core>) {
         hosts: vec!["shop.example.test".into()],
         http: HttpMode::Serve,
         rules: vec![rule("/", 80), rule("/t.Shop/", 81)],
+        certificates: vec![],
     };
     c.edge(Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![host], tracing: None });
     c.until("the edge is in force", 200, |s| (s.applied.1 == 1).then_some(())).await;

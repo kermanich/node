@@ -424,7 +424,13 @@ pub async fn rolling(c: &Arc<Core>) {
             revision: 1,
             http_port: 80,
             https_port: 443,
-            hosts: vec![EdgeHost { route: "Route/shop".into(), hosts, http: HttpMode::Serve, rules }],
+            hosts: vec![EdgeHost {
+                route: "Route/shop".into(),
+                hosts,
+                http: HttpMode::Serve,
+                rules,
+                certificates: vec![],
+            }],
             tracing: None,
         }
     };
@@ -608,7 +614,15 @@ const NOTE: &str = "/var/lib/kermanich-node-test.json";
 
 pub async fn before_reboot(c: &Arc<Core>) {
     let v = Id::fresh();
-    let first = VolumeWant::Exists { bytes: 64 << 20, filesystem: "ext4".into(), first: true };
+    let first = VolumeWant::Exists {
+        bytes: 64 << 20,
+        filesystem: "ext4".into(),
+        first: true,
+        key: None,
+        snapshots: None,
+        take: 0,
+        from: None,
+    };
     c.volume(VolumeOrder { volume: v.clone(), revision: 1, want: first });
     let what = VersionRef { namespace: Id::fresh(), secret: Id::fresh(), version: 1 };
     c.secret(&what, &[("word", "opened-after-reboot")]);
@@ -642,7 +656,8 @@ pub async fn before_reboot(c: &Arc<Core>) {
     c.services(services(1, vec![service(&id, "survivor", 10, 80, &[&s])]));
     let rules = vec![EdgeRule { path: "/".into(), service: id, port: 80, timeout_ms: 5000 }];
     let hosts = vec!["shop.example.test".into()];
-    let host = EdgeHost { route: "Route/shop".into(), hosts, http: HttpMode::Redirect, rules };
+    let host =
+        EdgeHost { route: "Route/shop".into(), hosts, http: HttpMode::Redirect, rules, certificates: vec![] };
     c.edge(Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![host], tracing: None });
     c.until("the edge is in force", 200, |s| (s.applied == (1, 1)).then_some(())).await;
     write_json(Path::new(NOTE), &Before { copy: a.copy, job: job.copy, address: s.address.unwrap() }, 0o600)

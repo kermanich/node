@@ -297,6 +297,7 @@ impl EdgeProxy {
             }
         }
         self.needed.store(true, Ordering::Relaxed);
+        crate::public::gather(&self.keep, &new, &n.secrets).await;
         {
             // The first files, so that it can start.
             let mut st = self.one.lock().await;
@@ -506,6 +507,10 @@ impl EdgeProxy {
     /// True when a configuration is in force now that was not before.
     pub async fn look_after(&self, n: &Arc<Node>) -> bool {
         let new = self.again(n).await;
+        let accepted = self.one.lock().await.accepted.clone();
+        if let Some(e) = accepted {
+            crate::public::gather(&self.keep, &e, &n.secrets).await;
+        }
         // Certificates that get old are made again, and clusters that rested long enough go.
         if let Err(e) = self.follow(n).await {
             log!("proxy: {e}");
@@ -619,10 +624,25 @@ impl EdgeProxy {
         // Routes from outside.
         let mut certificates = Vec::new();
         for h in &e.hosts {
-            let (name, cert, key) = self.certificate(&h.hosts)?;
-            d.files.insert(format!("{name}.crt"), cert);
-            d.files.insert(format!("{name}.key"), key);
-            certificates.push(name);
+            let (mut chains, mut rest) = (vec![], h.hosts.clone());
+            for c in &h.certificates {
+                // Better one of ours than nobody who answers.
+                if let Some(one) = crate::public::best(&self.keep, c) {
+                    rest.retain(|h| !c.hosts.contains(h));
+                    chains.push((c.hosts.clone(), one));
+                }
+            }
+            if !rest.is_empty() {
+                let one = self.certificate(&rest)?;
+                chains.push((rest, one));
+            }
+            let mut names = vec![];
+            for (hosts, (name, cert, key)) in chains {
+                d.files.insert(format!("{name}.crt"), cert);
+                d.files.insert(format!("{name}.key"), key);
+                names.push((hosts, name));
+            }
+            certificates.push(names);
         }
         for (table, hosts) in tables(e, &ports) {
             let stat = if table == PLAIN { "http" } else { "https" };
@@ -870,6 +890,7 @@ fn assignment(image: &str) -> Assignment {
         restart: Restart::Always,
         containers: vec![main],
         volumes: vec![],
+        shared: vec![],
         secrets: vec![],
         search_domain: "internal".into(),
         grace_seconds: 10,
@@ -927,6 +948,13 @@ fn check(e: &Edge) -> Result<(), String> {
             }
             if !seen.insert(n.to_ascii_lowercase()) {
                 return Err(format!("{}: host `{n}` is already served by another route", h.route));
+            }
+        }
+        // Two chains for one name would make Envoy refuse all of it.
+        let mut named = BTreeSet::new();
+        for n in h.certificates.iter().flat_map(|c| &c.hosts) {
+            if !h.hosts.contains(n) || !named.insert(n) {
+                return Err(format!("{}: the certificate for `{n}` does not fit", h.route));
             }
         }
     }
@@ -1075,7 +1103,8 @@ fn manager(table: &str, https: bool) -> Value {
     });
     mesh::manager(table, true, more)
 }
-fn edge_listeners(e: &Edge, certificates: &[String], node: &str) -> Vec<Value> {
+/// `certificates`: for each route its hosts and the name of the certificate for them.
+fn edge_listeners(e: &Edge, certificates: &[Vec<(Vec<String>, String)>], node: &str) -> Vec<Value> {
     let manager = |table: &str, https: bool| {
         let mut m = manager(table, https);
         if let Some(t) = &e.tracing {
@@ -1087,9 +1116,10 @@ fn edge_listeners(e: &Edge, certificates: &[String], node: &str) -> Vec<Value> {
         .hosts
         .iter()
         .zip(certificates)
-        .map(|(h, c)| {
+        .flat_map(|(h, all)| all.iter().map(move |(hosts, c)| (h, hosts, c)))
+        .map(|(h, hosts, c)| {
             json!({
-                "filter_chain_match": {"server_names": h.hosts},
+                "filter_chain_match": {"server_names": hosts},
                 "transport_socket": {"name": "tls", "typed_config": {
                     "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
                     "common_tls_context": {
@@ -1139,6 +1169,7 @@ mod tests {
             hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
             http: HttpMode::Redirect,
             rules: rules.iter().map(|p| rule(p)).collect(),
+            certificates: vec![],
         }
     }
     fn edge(hosts: Vec<EdgeHost>) -> Edge {

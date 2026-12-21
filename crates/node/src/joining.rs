@@ -151,7 +151,12 @@ pub fn hello(s: &Settings, key: &SecretKey) -> Hello {
         slots: 252,
         address: net::node_address(),
         key: Some(key.public()),
-        features: crate::bundle::ABLE.map(String::from).into(),
+        features: crate::bundle::ABLE
+            .into_iter()
+            .chain([SNAPSHOTS])
+            .chain(crate::volumes::can_encrypt().then_some(ENCRYPTS))
+            .map(String::from)
+            .collect(),
         tunnel_key: tunnel::public_key(&s.data).unwrap_or_else(|e| {
             log!("no tunnel to other nodes: {e}");
             String::new()

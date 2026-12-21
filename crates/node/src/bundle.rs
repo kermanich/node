@@ -39,7 +39,8 @@ const ROOT_USER: [&str; 6] =
 pub const CALLERS: &str = "addresses-of-callers";
 
 /// What this agent can do beyond the first protocol. The core asks for it with `needs`.
-pub const ABLE: [&str; 5] = ["lasting-address", "host-access", "certificates", "registry-logins", "tokens"];
+pub const ABLE: [&str; 6] =
+    ["lasting-address", "host-access", "certificates", "registry-logins", "tokens", "shared-files"];
 
 /// Says no before anything is started.
 pub fn refuse(a: &Assignment) -> Result<(), String> {
@@ -75,7 +76,8 @@ pub fn refuse(a: &Assignment) -> Result<(), String> {
             return Err(format!("`{}` is not a usable container name", c.name));
         }
         let paths = c.files.iter().map(|f| &f.path).chain(c.scratch.iter().map(|s| &s.path));
-        for p in paths.chain(a.volumes.iter().map(|v| &v.path)) {
+        let mounts = a.volumes.iter().map(|v| &v.path).chain(a.shared.iter().map(|s| &s.path));
+        for p in paths.chain(mounts) {
             if !p.starts_with('/') || Path::new(p).components().any(|c| c.as_os_str() == "..") {
                 return Err(format!("`{p}` is not a full path"));
             }
@@ -380,6 +382,7 @@ pub mod tests {
             restart: Restart::Always,
             containers,
             volumes: vec![],
+            shared: vec![],
             secrets: vec![],
             search_domain: "shop.laptop.internal".into(),
             grace_seconds: 5,

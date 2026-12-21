@@ -2,8 +2,8 @@
 # Installs the agent on this machine, as root: install.sh <folder with the built programs>
 set -euo pipefail
 here=$(dirname "$(readlink -f "$0")")
-for p in crun nft conntrack ip lvcreate thin_check mkfs.ext4; do
-    command -v "$p" >/dev/null || { echo "$p is missing: apt install crun nftables conntrack iproute2 lvm2 thin-provisioning-tools e2fsprogs"; exit 1; }
+for p in crun cryptsetup nft conntrack ip lvcreate thin_check mkfs.ext4; do
+    command -v "$p" >/dev/null || { echo "$p is missing: apt install crun cryptsetup-bin nftables conntrack iproute2 lvm2 thin-provisioning-tools e2fsprogs"; exit 1; }
 done
 systemctl stop kermanich-node 2>/dev/null || true
 install -m 0755 "$1"/kermanich-node "$1"/kermanich-hold /usr/local/bin/

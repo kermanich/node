@@ -16,12 +16,14 @@ mod neighbours;
 mod net;
 mod node;
 mod numbers;
+mod public;
 mod reserve;
 mod sandbox;
 mod seccomp;
 mod secrets;
 mod sessions;
 mod settings;
+mod shared;
 mod space;
 mod sys;
 mod traffic;
@@ -38,6 +40,9 @@ fn main() {
         [] => agent(),
         ["unpack", target, digest] => unpack::process(Path::new(target), digest).map_err(|e| e.to_string()),
         ["namespaces"] => sys::namespaces_process().map_err(|e| e.to_string()),
+        ["mount-shared", ref more @ ..] => shared::mount_process(more),
+        ["flush-shared", at] => shared::flush_process(Path::new(at)),
+        ["leave-shared", at] => shared::leave_process(Path::new(at)),
         ["halt"] => settings::Settings::load().and_then(|s| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
             rt.map_err(|e| e.to_string())?.block_on(halt::halt(&s));

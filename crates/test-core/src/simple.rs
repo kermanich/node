@@ -240,7 +240,15 @@ pub async fn volumes(c: &Arc<Core>) {
     let exists = |revision, bytes, first| VolumeOrder {
         volume: v.clone(),
         revision,
-        want: VolumeWant::Exists { bytes, filesystem: "ext4".into(), first },
+        want: VolumeWant::Exists {
+            bytes,
+            filesystem: "ext4".into(),
+            first,
+            key: None,
+            snapshots: None,
+            take: 0,
+            from: None,
+        },
     };
     let is = async |state: VolumeIs, revision: u64| {
         c.until(&format!("volume {state:?}"), 60, |s| {
@@ -322,13 +330,107 @@ pub async fn volumes(c: &Arc<Core>) {
     // Destroyed for good.
     let w = Id::fresh();
     let order = |revision, want| VolumeOrder { volume: w.clone(), revision, want };
-    c.volume(order(1, VolumeWant::Exists { bytes: 32 << 20, filesystem: "ext4".into(), first: true }));
+    c.volume(order(
+        1,
+        VolumeWant::Exists {
+            bytes: 32 << 20,
+            filesystem: "ext4".into(),
+            first: true,
+            key: None,
+            snapshots: None,
+            take: 0,
+            from: None,
+        },
+    ));
     c.until("second volume", 30, |s| s.volumes.get(&w).filter(|x| x.state == VolumeIs::Ready).map(|_| ()))
         .await;
     c.volume(order(2, VolumeWant::Destroyed));
     c.until("destroyed", 30, |s| s.volumes.get(&w).filter(|x| x.state == VolumeIs::Destroyed).map(|_| ()))
         .await;
     assert!(!sh("lvs").contains(w.as_str()));
+}
+
+/// Encrypted, waits for its key, and is left alone when something is wrong with it.
+pub async fn encrypted(c: &Arc<Core>) {
+    let v = Id::fresh();
+    let what = VersionRef { namespace: Id::fresh(), secret: v.clone(), version: 1 };
+    let order = |revision, bytes| {
+        let key = Some(what.clone());
+        let want = VolumeWant::Exists {
+            bytes,
+            filesystem: "ext4".into(),
+            first: true,
+            key,
+            snapshots: None,
+            take: 0,
+            from: None,
+        };
+        VolumeOrder { volume: v.clone(), revision, want }
+    };
+    let is = async |state: VolumeIs, revision: u64| {
+        c.until(&format!("volume {state:?}"), 60, |s| {
+            s.volumes.get(&v).filter(|x| x.state == state && x.revision == revision).cloned()
+        })
+        .await
+    };
+    c.volume(order(1, 64 << 20));
+    let s = is(VolumeIs::Failed, 1).await;
+    assert!(s.text.contains("its key is not on this machine"), "{}", s.text);
+    assert!(!sh("lvs").contains(v.as_str()), "nothing is made without the key");
+    // The values of this courier are text, so the key is as well.
+    let key = sh("head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \\n'");
+    c.secret(&what, &[("key", &key)]);
+    assert_eq!(is(VolumeIs::Ready, 1).await.encrypted, Some(true));
+    let dev = format!("/dev/$(vgs --noheadings -o vg_name | tr -d ' ' | grep kerm)/vol-{v}");
+    assert_eq!(sh(&format!("blkid -p -o value -s TYPE {dev}")), "crypto_LUKS");
+    let header = sh(&format!("cryptsetup luksDump {dev}"));
+    assert!(header.contains(&format!("vol-{v}")) && header.contains("offset: 16777216"), "{header}");
+    let with_volume = |name: &str| {
+        let mut a = web(name, "x");
+        let m = Mount { volume: v.clone(), container: "main".into(), path: "/data".into(), read_only: false };
+        a.volumes = vec![m];
+        a
+    };
+    let a = with_volume("first");
+    c.assign(&a);
+    c.ready(&a.copy).await;
+    let (_, code) = c.exec(&a.copy, &["sh", "-c", "echo kept > /data/f; sync"], None, false).await;
+    assert_eq!(code, Some(0));
+    c.volume(order(2, 128 << 20));
+    is(VolumeIs::Ready, 2).await;
+    let (out, _) = c.exec(&a.copy, &["df", "-Pm", "/data"], None, false).await;
+    let size: u64 = out.lines().last().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert!((101..=128).contains(&size), "{out}");
+    assert!(!sh("ps axww -o args; journalctl -u kermanich-node --no-pager").contains(&key));
+    c.stop(&a.copy);
+    c.gone(&a.copy).await;
+    assert_eq!(sh(&format!("ls /dev/mapper | grep -c kermanich-vol-{v} || true")), "0", "closed again");
+
+    // The header is damaged: nobody makes a new one.
+    let zero = "dd if=/dev/zero bs=1M count=16 conv=fsync status=none";
+    sh(&format!("lvchange -ay -K {dev} && dd if={dev} of=/root/header bs=1M count=16 status=none"));
+    sh(&format!("{zero} of={dev}"));
+    let b = with_volume("second");
+    c.assign(&b);
+    c.until("it says what is wrong", 60, |s| {
+        s.copies
+            .get(&b.copy)
+            .filter(|c| c.reason == "VolumeProblem")
+            .filter(|c| c.text.contains("neither LUKS"))
+            .map(|_| ())
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    let empty = sh(&format!("dd if={dev} bs=1M count=16 status=none | tr -d '\\0' | wc -c"));
+    assert_eq!(empty, "0", "nothing was written");
+    sh(&format!("dd if=/root/header of={dev} bs=1M conv=fsync status=none"));
+    c.ready(&b.copy).await;
+    assert_eq!(c.exec(&b.copy, &["cat", "/data/f"], None, false).await.0, "kept\n");
+    c.stop(&b.copy);
+    c.gone(&b.copy).await;
+    c.volume(VolumeOrder { volume: v.clone(), revision: 3, want: VolumeWant::Destroyed });
+    is(VolumeIs::Destroyed, 3).await;
+    assert!(!std::path::Path::new("/var/lib/kermanich-node/volume-keys").join(v.as_str()).exists());
 }
 
 pub async fn secrets(c: &Arc<Core>) {
@@ -402,6 +504,7 @@ pub async fn edge(c: &Arc<Core>) {
         hosts: vec![name.into()],
         http,
         rules,
+        certificates: vec![],
     };
     let config = |revision, hosts| Edge { revision, http_port: 80, https_port: 443, hosts, tracing: None };
     let good = vec![

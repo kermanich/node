@@ -19,7 +19,7 @@ use crate::{
     sys,
     traffic::{Front, Local, Names, Traffic},
     tunnel::Tunnel,
-    volumes::{Disks, Lvm, Volumes},
+    volumes::{Disks, Keys, Lvm, Volumes},
 };
 use kermanich_hold::{
     logs,
@@ -29,7 +29,7 @@ use kermanich_hold::{
 use kermanich_model::Id;
 use kermanich_proto::{
     node::*,
-    secrets::{Opened, Sealed, VersionRef},
+    secrets::{Hidden, Opened, Sealed, VersionRef},
     wire,
 };
 use std::{
@@ -79,7 +79,7 @@ struct Slots {
 pub struct Node {
     pub s: Settings,
     pub images: Images,
-    pub secrets: Secrets,
+    pub secrets: Arc<Secrets>,
     pub identity: Identity,
     pub volumes: Arc<Volumes<Lvm>>,
     pub traffic: Arc<Mutex<Traffic>>,
@@ -112,7 +112,7 @@ impl Node {
         // Programs of copies have to pass through it to their volumes, and nobody has to look inside.
         dir(s.data.clone(), 0o711)?;
         fs::set_permissions(&s.data, std::os::unix::fs::PermissionsExt::from_mode(0o711))?;
-        for d in ["copies", "gone", "images", "volumes", "edge"] {
+        for d in ["copies", "gone", "images", "volumes", "volume-keys", "edge"] {
             dir(s.data.join(d), 0o700)?;
         }
         dir(s.run.clone(), 0o711)?;
@@ -123,12 +123,17 @@ impl Node {
         let front = traffic.front.clone();
         let traffic = Arc::new(Mutex::new(traffic));
         let courier = s.courier();
+        let secrets = Arc::new(Secrets::new(&s.data.join("node.key"), courier, &s.installation, &s.node));
         let freed = read_json(&s.data.join("slots")).unwrap_or_default().unwrap_or_default();
         Ok(Arc::new(Node {
             images: Images::new(s.data.join("images"), &s.plain_http)?,
             identity: Identity::default(),
-            secrets: Secrets::new(&s.data.join("node.key"), courier, &s.installation, &s.node),
-            volumes: Arc::new(Volumes::new(s.data.join("volumes"), Lvm::new(&s))?),
+            volumes: Arc::new(Volumes::new(
+                s.data.join("volumes"),
+                Lvm::new(&s),
+                Box::new(Shelf { dir: s.data.join("volume-keys"), secrets: secrets.clone() }),
+            )?),
+            secrets,
             pool: Mutex::default(),
             changes: Changes::new(traffic.clone()),
             traffic,
@@ -406,9 +411,42 @@ impl Node {
             self.assign(a).await;
         }
     }
+    /// Brings the keys of a volume to this machine, once. Later it opens without the core.
+    async fn volume_keys(&self, id: &Id, wanted: &[VersionRef]) {
+        let shelf = Shelf { dir: self.s.data.join("volume-keys"), secrets: self.secrets.clone() };
+        // Once a volume was made from a snapshot, the key of that snapshot has no business here any more.
+        if wanted.is_empty()
+            || shelf.holds(id) == wanted.len() && wanted.iter().all(|w| shelf.key(id, w).is_ok())
+        {
+            return;
+        }
+        let r = async {
+            let sealed = self.secrets.fetch(id).await?;
+            let b = wire::encode(&sealed).map_err(|e| e.to_string())?;
+            // What opens now replaces nothing that opened before: the old one lacked something.
+            let o = self.secrets.open(id, &sealed)?;
+            if let Some(w) = wanted.iter().find(|w| find(&o, w, "key").is_none()) {
+                return Err(format!("the courier sent no key for {}", w.secret));
+            }
+            write_file(&shelf.dir.join(id.as_str()), &b, 0o600).map_err(|e| e.to_string())
+        };
+        if let Err(e) = r.await
+            && !wanted.iter().all(|w| shelf.key(id, w).is_ok())
+        {
+            log!("volume {id}: its key does not come: {e}");
+        }
+    }
     pub async fn volume(self: &Arc<Self>, o: VolumeOrder) {
+        if let VolumeWant::Exists { key: Some(k), from, .. } = &o.want {
+            let of_source = from.as_ref().and_then(|f| f.key.as_ref());
+            let all: Vec<VersionRef> = [Some(k), of_source].into_iter().flatten().cloned().collect();
+            self.volume_keys(&o.volume, &all).await;
+        }
         let v = self.volumes.clone();
         let s = sys::blocking(move || v.order(o)).await;
+        if s.state == VolumeIs::Destroyed {
+            let _ = fs::remove_file(self.s.data.join("volume-keys").join(s.volume.as_str()));
+        }
         self.volume_state(s);
         self.wake_all();
     }
@@ -427,12 +465,28 @@ impl Node {
             if !all && last.as_ref().is_some_and(|s| s.state != VolumeIs::Failed) {
                 continue;
             }
+            self.volume_keys(&id, &self.volumes.needs(&id)).await;
             let v = self.volumes.clone();
             let s = sys::blocking(move || v.state(&id)).await;
             if last.as_ref() != Some(&s) {
                 self.volume_state(s);
                 self.wake_all();
             }
+        }
+    }
+
+    async fn look_at_snapshots(self: &Arc<Self>, there_is_a_pool: bool) {
+        let v = self.volumes.clone();
+        let round = move || {
+            let changed = v.round(kermanich_hold::logs::now_ms() / 1000)?;
+            Ok::<_, String>(changed.iter().map(|id| v.state(id)).collect::<Vec<_>>())
+        };
+        if !there_is_a_pool {
+            return;
+        }
+        match sys::blocking(round).await {
+            Ok(l) => l.into_iter().for_each(|s| self.volume_state(s)),
+            Err(e) => log!("snapshots: {e}"),
         }
     }
 
@@ -562,6 +616,28 @@ impl Node {
             }
         }
         Ok(o)
+    }
+}
+/// The keys of volumes on this machine: envelopes that only the key of this node opens.
+struct Shelf {
+    dir: PathBuf,
+    secrets: Arc<Secrets>,
+}
+impl Shelf {
+    fn open(&self, volume: &Id) -> Result<Opened, String> {
+        let b = fs::read(self.dir.join(volume.as_str())).map_err(|e| format!("no envelope here: {e}"))?;
+        let sealed: Sealed = wire::decode(&b).map_err(|_| "the stored envelope is damaged")?;
+        self.secrets.open(volume, &sealed)
+    }
+    /// How many keys are in the envelope of this volume.
+    fn holds(&self, volume: &Id) -> usize {
+        self.open(volume).map_or(0, |o| o.values.len())
+    }
+}
+impl Keys for Shelf {
+    fn key(&self, volume: &Id, what: &VersionRef) -> Result<Hidden, String> {
+        let o = self.open(volume)?;
+        find(&o, what, "key").cloned().ok_or_else(|| "the envelope is for another key".into())
     }
 }
 pub use kermanich_proto::node::Held as Held2;
@@ -918,7 +994,13 @@ pub async fn look_at_disks(n: Arc<Node>) {
         full = now;
         *n.pool.lock().unwrap() = pool;
         round += 1;
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        for _ in 0..10 {
+            n.look_at_snapshots(pool.is_some()).await;
+            tokio::time::sleep(Duration::from_secs(if n.volumes.hurry() { 1 } else { 10 })).await;
+            if !n.volumes.hurry() {
+                break;
+            }
+        }
     }
 }
 /// Starts above 80 % and ends at 70 %.

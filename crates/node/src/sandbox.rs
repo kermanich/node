@@ -4,6 +4,7 @@
 //! In memory, `/run/kermanich-node/copies/<id>/` is a `tmpfs` that is never swapped:
 //! `plan`, `hold.sock`, `crun/`, `ns/{user,net}`, `c/<container>/{config.json,files,root}`,
 //! `scratch/<name>`, `volumes/<id>`. On disk, `copies/<id>/` has `scratch`, `upper` and `logs`.
+use crate::shared;
 use crate::space::{self, Space};
 use crate::{
     bundle::{self, Place},
@@ -187,6 +188,12 @@ impl Sandbox {
                 own_if_new(&at, owner).map_err(io)?;
                 binds.push((at, v.path.clone(), v.read_only));
             }
+            for (n, s) in a.shared.iter().enumerate().filter(|(_, s)| s.container == c.name) {
+                let at = self.run.join("shared").join(n.to_string());
+                dir(&at, 0o711).map_err(io)?;
+                shared::mount(s, &at, owner, first > 0).map_err(|e| ("VolumeProblem", e))?;
+                binds.push((at, s.path.clone(), s.read_only));
+            }
             dir(&home.join("files"), 0o711).map_err(io)?;
             for (n, f) in c.files.iter().enumerate() {
                 let at = home.join("files").join(n.to_string());
@@ -245,7 +252,7 @@ impl Sandbox {
         let options = [("size", "128m"), ("mode", "0710"), ("noswap", "")];
         sys::mount_new("tmpfs", &self.run, &options, M::MOUNT_ATTR_NOSUID | M::MOUNT_ATTR_NODEV)?;
         sys::chown(&self.run, 0, first)?;
-        for d in ["c", "scratch", "volumes"] {
+        for d in ["c", "scratch", "volumes", "shared"] {
             dir(&self.run.join(d), 0o711)?;
         }
         dir(&self.run.join("crun"), 0o700)
@@ -379,6 +386,7 @@ impl Sandbox {
         if let Some(s) = slot {
             net::disconnect(s);
         }
+        shared::leave_below(&self.run)?;
         sys::unmount_below(&self.run)?;
         match fs::remove_dir_all(&self.run) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),

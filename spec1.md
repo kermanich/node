@@ -85,8 +85,9 @@ A configuration that Envoy rejects keeps the previous one and is reported on the
 ## 8. Volumes
 
 - LVM thin volumes in a volume group that the administrator names at `setup`. Without one, a warning and a 50 GiB loop file, only for `dev`.
-- `ext4` by default, encrypted with LUKS2. The key is wrapped by the secret service.
+- `ext4`, encrypted with LUKS2. The key comes from the secret service, see [`spec7.md`](spec7.md).
 - One writer: the agent keeps a lock on disk and refuses a second mount until the first copy's control group is empty.
+- Snapshots are thin, taken by the node, and go first when the disk fills up, see [`spec7.md`](spec7.md).
 - Delete means: unmount, rename to `trash-<id>-<date>`, keep for `keepAfterDelete`. Really removing it is a separate order that passed the gate.
 - **A missing volume never becomes a new empty one.** The copy waits, and the core asks a person.
 

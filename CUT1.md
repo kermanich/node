@@ -6,7 +6,6 @@ Compared with [`spec1.md`](spec1.md).
 |---|---|
 | `grpc` checks | the node protocol has no such check. `tcp` or `exec` work |
 | IPv6 | switched off inside copies |
-| LUKS for volumes | volumes are not encrypted |
 | `port-forward` | – |
 | Closed by default | every copy can reach every other one, and the ports that the machine itself opens. Policy comes in build 4 |
 | A limit on what a program logs | four files of 16 MiB for each container, on the disk of the machine and outside of the scratch space |

@@ -246,7 +246,16 @@ impl Core {
                 }
             },
             Request::Envelope { copy, node } => {
-                let a = w.copies.get(&copy).ok_or_else(|| Fault::new("Unknown", "no such copy"))?;
+                let of_disk = |o: &VolumeOrder| match &o.want {
+                    VolumeWant::Exists { key, .. } => key.iter().cloned().collect(),
+                    _ => vec![],
+                };
+                let wanted = (w.copies.get(&copy).map(|a| a.secrets.clone()))
+                    .or_else(|| w.volumes.get(&copy).map(of_disk))
+                    .ok_or_else(|| Fault::new("Unknown", "no such copy"))?;
+                if let Some(v) = wanted.iter().find(|v| !w.secrets.contains_key(v)) {
+                    return Err(Fault::new("NotStored", format!("{} has no value", v.secret)));
+                }
                 let key =
                     w.node_key.as_ref().ok_or_else(|| Fault::new("NoKey", "the node has no key yet"))?;
                 let hide = |v: &VersionRef| {
@@ -254,7 +263,7 @@ impl Core {
                         w.secrets[v].iter().map(|(k, v)| (k.clone(), Hidden::new(v.clone().into_bytes())));
                     (v.clone(), l.collect())
                 };
-                let o = Opened { values: a.secrets.iter().map(hide).collect() };
+                let o = Opened { values: wanted.iter().map(hide).collect() };
                 Ok(Reply::Envelope(seal(key, &(INSTALLATION.into(), copy.clone(), node), &o)))
             }
             Request::Token { copy, audience, .. } => {
