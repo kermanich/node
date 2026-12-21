@@ -13,6 +13,7 @@ use std::{
     os::fd::{AsFd, AsRawFd, OwnedFd},
     path::Path,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 /// One line on standard error. Never called with the value of a secret.
@@ -21,19 +22,77 @@ macro_rules! log {
     ($($t:tt)*) => { eprintln!("{}", format!($($t)*).replace('\n', " | ")) };
 }
 
+/// For programs that only ask or change something small.
+const SOON: Duration = Duration::from_secs(120);
+/// For programs that read or write a whole file system.
+pub const LONG: Duration = Duration::from_secs(2 * 3600);
+
 /// Runs a system program and gives its output, or its error text.
 pub fn run(program: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program)
+    run_for(SOON, program, args)
+}
+pub fn run_for(limit: Duration, program: &str, args: &[&str]) -> Result<String, String> {
+    let (code, out, why) = outcome(limit, program, args)?;
+    if code == Some(0) {
+        return Ok(out);
+    }
+    Err(format!("{program} {}: {}", args.join(" "), why.trim()))
+}
+/// Code, output and error text. `None`: a signal ended it. One that does not end in time is killed, and
+/// nobody waits for it any more, because a program that hangs on a disk cannot even be killed.
+pub fn outcome(
+    limit: Duration,
+    program: &str,
+    args: &[&str],
+) -> Result<(Option<i32>, String, String), String> {
+    let mut child = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("cannot run {program}: {e}"))?;
-    if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    let until = Instant::now() + limit;
+    let (to, said) = std::sync::mpsc::channel();
+    let pipes: [Option<Box<dyn io::Read + Send>>; 2] =
+        [child.stdout.take().map(|p| Box::new(p) as _), child.stderr.take().map(|p| Box::new(p) as _)];
+    for (i, p) in pipes.into_iter().enumerate() {
+        let to = to.clone();
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.map(|mut p| p.read_to_end(&mut b));
+            let _ = to.send((i, String::from_utf8_lossy(&b).into_owned()));
+        });
     }
-    let why = String::from_utf8_lossy(&out.stderr);
-    Err(format!("{program} {}: {}", args.join(" "), why.trim()))
+    let mut text = [String::new(), String::new()];
+    let mut ended = || -> Option<io::Result<std::process::ExitStatus>> {
+        for _ in 0..2 {
+            let (i, t) = said.recv_timeout(until.saturating_duration_since(Instant::now())).ok()?;
+            text[i] = t;
+        }
+        // It has closed its output, so it is about to end.
+        loop {
+            match child.try_wait() {
+                Ok(None) if Instant::now() > until => return None,
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Ok(Some(s)) => return Some(Ok(s)),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    };
+    match ended() {
+        Some(s) => {
+            let s = s.map_err(|e| format!("{program}: {e}"))?;
+            let [out, why] = text;
+            Ok((s.code(), out, why))
+        }
+        None => {
+            let _ = child.kill();
+            std::thread::spawn(move || child.wait());
+            Err(format!("{program} {}: did not end within {} s", args.join(" "), limit.as_secs()))
+        }
+    }
 }
 pub fn sysctl(name: &str, value: &str) -> io::Result<()> {
     fs::write(Path::new("/proc/sys").join(name), value)
@@ -189,6 +248,37 @@ pub fn namespaces_process() -> io::Result<()> {
 pub fn chown(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     std::os::unix::fs::lchown(path, Some(uid), Some(gid))
 }
+/// Everything below this folder counts for project `id` from now on. `ioctl_fs.h`: `struct fsxattr`.
+pub fn set_project(dir: &Path, id: u32) -> io::Result<()> {
+    const GET: libc::Ioctl = 0x801c_581f_u32 as libc::Ioctl;
+    const SET: libc::Ioctl = 0x401c_5820_u32 as libc::Ioctl;
+    const INHERIT: u32 = 0x200;
+    let f = fs::File::open(dir)?;
+    // Flags, two sizes, project, one more size and 8 bytes of nothing.
+    let mut x = [0u32; 7];
+    // SAFETY: the kernel reads and writes exactly 28 bytes, which is the size of `x`.
+    let r = unsafe { libc::ioctl(f.as_raw_fd(), GET, x.as_mut_ptr()) };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    (x[0], x[3]) = (x[0] | INHERIT, id);
+    // SAFETY: as above.
+    let r = unsafe { libc::ioctl(f.as_raw_fd(), SET, x.as_ptr()) };
+    if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+/// Hard limits of a project on the file system of this device.
+pub fn set_quota(device: &str, id: u32, bytes: u64, files: u64) -> io::Result<()> {
+    const PROJECT: libc::c_int = 2;
+    let device = std::ffi::CString::new(device)?;
+    // SAFETY: plain numbers, for which zero is valid.
+    let mut q: libc::dqblk = unsafe { std::mem::zeroed() };
+    (q.dqb_bhardlimit, q.dqb_ihardlimit) = (bytes >> 10, files);
+    q.dqb_valid = libc::QIF_LIMITS;
+    let cmd = libc::QCMD(libc::Q_SETQUOTA, PROJECT);
+    // SAFETY: `device` and `q` live through the call, and this command only reads `q`.
+    let r = unsafe { libc::quotactl(cmd, device.as_ptr(), id as libc::c_int, (&raw mut q).cast()) };
+    if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
 /// Free and total bytes of the file system that holds `p`.
 pub fn disk(p: &Path) -> (u64, u64) {
     rustix::fs::statvfs(p).map_or((0, 0), |s| (s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize))
@@ -205,4 +295,23 @@ pub fn meminfo(field: &str) -> u64 {
     let t = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let kib = t.lines().find_map(|l| l.strip_prefix(field)?.strip_prefix(':')?.split_whitespace().next());
     kib.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0) * 1024
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn programs_end_in_time_or_are_killed() {
+        assert_eq!(run("echo", &["a"]).unwrap(), "a\n");
+        assert!(run("false", &[]).is_err() && run("no-such-program", &[]).is_err());
+        assert_eq!(
+            outcome(SOON, "sh", &["-c", "echo x >&2; exit 4"]).unwrap(),
+            (Some(4), "".into(), "x\n".into())
+        );
+        // More than a pipe holds.
+        assert_eq!(run("head", &["-c", "1000000", "/dev/zero"]).unwrap().len(), 1_000_000);
+        let begin = Instant::now();
+        let why = run_for(Duration::from_millis(200), "sleep", &["30"]).unwrap_err();
+        assert!(why.contains("did not end") && begin.elapsed() < Duration::from_secs(5), "{why}");
+    }
 }

@@ -25,8 +25,10 @@ tests/install.sh target/release     # as root: programs, systemd unit, example s
 | `/etc/systemd/system/kermanich-node.service` | the agent, from [`dist/`](dist/kermanich-node.service) |
 | `/etc/systemd/system/kermanich-copies.service` | stops all copies in order when the machine goes down, from [`dist/`](dist/kermanich-copies.service). Enable both |
 | `/etc/kermanich/installation.yaml` | names the installation and this node. Must exist |
-| `/etc/kermanich/node.yaml` | optional: `volumeGroup`, `plainHttpRegistries`, `envoyImage`, `address` (how other nodes reach this one; the default is the address of the default route) |
+| `/etc/systemd/system/kermanich.slice` | the group of our own programs, which the kernel serves before any copy, from [`dist/`](dist/kermanich.slice) |
+| `/etc/kermanich/node.yaml` | optional: `volumeGroup`, `plainHttpRegistries`, `envoyImage`, `address` (how other nodes reach this one; the default is the address of the default route). `reserve: {cpu: 500m, memory: 2Gi}`: what the machine keeps for itself instead of our guess. `scratch: 40Gi`: the part of the disk for scratch space of copies, 0 for no limit. `programs: false`: this machine joins without taking copies. `volumesPromise: 1.5`: how much more may be promised to volumes than the disk has, 1 without it. `edgeConnections: 4000`: connections from outside at once, for each port |
 | `/run/kermanich/node.sock`, `courier.sock` | made by the core and the courier. The agent connects to them |
+| `/var/lib/kermanich-node/scratch.img` | a file system for the scratch space of all copies. Its blocks are taken at once, by default a quarter of the free disk |
 | `/var/lib/kermanich-node/edge-ca.pem` | certificate of the local CA, for browsers and `curl` |
 
 `plainHttpRegistries: ["host.lima.internal:5555"]` allows pulling without TLS from these hosts only. Everything else stays HTTPS. Digests are always checked.

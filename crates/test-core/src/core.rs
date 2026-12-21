@@ -45,6 +45,12 @@ pub struct Seen {
     pub proxy: Option<ProxyState>,
     pub numbers: Option<Numbers>,
 }
+impl Wanted {
+    /// A core always says what the network is; without rules it is open, and says that on purpose.
+    fn network_or_open(&self) -> NetworkState {
+        self.network.clone().unwrap_or(NetworkState { on_purpose_empty: true, ..Default::default() })
+    }
+}
 #[derive(Default)]
 pub struct Wanted {
     pub copies: BTreeMap<Id, Assignment>,
@@ -53,7 +59,7 @@ pub struct Wanted {
     /// How long certificates live. None: the courier gives none.
     pub certificates: Option<std::time::Duration>,
     edge: Option<Edge>,
-    network: Option<NetworkState>,
+    pub network: Option<NetworkState>,
     node_key: Option<Vec<u8>>,
     secrets: BTreeMap<VersionRef, Vec<(String, String)>>,
 }
@@ -123,10 +129,19 @@ impl Core {
         let installation = INSTALLATION.into();
         let term = self.term.load(std::sync::atomic::Ordering::Relaxed);
         let history = "h".into();
-        to.send(ToNode::Welcome { protocol: PROTOCOL_MAX, installation, now, term, history }).unwrap();
+        to.send(ToNode::Welcome {
+            protocol: PROTOCOL_MAX,
+            installation,
+            now,
+            term,
+            history,
+            program: Default::default(),
+            format: 1,
+        })
+        .unwrap();
         {
             let w = self.wanted.lock().unwrap();
-            w.network.iter().for_each(|s| to.send(ToNode::Network(Box::new(s.clone()))).unwrap());
+            to.send(ToNode::Network(Box::new(w.network_or_open()))).unwrap();
             w.volumes.values().for_each(|v| to.send(ToNode::Volume(v.clone())).unwrap());
             w.copies.values().for_each(|a| to.send(ToNode::Assign(Box::new(a.clone()))).unwrap());
             w.services.iter().for_each(|s| to.send(ToNode::Services(s.clone())).unwrap());
@@ -188,9 +203,7 @@ impl Core {
                 let w = self.wanted.lock().unwrap();
                 match l {
                     List::Services => w.services.iter().for_each(|s| self.send(ToNode::Services(s.clone()))),
-                    List::Network => {
-                        w.network.iter().for_each(|s| self.send(ToNode::Network(Box::new(s.clone()))))
-                    }
+                    List::Network => self.send(ToNode::Network(Box::new(w.network_or_open()))),
                 }
             }
             FromNode::Join(_) => panic!("a node that joined asks to join"),

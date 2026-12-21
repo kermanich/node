@@ -163,7 +163,9 @@ pub fn rules(p: &Picture) -> Rules {
                             let _ = write!(not, ", {a}");
                         }
                     }
-                    format!("ip {side} != {{ {not} }}")
+                    // This machine is nobody's peer, so its own addresses are not in the list.
+                    let me = if side == "daddr" { " fib daddr type != local" } else { "" };
+                    format!("ip {side} != {{ {not} }}{me}")
                 }
                 End::Addresses(b) => format!("ip {side} {b} ip {side} != {{ {ours}, 169.254.0.0/16 }}"),
                 End::Nodes => format!("ip {side} @nodes"),
@@ -315,6 +317,7 @@ mod tests {
         for no in ["100.64.0.0/11", "100.104.0.0/13", "169.254.0.0/16", "10.0.0.2"] {
             assert!(line.contains(no), "{no}: {line}");
         }
+        assert!(line.contains("fib daddr type != local"), "the machine itself: {line}");
     }
     #[test]
     fn nothing_unexpected_gets_into_a_rule() {

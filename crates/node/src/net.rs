@@ -103,6 +103,13 @@ const CONNECTIONS: &str = "/proc/sys/net/netfilter/nf_conntrack_";
 fn connections_wanted(cpus: usize) -> u64 {
     (cpus as u64 * 32_768).max(131_072)
 }
+/// How many seconds the kernel keeps the way of a connection that was refused, never answered, or
+/// whose last packet is missing because the copy has gone. A caller frees its port at once then. If
+/// it takes the same port again, the kernel leads it the old way, to an address that nobody has:
+/// Linux v6.12, `net/netfilter/nf_conntrack_proto_tcp.c:996-1029` starts anew only from `TIME_WAIT`.
+/// The kernel's own values are 30, 10 and 120. Both sides send again within these times as long as
+/// they live, which starts the time again.
+const ENDED: [(&str, u64); 3] = [("last_ack", 2), ("close", 1), ("syn_sent", 5)];
 /// The kernel drops packets of new connections when its table is full. Raises a limit that is too
 /// low, leaves a higher one, and returns how many percent are in use.
 pub fn room_for_connections() -> Result<u64, String> {
@@ -118,6 +125,12 @@ pub fn room_for_connections() -> Result<u64, String> {
         let buckets = "/sys/module/nf_conntrack/parameters/hashsize";
         if number(buckets)? < want / 4 {
             std::fs::write(buckets, (want / 4).to_string()).map_err(|e| format!("{buckets}: {e}"))?;
+        }
+    }
+    for (state, seconds) in ENDED {
+        let f = format!("{CONNECTIONS}tcp_timeout_{state}");
+        if number(&f)? > seconds {
+            std::fs::write(&f, seconds.to_string()).map_err(|e| format!("{f}: {e}"))?;
         }
     }
     Ok(number(&format!("{CONNECTIONS}count"))? * 100 / number(&max)?.max(1))

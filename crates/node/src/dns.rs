@@ -5,11 +5,17 @@ use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
     rr::{RData, Record, RecordType, rdata::A},
 };
-use std::{fs, io, net::IpAddr, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fs, io,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
 
@@ -102,43 +108,88 @@ fn failed(q: &[u8]) -> Option<Vec<u8>> {
 pub async fn serve(names: Names, zone: String) -> io::Result<()> {
     let udp = Arc::new(UdpSocket::bind((net::RESOLVER, 53)).await?);
     let tcp = TcpListener::bind((net::RESOLVER, 53)).await?;
-    let places = Arc::new(Semaphore::new(512));
+    serve_on(udp, tcp, names, zone).await
+}
+/// One copy must not take the places of all others, so each caller has only some of them.
+#[derive(Clone)]
+struct Places {
+    all: Arc<Semaphore>,
+    each: usize,
+    callers: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+struct Place {
+    _one: OwnedSemaphorePermit,
+    callers: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    caller: IpAddr,
+}
+impl Places {
+    fn new(all: usize, each: usize) -> Places {
+        Places { all: Arc::new(Semaphore::new(all)), each, callers: Arc::default() }
+    }
+    fn take(&self, caller: IpAddr) -> Option<Place> {
+        let mut c = self.callers.lock().unwrap();
+        if c.get(&caller).is_some_and(|n| *n >= self.each) {
+            return None;
+        }
+        let one = self.all.clone().try_acquire_owned().ok()?;
+        *c.entry(caller).or_default() += 1;
+        Some(Place { _one: one, callers: self.callers.clone(), caller })
+    }
+}
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut c = self.callers.lock().unwrap();
+        if let Some(n) = c.get_mut(&self.caller) {
+            *n -= 1;
+            if *n == 0 {
+                c.remove(&self.caller);
+            }
+        }
+    }
+}
+/// The whole life of a TCP connection. Whoever has more questions connects again.
+const CONNECTION: Duration = Duration::from_secs(60);
+async fn serve_on(udp: Arc<UdpSocket>, tcp: TcpListener, names: Names, zone: String) -> io::Result<()> {
+    let (questions, connections) = (Places::new(1024, 64), Places::new(512, 16));
     let mut b = [0u8; 4096];
     loop {
         tokio::select! {
             r = udp.recv_from(&mut b) => {
                 let Ok((n, from)) = r else { continue };
+                // Our own names need nobody else, so they need no place either.
+                if let Some(a) = answer(&b[..n], &names, &zone) {
+                    let _ = udp.try_send_to(&a, from);
+                    continue;
+                }
                 // Too many open questions: this one is dropped, and the caller repeats it.
-                let Ok(place) = places.clone().try_acquire_owned() else { continue };
+                let Some(place) = questions.take(from.ip()) else { continue };
                 let (q, udp) = (b[..n].to_vec(), udp.clone());
-                let (names, zone) = (names.clone(), zone.clone());
                 tokio::spawn(async move {
                     let _place = place;
-                    let a = match answer(&q, &names, &zone) {
-                        Some(a) => Some(a),
-                        None => ask_udp(&q).await.or_else(|| failed(&q)),
-                    };
-                    if let Some(a) = a {
+                    if let Some(a) = ask_udp(&q).await.or_else(|| failed(&q)) {
                         let _ = udp.send_to(&a, from).await;
                     }
                 });
             }
             r = tcp.accept() => {
-                let Ok((mut s, _)) = r else { continue };
-                let Ok(place) = places.clone().try_acquire_owned() else { continue };
+                let Ok((mut s, from)) = r else { continue };
+                let Some(place) = connections.take(from.ip()) else { continue };
                 let (names, zone) = (names.clone(), zone.clone());
                 tokio::spawn(async move {
                     let _place = place;
-                    while let Ok(Ok(q)) = timeout(Duration::from_secs(10), read(&mut s)).await {
-                        let a = match answer(&q, &names, &zone) {
-                            Some(a) => Some(a),
-                            None => ask_tcp(&q).await.or_else(|| failed(&q)),
-                        };
-                        let Some(a) = a else { break };
-                        if write(&mut s, &a).await.is_err() {
-                            break;
+                    let all = async {
+                        while let Ok(Ok(q)) = timeout(Duration::from_secs(10), read(&mut s)).await {
+                            let a = match answer(&q, &names, &zone) {
+                                Some(a) => Some(a),
+                                None => ask_tcp(&q).await.or_else(|| failed(&q)),
+                            };
+                            let Some(a) = a else { break };
+                            if !matches!(timeout(WAIT, write(&mut s, &a)).await, Ok(Ok(()))) {
+                                break;
+                            }
                         }
-                    }
+                    };
+                    let _ = timeout(CONNECTION, all).await;
                 });
             }
         }
@@ -158,7 +209,7 @@ pub async fn keep_serving(names: Names, zone: String) {
 mod tests {
     use super::*;
     use hickory_proto::{op::Query, rr::Name};
-    use std::{collections::HashMap, net::Ipv4Addr, sync::RwLock};
+    use std::{net::Ipv4Addr, sync::RwLock};
 
     fn ask(name: &str, t: RecordType, names: &Names) -> Option<Message> {
         let mut q = Message::new(77, MessageType::Query, OpCode::Query);
@@ -179,5 +230,48 @@ mod tests {
         assert_eq!(r.response_code, ResponseCode::NXDomain);
         assert!(ask("example.com.", RecordType::A, &names).is_none());
         assert!(ask("host.lima.internal.", RecordType::A, &names).is_none());
+    }
+    /// Linux has every address of 127.0.0.0/8, so two callers can be told apart.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn one_caller_cannot_take_the_places_of_others() {
+        let ip = Ipv4Addr::new(100, 112, 0, 1);
+        let names: Names = Arc::new(RwLock::new(HashMap::from([("a.b.laptop.internal".into(), vec![ip])])));
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (u, t) = (udp.local_addr().unwrap(), tcp.local_addr().unwrap());
+        tokio::spawn(serve_on(udp, tcp, names, "laptop.internal".into()));
+        let from = |a: &'static str| async move {
+            let s = tokio::net::TcpSocket::new_v4().unwrap();
+            s.bind(format!("{a}:0").parse().unwrap()).unwrap();
+            s.connect(t).await.unwrap()
+        };
+        // More than there are places, and none of them says anything.
+        let mut greedy = vec![];
+        for _ in 0..600 {
+            greedy.push(from("127.0.0.2").await);
+        }
+        let mut q = Message::new(7, MessageType::Query, OpCode::Query);
+        q.add_query(Query::query(Name::from_ascii("a.b.laptop.internal.").unwrap(), RecordType::A));
+        let q = q.to_vec().unwrap();
+        let mut other = from("127.0.0.3").await;
+        write(&mut other, &q).await.unwrap();
+        let a = timeout(Duration::from_secs(3), read(&mut other)).await.expect("an answer").unwrap();
+        assert_eq!(Message::from_vec(&a).unwrap().answers.len(), 1);
+        let s = UdpSocket::bind("127.0.0.3:0").await.unwrap();
+        s.send_to(&q, u).await.unwrap();
+        let mut b = [0; 512];
+        timeout(Duration::from_secs(3), s.recv(&mut b)).await.expect("an answer").unwrap();
+    }
+    #[test]
+    fn places_come_back() {
+        let p = Places::new(3, 2);
+        let at = |n| IpAddr::from([127, 0, 0, n]);
+        let (a, _b) = (p.take(at(1)), p.take(at(1)));
+        assert!(a.is_some() && p.take(at(1)).is_none() && p.take(at(2)).is_some());
+        drop(a);
+        assert!(p.take(at(1)).is_some());
+        drop(_b);
+        assert!(p.callers.lock().unwrap().is_empty());
     }
 }

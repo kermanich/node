@@ -120,10 +120,22 @@ fn event(session: &Id, event: SessionEvent) -> FromNode {
 /// One line per `exec`, on disk. The core knows the person by the session's number.
 fn audit(n: &Node, session: &Id, copy: &Id, container: &str, command: &[String]) {
     let l = serde_json::json!({"at": logs::now_ms(), "session": session, "copy": copy, "container": container, "command": command});
-    let f = fs::OpenOptions::new().create(true).append(true).open(n.s.data.join("audit.log"));
-    if let Err(e) = f.and_then(|mut f| f.write_all(format!("{l}\n").as_bytes())) {
+    if let Err(e) = add_line(&n.s.data.join("audit.log"), &l.to_string(), 64 << 20) {
         log!("audit: {e}");
     }
+}
+/// Command lines may contain passwords, so only root reads them. One full file is kept beside the new one.
+fn add_line(file: &std::path::Path, line: &str, most: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if fs::metadata(file).is_ok_and(|m| m.len() >= most) {
+        fs::rename(file, file.with_extension("log.1"))?;
+    }
+    let mut f = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(file)?;
+    // Earlier versions made it readable for everybody.
+    if f.metadata()?.permissions().mode() & 0o077 != 0 {
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(format!("{line}\n").as_bytes())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -307,4 +319,23 @@ async fn exec(
     // The runtime collects the command itself.
     let _ = timeout(Duration::from_millis(500), child.wait()).await;
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_root_reads_the_commands() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = std::env::temp_dir().join(format!("kerm-audit-{}.log", std::process::id()));
+        fs::write(&f, "").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        for _ in 0..3 {
+            add_line(&f, "0123456789", 20).unwrap();
+        }
+        assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        let old = f.with_extension("log.1");
+        assert_eq!((fs::read(&f).unwrap().len(), fs::read(&old).unwrap().len()), (11, 22));
+        let _ = (fs::remove_file(f), fs::remove_file(old));
+    }
 }

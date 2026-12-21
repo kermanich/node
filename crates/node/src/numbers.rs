@@ -166,7 +166,8 @@ pub async fn keep_counting(n: Arc<Node>) {
         tick.tick().await;
         let kernel = sys::blocking(traffic::counted).await;
         let http = n.edge.counts().await;
-        let services = n.traffic.lock().unwrap().services().to_vec();
+        let t = n.traffic.clone();
+        let services = sys::blocking(move || t.lock().unwrap().services().to_vec()).await;
         let one = together(&mut m, &services, &n.edge, http, kernel, now_ms());
         n.past.add(one.clone());
         n.out.send(FromNode::Numbers(Box::new(one)));

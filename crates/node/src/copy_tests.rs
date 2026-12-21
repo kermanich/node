@@ -137,8 +137,12 @@ impl Fake {
     }
 }
 impl Host for Fake {
-    async fn save(&self, _: &Id, k: &Kept) {
+    async fn save(&self, _: &Id, k: &Kept) -> Result<(), String> {
+        if self.broken("full disk") {
+            return Err("no space".into());
+        }
         self.0.lock().unwrap().disk = k.clone();
+        Ok(())
     }
     fn slot(&self, _: &Id) -> Option<u8> {
         Some(7)
@@ -147,6 +151,9 @@ impl Host for Fake {
         self.note("fetch");
         if self.broken("slow image") {
             sleep(Duration::from_secs(3600)).await;
+        }
+        if self.broken("image of 90 s") {
+            sleep(Duration::from_secs(90)).await;
         }
         if self.broken("image") { Err(("ImageUnavailable", "no".into())) } else { Ok(()) }
     }
@@ -248,6 +255,30 @@ async fn starts_in_order_and_stops_in_reverse() {
     assert!(at.is_sorted(), "{l:?}");
     use Phase::*;
     assert_eq!(f.phases(), [Waiting, Starting, Running, Leaving, Gone]);
+}
+/// Connections on their way arrive before the program closes its door. A copy that never served does
+/// not wait.
+#[tokio::test(start_paused = true)]
+async fn the_signal_waits_for_what_is_on_its_way() {
+    for (sick, least, most) in [(false, SETTLE, SETTLE * 2), (true, Duration::ZERO, SETTLE / 2)] {
+        let f = machine();
+        if sick {
+            f.0.lock().unwrap().sick.insert("main".into());
+        }
+        let to = f.start(one(), Kept::default());
+        f.until("there", |s| s.phase == Phase::Running || sick && s.phase == Phase::Starting).await;
+        f.until("ready", |s| s.ready || sick).await;
+        sleep(Duration::from_secs(5)).await;
+        to.send(Msg::Stop).await.unwrap();
+        while !f.log().iter().any(|l| l == "traffic None") {
+            sleep(Duration::from_millis(5)).await;
+        }
+        let since = Instant::now();
+        while !f.log().iter().any(|l| l == "signal main") {
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!((least..most).contains(&since.elapsed()), "sick {sick}: {:?}", since.elapsed());
+    }
 }
 #[tokio::test(start_paused = true)]
 async fn gone_only_when_nothing_is_left() {
@@ -433,4 +464,42 @@ async fn dangerous_wishes_are_refused() {
     let _to = f.start(a, Kept::default());
     f.until("refused", |s| s.reason == "AssignmentInvalid").await;
     assert!(!f.log().contains(&"build".to_owned()));
+}
+
+/// In a busy cell every worker is woken more often than a large image takes to come.
+#[tokio::test(start_paused = true)]
+async fn news_do_not_begin_a_pull_again() {
+    let f = machine();
+    f.0.lock().unwrap().broken.insert("image of 90 s");
+    let to = f.start(one(), Kept::default());
+    for _ in 0..30 {
+        sleep(Duration::from_secs(20)).await;
+        to.send(Msg::Wake).await.unwrap();
+    }
+    assert!(f.last().ready, "{:?}", f.log());
+    assert_eq!(f.log().iter().filter(|l| *l == "fetch").count(), 1);
+    // Another image is another matter, and so is the order to stop.
+    let f = machine();
+    f.0.lock().unwrap().broken.insert("slow image");
+    let to = f.start(one(), Kept::default());
+    sleep(Duration::from_secs(5)).await;
+    let mut other = Assignment { revision: 9, ..one() };
+    other.containers[0].image = other.containers[0].image.replace("@", "2@");
+    to.send(Msg::Assign(Arc::new(other))).await.unwrap();
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(f.log().iter().filter(|l| *l == "fetch").count(), 2);
+    to.send(Msg::Stop).await.unwrap();
+    f.until("gone", |s| s.phase == Phase::Gone).await;
+}
+#[tokio::test(start_paused = true)]
+async fn a_job_starts_only_once_it_is_written_down() {
+    let f = machine();
+    f.0.lock().unwrap().broken.insert("full disk");
+    let _to = f.start(job(), Kept::default());
+    f.until("told", |s| s.reason == "DiskProblem").await;
+    sleep(Duration::from_secs(300)).await;
+    assert!(!f.log().contains(&"start main".to_owned()), "{:?}", f.log());
+    f.0.lock().unwrap().broken.clear();
+    f.until("ready", |s| s.ready).await;
+    assert_eq!(f.0.lock().unwrap().disk.step, Step::Running);
 }

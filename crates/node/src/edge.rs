@@ -77,6 +77,14 @@ pub struct EdgeProxy {
     /// replaces the one before.
     assignment: Assignment,
     one: tokio::sync::Mutex<State>,
+    /// What the core has sent and is not in force yet.
+    wanted: Mutex<Option<Edge>>,
+    /// Connections from outside at the same time, for each of the two ports.
+    most: u32,
+    /// How many Envoy had turned away at the last look.
+    turned_away: AtomicU64,
+    /// The image of a new proxy is on its way, while the old one still works.
+    coming: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Of the accepted configuration, readable while the next one is tried.
     revision: AtomicU64,
     /// Something here needs the proxy, so it has to run.
@@ -89,8 +97,25 @@ pub struct EdgeProxy {
     /// Which version each cluster stands for, for the numbers.
     pub ways: Mutex<BTreeMap<String, (Id, u16, String)>>,
 }
+/// Why a configuration is not in force.
+pub enum Not {
+    /// It is wrong. The same one will be refused again.
+    Refused(String),
+    /// The proxy starts or is busy. `look_after` tries again.
+    Yet(String),
+    /// Another one came meanwhile.
+    Wanted,
+}
+impl From<String> for Not {
+    fn from(why: String) -> Not {
+        Not::Refused(why)
+    }
+}
 #[derive(Default)]
 struct State {
+    /// What was in force cannot be read. Envoy has it in its own files, so they are left alone until the core
+    /// sends something.
+    damaged: bool,
     accepted: Option<Edge>,
     loaded: bool,
     /// Files as last written, to leave unchanged ones alone.
@@ -107,10 +132,31 @@ struct Drawing {
     files: BTreeMap<String, Vec<u8>>,
     /// File, its name in Envoy's statistics, and its version.
     want: Vec<(String, String, String)>,
+    /// Files of clusters that nothing leads to any more. They lose their copies last.
+    resting: BTreeSet<String>,
     proxied: Proxied,
     ways: BTreeMap<String, (Id, u16, String)>,
 }
+/// Files are written in this order, so that no route ever leads to nobody.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Turn {
+    Copies,
+    Clusters,
+    Routes,
+    Listeners,
+    /// Clusters that no route names any more lose their copies.
+    Empty,
+}
 impl Drawing {
+    fn turn(&self, file: &str) -> Turn {
+        match file {
+            "cds.json" => Turn::Clusters,
+            "lds.json" => Turn::Listeners,
+            f if f.starts_with("r-") || f.starts_with("e-") => Turn::Routes,
+            f if self.resting.contains(f) => Turn::Empty,
+            _ => Turn::Copies,
+        }
+    }
     fn put(&mut self, name: &str, stat: String, resources: Value) {
         let (version, bytes) = mesh::file(resources);
         self.want.push((format!("{name}.json"), stat, version));
@@ -141,6 +187,10 @@ impl EdgeProxy {
             ca: s.data.join("edge-ca.pem"),
             assignment: assignment(&s.envoy),
             one: Default::default(),
+            wanted: Mutex::default(),
+            most: s.edge_connections,
+            turned_away: AtomicU64::new(0),
+            coming: Mutex::default(),
             revision: AtomicU64::new(0),
             needed: AtomicBool::new(false),
             asked: AtomicU64::new(0),
@@ -164,10 +214,21 @@ impl EdgeProxy {
                 self.revision.store(e.revision, Ordering::Relaxed);
                 st.accepted = Some(e);
             }
-            Err(e) => log!("edge proxy: its last configuration cannot be read: {e}"),
+            Err(e) => {
+                log!("ALERT edge proxy: its last configuration cannot be read, so it stays as it is: {e}");
+                st.damaged = true;
+                self.needed.store(true, Ordering::Relaxed);
+                let ports = read_json::<EdgePorts>(&self.keep.join("outside")).ok().flatten();
+                if let Some(p) = ports
+                    && let Err(e) = give_ports(&n.traffic, Some(p)).await
+                {
+                    log!("edge proxy: {e}");
+                }
+                return;
+            }
         }
         let e = self.accepted(&st);
-        let d = match self.draw(&mut st, &e, &n.traffic) {
+        let d = match self.draw(&mut st, &e, n) {
             Ok(d) => d,
             Err(e) => return log!("edge proxy: {e}"),
         };
@@ -180,54 +241,112 @@ impl EdgeProxy {
             n.traffic.lock().unwrap().set_proxied_quietly(proxied);
             *self.carries.lock().unwrap() = ProxyState { serves: true, why: String::new(), at: now_ms() };
         }
-        if let Err(e) = set_ports(&n.traffic, &e).await {
+        if let Err(e) = self.set_ports(&n.traffic, &e).await {
             log!("edge proxy: {e}");
         }
     }
     fn accepted(&self, st: &State) -> Edge {
-        st.accepted.clone().unwrap_or(Edge { revision: 0, http_port: 0, https_port: 0, hosts: vec![] })
+        st.accepted.clone().unwrap_or(Edge {
+            revision: 0,
+            http_port: 0,
+            https_port: 0,
+            hosts: vec![],
+            tracing: None,
+        })
     }
 
     /// A new configuration from the core. An error means that the previous one is in force.
-    pub async fn set(&self, n: &Arc<Node>, new: Edge) -> Result<(), String> {
+    pub async fn set(&self, n: &Arc<Node>, new: Edge) -> Result<(), Not> {
+        *self.wanted.lock().unwrap() = Some(new.clone());
+        let r = self.try_to(n, new.clone()).await;
+        if !matches!(r, Err(Not::Yet(_))) {
+            self.no_more(&new);
+        }
+        r
+    }
+    fn no_more(&self, e: &Edge) {
+        let mut w = self.wanted.lock().unwrap();
+        if w.as_ref() == Some(e) {
+            *w = None;
+        }
+    }
+    /// What the core had sent while the proxy was not there yet or too busy. True when it is in force now.
+    async fn again(&self, n: &Arc<Node>) -> bool {
+        let Some(e) = self.wanted.lock().unwrap().clone() else { return false };
+        if self.admin("/ready").await.is_err() {
+            return false;
+        }
+        let revision = e.revision;
+        let r = self.try_to(n, e.clone()).await;
+        if !matches!(r, Err(Not::Yet(_))) {
+            self.no_more(&e);
+        }
+        if let Err(Not::Refused(why)) = &r {
+            log!("edge proxy: refused: {why}");
+            n.out.send(FromNode::EdgeRefused { revision, why: why.clone() });
+        }
+        r.is_ok()
+    }
+    async fn try_to(&self, n: &Arc<Node>, new: Edge) -> Result<(), Not> {
         check(&new)?;
-        if new.hosts.is_empty() && self.one.lock().await.accepted.is_none() {
-            // Nothing to serve and nothing to take back, so no proxy is needed.
-            return Ok(());
+        {
+            let st = self.one.lock().await;
+            if new.hosts.is_empty() && st.accepted.is_none() && !st.damaged {
+                // Nothing to serve and nothing to take back, so no proxy is needed.
+                return Ok(());
+            }
         }
         self.needed.store(true, Ordering::Relaxed);
         {
             // The first files, so that it can start.
             let mut st = self.one.lock().await;
-            if st.files.is_empty() {
-                let d = self.draw(&mut st, &Edge { hosts: vec![], ..new.clone() }, &n.traffic)?;
+            if st.files.is_empty() && !st.damaged {
+                let d = self.draw(&mut st, &Edge { hosts: vec![], ..new.clone() }, n)?;
                 self.put(&mut st, &d, |_| true)?;
             }
         }
         // The first start includes getting the image.
         let begin = Instant::now();
         while self.admin("/ready").await.is_err() {
-            if begin.elapsed() > Duration::from_secs(300) {
-                return Err("the edge proxy did not start within 5 minutes".into());
+            if begin.elapsed() > Duration::from_secs(60) {
+                return Err(Not::Yet("the proxy is still starting".into()));
             }
             sleep(Duration::from_millis(100)).await;
         }
         let mut st = self.one.lock().await;
-        let d = self.draw(&mut st, &new, &n.traffic)?;
+        if self.wanted.lock().unwrap().as_ref() != Some(&new) {
+            return Err(Not::Wanted);
+        }
+        let d = self.draw(&mut st, &new, n)?;
         let r = match self.write(&mut st, n, d).await {
-            Said::InForce => set_ports(&n.traffic, &new).await,
-            Said::Refused(why) | Said::Silent(why) => Err(why),
+            // The kernel may take the same rules the next time.
+            Said::InForce => self.set_ports(&n.traffic, &new).await.map_err(Not::Yet),
+            Said::Refused(why) => Err(Not::Refused(why)),
+            Said::Silent(why) => Err(Not::Yet(why)),
         };
         if let Err(why) = r {
+            if st.damaged {
+                return Err(why);
+            }
             let back = self.accepted(&st);
-            let d = self.draw(&mut st, &back, &n.traffic)?;
+            let d = self.draw(&mut st, &back, n)?;
             let _ = self.write(&mut st, n, d).await;
             return Err(why);
         }
         write_json(&self.keep.join("accepted"), &new, 0o600).map_err(|e| e.to_string())?;
         self.revision.store(new.revision, Ordering::Relaxed);
         st.accepted = Some(new);
+        st.damaged = false;
         Ok(())
+    }
+    async fn set_ports(&self, traffic: &Arc<Mutex<Traffic>>, e: &Edge) -> Result<(), String> {
+        let ports = (!e.hosts.is_empty()).then(|| EdgePorts {
+            address: address(),
+            http: e.http_port,
+            https: e.https_port,
+        });
+        write_json(&self.keep.join("outside"), &ports, 0o600).map_err(|e| e.to_string())?;
+        give_ports(traffic, ports).await
     }
     /// Takes over changed services and copies, and returns when Envoy uses them. Fine as well when
     /// the kernel serves instead. An error means that Envoy refused and goes on as before.
@@ -250,8 +369,11 @@ impl EdgeProxy {
         r
     }
     async fn bring(&self, st: &mut State, n: &Node, turn_on: bool) -> Result<(), String> {
+        if st.damaged {
+            return Ok(());
+        }
         let e = self.accepted(st);
-        let d = self.draw(st, &e, &n.traffic)?;
+        let d = self.draw(st, &e, n)?;
         if !d.proxied.is_empty() {
             self.needed.store(true, Ordering::Relaxed);
         }
@@ -297,7 +419,12 @@ impl EdgeProxy {
                 continue;
             }
             let old = n.other_proxies(&self.assignment.copy);
-            if !old.is_empty() {
+            let here = n.images.ready(&self.assignment.containers[0].image).is_some();
+            if !old.is_empty() && !here {
+                // The old one works on until everything for the new one is here. That may take minutes, or
+                // never happen when the registry is away.
+                self.fetch(&n);
+            } else if !old.is_empty() {
                 // Only one can have the address. The kernel serves meanwhile.
                 if let Err(e) = lead(&n, Proxied::new()).await {
                     log!("proxy: {e}");
@@ -309,8 +436,9 @@ impl EdgeProxy {
                 }
                 sleep(Duration::from_secs(1)).await;
                 continue;
+            } else {
+                n.assign(self.assignment.clone()).await;
             }
-            n.assign(self.assignment.clone()).await;
             if self.admin("/ready").await.is_ok() {
                 let since = *healthy_since.get_or_insert_with(Instant::now);
                 // One that falls over again and again answers in between.
@@ -345,10 +473,39 @@ impl EdgeProxy {
             }
         }
     }
+    fn fetch(&self, n: &Arc<Node>) {
+        let mut coming = self.coming.lock().unwrap();
+        if coming.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let (n, image) = (n.clone(), self.assignment.containers[0].image.clone());
+        *coming = Some(tokio::spawn(async move {
+            if let Err((_, why)) = n.images.get(&image).await {
+                log!("proxy: the old one goes on, because the new one cannot be fetched: {why}");
+                sleep(Duration::from_secs(30)).await;
+            }
+        }));
+    }
+    /// A full house looks healthy from inside, so somebody has to say it.
+    async fn count_turned_away(&self) {
+        let Ok(t) = self.admin("/stats?filter=downstream_cx_overflow").await else { return };
+        let all = t.lines().filter_map(|l| l.rsplit_once(": ")?.1.trim().parse::<u64>().ok()).sum();
+        let before = self.turned_away.swap(all, Ordering::Relaxed);
+        if all > before {
+            log!(
+                "ALERT the proxy turned away {} connections from outside, because {} are open at a port. \
+                 `edgeConnections` in node.yaml permits more",
+                all - before,
+                self.most
+            );
+        }
+    }
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)
     }
-    pub async fn look_after(&self, n: &Arc<Node>) {
+    /// True when a configuration is in force now that was not before.
+    pub async fn look_after(&self, n: &Arc<Node>) -> bool {
+        let new = self.again(n).await;
         // Certificates that get old are made again, and clusters that rested long enough go.
         if let Err(e) = self.follow(n).await {
             log!("proxy: {e}");
@@ -357,6 +514,10 @@ impl EdgeProxy {
         {
             log!("proxy: not ready");
         }
+        if self.needed.load(Ordering::Relaxed) {
+            self.count_turned_away().await;
+        }
+        new
     }
 
     /// What the proxy has counted for each address. `None` while nothing needs it.
@@ -395,12 +556,12 @@ impl EdgeProxy {
 
     // ---- what it should have ----
 
-    fn draw(&self, st: &mut State, e: &Edge, traffic: &Arc<Mutex<Traffic>>) -> Result<Drawing, String> {
+    fn draw(&self, st: &mut State, e: &Edge, n: &Node) -> Result<Drawing, String> {
         let mut d = Drawing::default();
-        d.files.insert("envoy.json".into(), bootstrap().to_string().into_bytes());
-        let (mut ports, mut listeners) = (BTreeMap::new(), vec![]);
+        d.files.insert("envoy.json".into(), bootstrap(self.most).to_string().into_bytes());
+        let (mut ports, mut listeners, mut names) = (BTreeMap::new(), vec![], BTreeMap::new());
         {
-            let t = traffic.lock().unwrap();
+            let t = n.traffic.lock().unwrap();
             let routed: BTreeSet<(&Id, u16)> =
                 e.hosts.iter().flat_map(|h| &h.rules).map(|r| (&r.service, r.port)).collect();
             for s in t.services() {
@@ -411,6 +572,7 @@ impl EdgeProxy {
                         let shares = t.shares(s, i);
                         let one = Port { service: s.id.clone(), port: p.port, grpc, shares };
                         if ours {
+                            names.insert(one.key(), s.names.first().cloned().unwrap_or_default());
                             listeners.push(one.key());
                         }
                         ports.insert(one.key(), one);
@@ -438,9 +600,11 @@ impl EdgeProxy {
         }
         for c in st.resting.keys() {
             d.put(c, format!("cluster.{c}"), mesh::endpoints(c, &[]));
+            d.resting.insert(format!("{c}.json"));
             clusters.insert(c.clone());
         }
-        let cds = clusters.iter().map(|c| mesh::cluster(c)).collect();
+        let cds = clusters.iter().map(|c| mesh::cluster(c));
+        let cds = cds.chain(e.tracing.iter().map(mesh::spans_cluster)).collect();
         d.put("cds", "cluster_manager.cds".into(), Value::Array(cds));
         // Routes and listeners of services.
         self.give_ports(st, &listeners)?;
@@ -448,7 +612,8 @@ impl EdgeProxy {
         for (k, p) in ports.iter().filter(|p| listeners.contains(p.0)) {
             let (table, at) = (format!("r-{k}"), st.ports[k]);
             d.put(&table, format!("http.{table}.rds.{table}"), mesh::route_table(&table, &mesh::routes(p)));
-            all.push(mesh::listener(p, at));
+            let spans = e.tracing.as_ref().map(|t| (t, n.s.name.as_str(), names[k].as_str()));
+            all.push(mesh::listener(p, at, spans));
             d.proxied.insert((p.service.clone(), p.port), at);
         }
         // Routes from outside.
@@ -463,7 +628,7 @@ impl EdgeProxy {
             let stat = if table == PLAIN { "http" } else { "https" };
             d.put(&table, format!("http.{stat}.rds.{table}"), mesh::route_table(&table, &hosts));
         }
-        all.extend(edge_listeners(e, &certificates));
+        all.extend(edge_listeners(e, &certificates, &n.s.name));
         d.put("lds", "listener_manager.lds".into(), Value::Array(all));
         Ok(d)
     }
@@ -508,23 +673,26 @@ impl EdgeProxy {
         }
         Ok(changed)
     }
-    /// Copies first, then clusters, then the routes that name them, listeners last. Then reads
-    /// back.
+    /// Copies first, then clusters, then the routes that name them, then listeners. Reads back, and
+    /// last takes the copies out of clusters that no route names any more.
     async fn write(&self, st: &mut State, n: &Node, d: Drawing) -> Said {
-        let is_table = |f: &str| f.starts_with("r-") || f.starts_with("e-");
         let up = self.statistics().await.ok();
         let rejected = up.as_ref().map(|t| rejections(t));
         let (before, since) = (st.files.clone(), timestamp());
-        let late = |f: &str| is_table(f) || f == "lds.json" || f == "cds.json";
+        let until = |last: Turn| {
+            let mut w = d.want.clone();
+            w.retain(|w| d.turn(&w.0) <= last);
+            w
+        };
         let steps = async {
-            self.put(st, &d, |f| !late(f))?;
-            if self.put(st, &d, |f| f == "cds.json")? && up.is_some() {
-                let cds: Vec<_> = d.want.iter().filter(|w| w.0 == "cds.json").cloned().collect();
-                // A proxy that refuses says so below, with all the rest.
-                let _ = self.confirm(&cds, None, &since, Duration::from_secs(2)).await;
+            self.put(st, &d, |f| d.turn(f) == Turn::Copies)?;
+            if self.put(st, &d, |f| d.turn(f) == Turn::Clusters)? && up.is_some() {
+                // A route must not lead to a cluster before its copies are known there. A proxy that
+                // refuses says so below, with all the rest.
+                let _ = self.confirm(&until(Turn::Clusters), None, &since, Duration::from_secs(2)).await;
             }
-            self.put(st, &d, is_table)?;
-            self.put(st, &d, |f| f == "lds.json")
+            self.put(st, &d, |f| d.turn(f) == Turn::Routes)?;
+            self.put(st, &d, |f| d.turn(f) == Turn::Listeners)
         };
         if let Err(e) = steps.await {
             return Said::Refused(e);
@@ -538,7 +706,16 @@ impl EdgeProxy {
         };
         let said = match up {
             None => Said::Silent("Envoy does not run".into()),
-            Some(_) => self.confirm(&d.want, rejected, &since, CONFIRM).await,
+            Some(_) => self.confirm(&until(Turn::Listeners), rejected, &since, CONFIRM).await,
+        };
+        // Only now: as long as a route led there, a request would have found nobody.
+        let said = match said {
+            Said::Refused(why) => Said::Refused(why),
+            said => match (self.put(st, &d, |f| d.turn(f) == Turn::Empty), &said) {
+                (Err(e), _) => Said::Refused(e),
+                (Ok(true), Said::InForce) => self.confirm(&d.want, rejected, &since, CONFIRM).await,
+                _ => said,
+            },
         };
         if let Said::Refused(why) = said {
             // What it did not take is put back, so that it also starts again with what works.
@@ -719,17 +896,15 @@ async fn lead(n: &Node, p: Proxied) -> Result<(), String> {
     })
     .await
 }
-async fn set_ports(traffic: &Arc<Mutex<Traffic>>, e: &Edge) -> Result<(), String> {
-    let ports = (!e.hosts.is_empty()).then(|| EdgePorts {
-        address: address(),
-        http: e.http_port,
-        https: e.https_port,
-    });
+async fn give_ports(traffic: &Arc<Mutex<Traffic>>, ports: Option<EdgePorts>) -> Result<(), String> {
     let t = traffic.clone();
     sys::blocking(move || t.lock().unwrap().set_edge(ports)).await
 }
 /// What can be refused without asking Envoy.
 fn check(e: &Edge) -> Result<(), String> {
+    if let Some(Err(why)) = e.tracing.as_ref().map(Tracing::check) {
+        return Err(format!("the place for spans {why}"));
+    }
     let mut seen = BTreeSet::new();
     for h in &e.hosts {
         if h.hosts.is_empty() {
@@ -820,7 +995,7 @@ fn refusal(dump: &str, since: &str) -> Option<String> {
     (!out.is_empty()).then(|| out.join("; "))
 }
 
-fn bootstrap() -> Value {
+fn bootstrap(most: u32) -> Value {
     json!({
         "node": {"id": "edge", "cluster": "edge"},
         "admin": {"address": {"pipe": {"path": "/run/edge/admin.sock", "mode": 384}}},
@@ -828,14 +1003,14 @@ fn bootstrap() -> Value {
         // The two listeners for outside together may take less than half, so a flood leaves room for
         // calls between programs.
         "layered_runtime": {"layers": [{"name": "limits", "static_layer": {
-            "envoy.resource_limits.listener.http.connection_limit": 4000,
-            "envoy.resource_limits.listener.https.connection_limit": 4000,
+            "envoy.resource_limits.listener.http.connection_limit": most,
+            "envoy.resource_limits.listener.https.connection_limit": most,
         }}]},
         "overload_manager": {"resource_monitors": [{
             "name": "envoy.resource_monitors.global_downstream_max_connections",
             "typed_config": {
                 "@type": "type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig",
-                "max_active_downstream_connections": 20000
+                "max_active_downstream_connections": most.saturating_mul(2) + 12000
             }
         }]},
     })
@@ -844,7 +1019,7 @@ fn routes(h: &EdgeHost, ports: &BTreeMap<String, Port>) -> Value {
     let mut rules: Vec<&EdgeRule> = h.rules.iter().collect();
     // An exact path wins over a prefix, a longer prefix over a shorter one.
     rules.sort_by_key(|r| (r.path.ends_with('/'), std::cmp::Reverse(r.path.len())));
-    let one = |r: &&EdgeRule| {
+    let both = |r: &&EdgeRule| {
         let m = match r.path.strip_suffix('/') {
             Some("") => json!({"prefix": "/"}),
             Some(p) => json!({"path_separated_prefix": p}),
@@ -852,13 +1027,10 @@ fn routes(h: &EdgeHost, ports: &BTreeMap<String, Port>) -> Value {
         };
         let nobody = Port { service: r.service.clone(), port: r.port, grpc: false, shares: vec![] };
         let to = ports.get(&nobody.key()).unwrap_or(&nobody);
-        json!({"match": m, "route": to.to(json!({
-            "timeout": format!("{}.{:03}s", r.timeout_ms / 1000, r.timeout_ms % 1000),
-            // Only failures where the program cannot have seen the request.
-            "retry_policy": {"retry_on": "connect-failure,refused-stream,reset-before-request", "num_retries": 2},
-        }))})
+        let timeout = format!("{}.{:03}s", r.timeout_ms / 1000, r.timeout_ms % 1000);
+        mesh::both_ways(&m, &to.to(json!({"timeout": timeout})))
     };
-    Value::Array(rules.iter().map(one).collect())
+    Value::Array(rules.iter().flat_map(both).collect())
 }
 /// Name of the route table for requests without TLS. Each host with TLS has its own.
 const PLAIN: &str = "e-http";
@@ -894,14 +1066,21 @@ fn manager(table: &str, https: bool) -> Value {
         "merge_slashes": true,
         "path_with_escaped_slashes_action": "REJECT_REQUEST",
         "server_name": "kermanich",
-        "common_http_protocol_options": {"idle_timeout": "300s", "headers_with_underscores_action": "REJECT_REQUEST"},
+        "common_http_protocol_options": {"idle_timeout": "60s", "headers_with_underscores_action": "REJECT_REQUEST"},
         "request_headers_timeout": "10s",
         "upgrade_configs": [{"upgrade_type": "websocket"}],
         "codec_type": if https { "AUTO" } else { "HTTP1" },
     });
     mesh::manager(table, true, more)
 }
-fn edge_listeners(e: &Edge, certificates: &[String]) -> Vec<Value> {
+fn edge_listeners(e: &Edge, certificates: &[String], node: &str) -> Vec<Value> {
+    let manager = |table: &str, https: bool| {
+        let mut m = manager(table, https);
+        if let Some(t) = &e.tracing {
+            mesh::traced(&mut m, t, node, None);
+        }
+        m
+    };
     let chains: Vec<Value> = e
         .hosts
         .iter()
@@ -961,7 +1140,7 @@ mod tests {
         }
     }
     fn edge(hosts: Vec<EdgeHost>) -> Edge {
-        Edge { revision: 1, http_port: 80, https_port: 8444, hosts }
+        Edge { revision: 1, http_port: 80, https_port: 8444, hosts, tracing: None }
     }
     #[test]
     fn refuses_double_and_wrong_hosts() {
@@ -973,9 +1152,17 @@ mod tests {
         }
     }
     #[test]
+    fn copies_come_first_and_go_last() {
+        let d = Drawing { resting: ["s-old.json".to_owned()].into(), ..Default::default() };
+        let files = ["s-new.json", "cds.json", "r-1.json", "lds.json", "s-old.json"];
+        assert!(files.is_sorted_by(|a, b| d.turn(a) < d.turn(b)));
+        assert_eq!((d.turn("cert-1.crt"), d.turn("e-http.json")), (Turn::Copies, Turn::Routes));
+    }
+    #[test]
     fn exact_before_long_before_short() {
         let r = routes(&host("a", &["x"], &["/", "/api/", "/api/v2/", "/health"]), &BTreeMap::new());
-        let m: Vec<_> = r.as_array().unwrap().iter().map(|r| r["match"].clone()).collect();
+        // Each comes twice: first for requests that only read.
+        let m: Vec<_> = r.as_array().unwrap().iter().skip(1).step_by(2).map(|r| r["match"].clone()).collect();
         assert_eq!(
             m,
             [

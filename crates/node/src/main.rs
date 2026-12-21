@@ -16,11 +16,13 @@ mod neighbours;
 mod net;
 mod node;
 mod numbers;
+mod reserve;
 mod sandbox;
 mod seccomp;
 mod secrets;
 mod sessions;
 mod settings;
+mod space;
 mod sys;
 mod traffic;
 mod tunnel;
@@ -80,8 +82,14 @@ fn agent() -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     rt.block_on(async {
+        reserve::room(&s);
         let n = node::Node::new(s).map_err(|e| e.to_string())?;
-        sandbox::prepare_group().map_err(|e| format!("control groups (version 2 is needed): {e}"))?;
+        reserve::prepare_group().map_err(|e| format!("control groups (version 2 is needed): {e}"))?;
+        reserve::weigh_disks(&n.s.data);
+        // Copies go on without it, as they did before there was one.
+        if let Err(e) = space::Space::new(&n.s.data).prepare(n.s.scratch) {
+            log!("ALERT scratch space of copies has no limit and can fill the disk: {e}");
+        }
         if let Err(e) = net::prepare_host() {
             log!("network: {e}");
         }
@@ -89,6 +97,7 @@ fn agent() -> Result<(), String> {
         n.recover().await;
         tokio::spawn(dns::keep_serving(n.names.clone(), format!("{}.internal", n.s.installation)));
         tokio::spawn(node::look_after(n.clone()));
+        tokio::spawn(node::look_at_disks(n.clone()));
         tokio::spawn(neighbours::serve(n.clone()));
         tokio::spawn(neighbours::ask_all(n.clone()));
         if n.s.joined.is_some() {

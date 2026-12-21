@@ -15,9 +15,12 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs, io,
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::{Duration, SystemTime},
 };
+use tokio::io::AsyncWrite;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Image {
@@ -109,9 +112,14 @@ fn transport(plain_http: &[String], config: ClientConfig) -> Result<Client, reqw
             if !allowed(r.url(), &plain) {
                 return Err(format!("{} is refused: {no}", r.url()).into());
             }
+            // `oci-client` collects everything except layers in memory, however much comes.
+            let large = r.url().path().contains("/blobs/");
             let answer = c.execute(r).await?;
             let at = http::Uri::try_from(answer.url().as_str());
-            let mut answer = http::Response::from(answer).map(Body::wrap);
+            let mut answer = http::Response::from(answer).map(|b| match large {
+                true => Body::wrap(b),
+                false => Body::wrap(http_body_util::Limited::new(b, 8 << 20)),
+            });
             if let Ok(at) = at {
                 answer.extensions_mut().insert(EffectiveUrl(at));
             }
@@ -176,8 +184,18 @@ impl Images {
         if m.config.size > 8 << 20 || m.layers.len() > 500 {
             return Err("the image has too many layers or too large a configuration".into());
         }
-        let mut raw = Vec::new();
+        let all = m.layers.iter().try_fold(0, |n: u64, l| n.checked_add(u64::try_from(l.size).ok()?));
+        let room = sys::disk(&self.dir).0;
+        match all {
+            Some(n) if n <= crate::unpack::MAX_BYTES && n < room => {}
+            Some(n) => {
+                return Err(format!("the image has {} MiB and the disk {} MiB free", n >> 20, room >> 20));
+            }
+            None => return Err("the manifest has a layer of impossible size".into()),
+        }
+        let mut raw = Limited::new(Vec::new(), &m.config);
         self.client.pull_blob(&name, &m.config, &mut raw).await.map_err(err)?;
+        let raw = raw.to;
         let c: ConfigFile = serde_json::from_slice(&raw).map_err(|e| format!("image configuration: {e}"))?;
         let layers: Option<Vec<String>> =
             c.rootfs.diff_ids.iter().map(|d| plain(d).map(str::to_owned)).collect();
@@ -199,18 +217,24 @@ impl Images {
         let (file, tree) = (part.0.join("blob"), part.0.join("tree"));
         fs::create_dir_all(&tree).map_err(|e| e.to_string())?;
         let out = tokio::fs::File::create(&file).await.map_err(|e| e.to_string())?;
-        self.client.pull_blob(name, blob, out).await.map_err(|e| e.to_string())?;
+        let out = Limited::new(out, blob);
+        tokio::select! {
+            r = self.client.pull_blob(name, blob, out) => r.map_err(|e| e.to_string())?,
+            why = self.full() => return Err(why),
+        }
         let input = fs::File::open(&file).map_err(|e| e.to_string())?;
-        let out = tokio::process::Command::new("/proc/self/exe")
+        let unpack = tokio::process::Command::new("/proc/self/exe")
             .arg("unpack")
             .arg(&tree)
             .arg(plain)
             .env_clear()
             .stdin(input)
             .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| e.to_string())?;
+            .output();
+        let out = tokio::select! {
+            r = unpack => r.map_err(|e| e.to_string())?,
+            why = self.full() => return Err(why),
+        };
         if !out.status.success() {
             let why = String::from_utf8_lossy(&out.stderr);
             return Err(format!("layer {}: {}", blob.digest, why.trim()));
@@ -230,6 +254,15 @@ impl Images {
         .map_err(|e| e.to_string())
     }
 
+    /// Ends when the disk is nearly full. An image must not take the room of the store.
+    async fn full(&self) -> String {
+        loop {
+            if let Some(why) = crate::space::nearly_full(&self.dir) {
+                return why;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
     /// Removes images that no copy on this node uses, oldest first, until `enough` says so.
     /// `used` must be complete: the caller gives up when it could not read every assignment.
     pub fn clean(
@@ -272,6 +305,33 @@ impl Images {
             }
         }
         Ok(())
+    }
+}
+/// Takes no more than the manifest promised. `oci-client` looks at the digest when the registry stops
+/// sending, and a hostile one never does.
+struct Limited<W> {
+    to: W,
+    left: u64,
+}
+impl<W> Limited<W> {
+    fn new(to: W, blob: &OciDescriptor) -> Limited<W> {
+        Limited { to, left: u64::try_from(blob.size).unwrap_or(0) }
+    }
+}
+impl<W: AsyncWrite + Unpin> AsyncWrite for Limited<W> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        if b.len() as u64 > self.left {
+            return Poll::Ready(Err(io::Error::other("the registry sends more than the manifest says")));
+        }
+        let r = std::task::ready!(Pin::new(&mut self.to).poll_write(cx, b));
+        self.left -= r.as_ref().map_or(0, |n| *n as u64);
+        Poll::Ready(r)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.to).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.to).poll_shutdown(cx)
     }
 }
 /// Folder of one download, removed in every case.
@@ -327,6 +387,68 @@ mod tests {
         im.clean(&used, Duration::ZERO, || false).unwrap();
         assert!(!dir.join("ready/ib").exists() && !im.layer("b").exists());
         assert!(dir.join("ready/ia").exists() && im.layer("a").exists() && im.layer("base").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    /// A registry that says little in the manifest and then sends without end.
+    #[tokio::test]
+    async fn a_registry_cannot_send_without_end() {
+        use sha2::Digest;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::tls();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        let blob = format!("sha256:{}", "c".repeat(64));
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": blob, "size": 1000},
+            "layers": [],
+        })
+        .to_string();
+        let good = format!("{at}/a@sha256:{}", hex(&sha2::Sha256::digest(&manifest)));
+        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (text, count) = (manifest.clone(), sent.clone());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let (text, count) = (text.clone(), count.clone());
+                tokio::spawn(async move {
+                    let mut b = vec![0; 8192];
+                    let n = s.read(&mut b).await.unwrap();
+                    let ask = String::from_utf8_lossy(&b[..n]).into_owned();
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\n\
+                        Connection: close\r\n";
+                    if ask.contains("/manifests/") && !ask.contains("/endless/") {
+                        let t = format!("{head}Content-Length: {}\r\n\r\n{text}", text.len());
+                        s.write_all(t.as_bytes()).await.unwrap();
+                        return;
+                    }
+                    if ask.contains("/manifests/") || ask.contains("/blobs/") {
+                        s.write_all(format!("{head}\r\n").as_bytes()).await.unwrap();
+                        // 64 MiB stand for everything that comes after them.
+                        while count.load(std::sync::atomic::Ordering::Relaxed) < 64 << 20 {
+                            if s.write_all(&[b' '; 4096]).await.is_err() {
+                                return;
+                            }
+                            count.fetch_add(4096, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return;
+                    }
+                    let t = format!("{head}Content-Length: 2\r\n\r\n{{}}");
+                    s.write_all(t.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("kerm-endless-{}", std::process::id()));
+        let images = Images::new(dir.clone(), std::slice::from_ref(&at)).unwrap();
+        let bad = format!("{at}/endless/a@sha256:{}", "d".repeat(64));
+        for (image, most) in [(good, 8 << 20), (bad, 24 << 20)] {
+            sent.store(0, std::sync::atomic::Ordering::Relaxed);
+            let (code, why) = images.get(&image).await.unwrap_err();
+            let n = sent.load(std::sync::atomic::Ordering::Relaxed);
+            // What lies in the buffers of both sides comes on top.
+            assert!(n < most, "{n} bytes were taken from {image}: {code} {why}");
+            assert_eq!(code, "ImageUnavailable", "{why}");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

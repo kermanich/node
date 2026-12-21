@@ -1,6 +1,6 @@
 //! Paths and the two settings files.
 use crate::joining;
-use kermanich_model::{Id, Value};
+use kermanich_model::{Id, Value, units};
 use kermanich_proto::join::Accepted;
 use std::{fs, io, net::Ipv4Addr, path::PathBuf};
 
@@ -20,9 +20,19 @@ pub struct Settings {
     pub plain_http: Vec<String>,
     /// LVM volume group for volumes. Without one, a file of 50 GiB is used, for `dev` only.
     pub volume_group: Option<String>,
+    /// `volumesPromise: 1.5`: how much more may be promised to volumes than the disk has. 1 without it.
+    pub volumes_promise: f64,
     pub envoy: String,
+    /// `edgeConnections`: how many connections from outside the proxy takes at once, for each of its ports.
+    pub edge_connections: u32,
     /// Under which other nodes reach this one, if it is not the one that leads to the core.
     pub address: Option<Ipv4Addr>,
+    /// `reserve: {cpu: 500m, memory: 2Gi}`: what the system and the core keep, instead of our guess.
+    pub keep: (Option<u64>, Option<u64>),
+    /// `scratch: 40Gi`: the part of the disk for scratch space of copies. 0: no limit, as in build 1.
+    pub scratch: Option<u64>,
+    /// `programs: false`. Only a core that has never seen this machine listens to it.
+    pub closed: bool,
     /// This machine runs no core of its own and has joined one.
     pub joined: Option<Accepted>,
 }
@@ -32,6 +42,10 @@ pub const ENVOY: &str =
     "docker.io/envoyproxy/envoy@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded";
 
 impl Settings {
+    /// The courier: beside the core, or on a machine that joined, the agent's own way to a core's.
+    pub fn courier(&self) -> PathBuf {
+        if self.joined.is_some() { &self.run } else { &self.peers }.join("courier.sock")
+    }
     pub fn data() -> PathBuf {
         path("KERMANICH_DATA", "/var/lib/kermanich-node")
     }
@@ -72,7 +86,45 @@ impl Settings {
             Some(Ok(a)) => Some(a),
             Some(Err(_)) => return Err("node.yaml: `address` is not an IPv4 address".into()),
         };
+        let keep = |k: &str, read: fn(&str) -> Option<u64>| match own.get("reserve").and_then(|r| r.get(k)) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Int(n)) => read(&n.to_string()).map(Some).ok_or(k.to_owned()),
+            Some(v) => v.as_text().and_then(read).map(Some).ok_or(k.to_owned()),
+        };
+        let scratch = match own.get("scratch") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(0)) => Some(0),
+            Some(v) => {
+                let n = v.as_text().and_then(units::size);
+                Some(n.ok_or("node.yaml: `scratch` is not like 40Gi")?)
+            }
+        };
+        let wrong = |k: String| format!("node.yaml: `reserve.{k}` is not like 500m or 2Gi");
+        let keep = (keep("cpu", units::cpu).map_err(wrong)?, keep("memory", units::size).map_err(wrong)?);
+        let volumes_promise = match own.get("volumesPromise") {
+            None | Some(Value::Null) => 1.0,
+            Some(v) => {
+                let t = v
+                    .as_text()
+                    .map_or_else(|| v.to_json().map(|j| j.to_string()).unwrap_or_default(), str::to_owned);
+                let n = t.parse().ok().filter(|n| (1.0..=10.0).contains(n));
+                n.ok_or("node.yaml: `volumesPromise` is a number from 1 to 10")?
+            }
+        };
+        let edge_connections = match own.get("edgeConnections") {
+            None | Some(Value::Null) => 4000,
+            Some(Value::Int(n @ 100..=100_000)) => *n as u32,
+            Some(_) => return Err("node.yaml: `edgeConnections` is a number from 100 to 100000".into()),
+        };
+        let closed = match own.get("programs") {
+            None | Some(Value::Null) => false,
+            Some(v) => !v.as_bool().ok_or("node.yaml: `programs` is true or false")?,
+        };
         Ok(Settings {
+            keep,
+            volumes_promise,
+            scratch,
+            closed,
             peers: path("KERMANICH_RUN", "/run/kermanich"),
             run: path("KERMANICH_NODE_RUN", "/run/kermanich-node"),
             data: Settings::data(),
@@ -83,6 +135,7 @@ impl Settings {
             plain_http,
             volume_group: text(&own, "volumeGroup"),
             envoy: text(&own, "envoyImage").unwrap_or_else(|| ENVOY.into()),
+            edge_connections,
             address,
             joined: None,
         })

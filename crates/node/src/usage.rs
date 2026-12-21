@@ -80,6 +80,7 @@ pub async fn keep_telling(n: Arc<Node>) {
                 }
             }
             Pulse {
+                pool: *me.pool.lock().unwrap(),
                 memory_free: sys::meminfo("MemAvailable"),
                 disk_free,
                 disk_size,

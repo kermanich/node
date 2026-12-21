@@ -108,13 +108,14 @@ pub async fn order(c: &Arc<Core>) {
     );
     c.assign(&a);
     c.ready(&a.copy).await;
-    let file = format!("/var/lib/kermanich-node/copies/{}/scratch/s/log", a.copy);
+    let file = format!("/var/lib/kermanich-node/scratch/{}/scratch/s/log", a.copy);
     assert_eq!(sh(&format!("cat {file}")), "first up\nfetch run\nsecond up\nmain up");
     // The folder goes away with the copy, so a second name for the file is kept.
-    sh(&format!("ln -f {file} /var/lib/kermanich-node/order.log"));
+    sh(&format!("ln -f {file} /var/lib/kermanich-node/scratch/order.log"));
     c.stop(&a.copy);
     c.gone(&a.copy).await;
-    let log = sh("cat /var/lib/kermanich-node/order.log; rm /var/lib/kermanich-node/order.log");
+    let log =
+        sh("cat /var/lib/kermanich-node/scratch/order.log; rm /var/lib/kermanich-node/scratch/order.log");
     let ends: Vec<&str> =
         log.lines().filter(|l| l.contains(" end ")).map(|l| l.split(' ').next().unwrap()).collect();
     assert_eq!(ends, ["main", "second", "first"], "{log}");
@@ -402,7 +403,7 @@ pub async fn edge(c: &Arc<Core>) {
         http,
         rules,
     };
-    let config = |revision, hosts| Edge { revision, http_port: 80, https_port: 443, hosts };
+    let config = |revision, hosts| Edge { revision, http_port: 80, https_port: 443, hosts, tracing: None };
     let good = vec![
         host("Route/shop", "shop.example.test", HttpMode::Redirect, vec![rule("/", &ia), rule("/api/", &ib)]),
         host("Route/plain", "plain.example.test", HttpMode::Serve, vec![rule("/", &ia)]),

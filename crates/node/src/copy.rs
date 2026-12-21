@@ -18,13 +18,19 @@ use tokio::{
 /// What is on disk about a copy, next to its assignment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Kept {
+    /// The only one without a default: a job whose step is unknown might run twice.
     pub step: Step,
+    #[serde(default)]
     pub slot: Option<u8>,
     /// Last known result of the checks. It stays while nobody checks.
+    #[serde(default)]
     pub ready: bool,
     /// Containers that passed `started`, with the number of that start.
+    #[serde(default)]
     pub started: BTreeMap<String, u32>,
+    #[serde(default)]
     pub job: Option<kermanich_hold::plan::JobEnd>,
+    #[serde(default)]
     pub restarts: u32,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -54,8 +60,8 @@ pub struct Held {
 }
 
 pub trait Host: Send + Sync + 'static {
-    /// Written to disk before this returns.
-    fn save(&self, copy: &Id, k: &Kept) -> impl Future<Output = ()> + Send;
+    /// Written to disk before this returns without an error.
+    fn save(&self, copy: &Id, k: &Kept) -> impl Future<Output = Result<(), String>> + Send;
     fn slot(&self, copy: &Id) -> Option<u8>;
     /// Images and envelope. May take long and may be dropped at any point.
     fn fetch(&self, a: &Assignment) -> impl Future<Output = Result<(), Trouble>> + Send;
@@ -88,6 +94,11 @@ pub trait Host: Send + Sync + 'static {
 }
 
 const REBUILD_AFTER: u32 = 5;
+
+/// What `fetch` depends on.
+fn needs(a: &Assignment) -> (Vec<&String>, &Vec<kermanich_proto::secrets::VersionRef>, bool) {
+    (a.containers.iter().map(|c| &c.image).collect(), &a.secrets, a.certificate)
+}
 
 pub struct Worker<H> {
     h: Arc<H>,
@@ -144,7 +155,7 @@ impl<H: Host> Worker<H> {
         }
     }
     async fn save(&self) {
-        self.h.save(&self.a.copy, &self.k).await;
+        let _ = self.h.save(&self.a.copy, &self.k).await;
     }
     /// Takes in everything that has arrived. True when the copy has to stop.
     fn told_to_stop(&mut self, m: Option<Msg>) -> bool {
@@ -262,27 +273,44 @@ impl<H: Host> Worker<H> {
         }
         let slot = self.k.slot.ok_or(("NoAddress", "every address of this node is in use".to_owned()))?;
         self.say(Phase::Starting, "", "");
-        loop {
+        'fetch: loop {
             let (h, a) = (self.h.clone(), self.a.clone());
-            tokio::select! {
-                r = h.fetch(&a) => {
-                    r?;
-                    break;
-                }
-                m = self.inbox.recv() => {
-                    let closed = m.is_none();
-                    if self.told_to_stop(m) {
-                        return Ok(None);
+            let mut fetch = std::pin::pin!(h.fetch(&a));
+            loop {
+                tokio::select! {
+                    r = &mut fetch => {
+                        r?;
+                        break 'fetch;
                     }
-                    if closed {
-                        std::future::pending::<()>().await;
+                    m = self.inbox.recv() => {
+                        let closed = m.is_none();
+                        if self.told_to_stop(m) {
+                            return Ok(None);
+                        }
+                        // Only other needs begin again. News come all the time in a busy cell, and an
+                        // image that takes longer than the pause between them would never arrive.
+                        if needs(&a) != needs(&self.a) {
+                            continue 'fetch;
+                        }
+                        if closed {
+                            std::future::pending::<()>().await;
+                        }
                     }
                 }
             }
         }
         self.k.started.clear();
         self.h.build(&self.a, slot).await?;
-        self.step(Step::Running).await;
+        if self.k.step < Step::Running {
+            self.k.step = Step::Running;
+            if let Err(e) = self.h.save(&copy, &self.k).await
+                && self.a.restart != Restart::Always
+            {
+                // Without this note it would run a second time after a power cut. Nothing has started yet.
+                self.k.step = Step::Prepare;
+                return Err(("DiskProblem", format!("cannot write down that it runs: {e}")));
+            }
+        }
         for _ in 0..100 {
             if let Some(h) = self.h.hold(&copy).await {
                 return Ok(Some(h));
@@ -478,9 +506,13 @@ impl<H: Host> Worker<H> {
     /// Report, leave the service rules, signal, kill, and only then "gone".
     async fn stop(&mut self, held: Option<Held>) {
         let copy = self.a.copy.clone();
-        self.k.ready = false;
+        let served = std::mem::take(&mut self.k.ready) && !matches!(self.a.restart, Restart::Never { .. });
         self.say(Phase::Leaving, "", "");
         self.h.traffic(&copy, None).await;
+        if served {
+            // What was on its way when the lists changed still has to arrive.
+            sleep(SETTLE).await;
+        }
         if let Some(mut h) = held {
             let mut status = held_status(&mut h.status);
             self.end(&h, &mut status).await;
@@ -529,6 +561,9 @@ impl<H: Host> Worker<H> {
         self.gone().await;
     }
 }
+/// Between "nobody sends anything new" and the signal to end. A program that is told to end closes its
+/// door at once, also to connections that the kernel has accepted and it has not seen yet.
+const SETTLE: Duration = Duration::from_millis(500);
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// Takes the receiver out, so that the rest of `Held` can still be used.

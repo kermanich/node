@@ -37,6 +37,20 @@ impl Crun {
         c
     }
 }
+/// The holder has one thread, and meanwhile nobody reads logs or orders. So it does not wait for a program
+/// that hangs on a disk. Once that one ends, the holder collects it like every other child.
+fn ends_within(mut c: Command, limit: Duration) -> bool {
+    let Ok(mut child) = c.spawn() else { return true };
+    let until = Instant::now() + limit;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() > until {
+            let _ = child.kill();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    true
+}
 impl Runtime for Crun {
     fn run(&self, name: &str, bundle: &Path, out: OwnedFd, err: OwnedFd) -> io::Result<i32> {
         let (log, pid) = (bundle.join("crun.log"), bundle.join("pid"));
@@ -59,8 +73,7 @@ impl Runtime for Crun {
                 Some(s) => break s.success(),
                 None if Instant::now() > until => {
                     child.kill()?;
-                    child.wait()?;
-                    break false;
+                    return Err(io::Error::other("crun did not start it within 60 s"));
                 }
                 None => std::thread::sleep(Duration::from_millis(3)),
             }
@@ -73,13 +86,11 @@ impl Runtime for Crun {
         Err(io::Error::other(why))
     }
     fn remove(&self, name: &str) {
-        let _ = self
-            .command(None)
-            .args(["delete", "--force", name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let mut c = self.command(None);
+        c.args(["delete", "--force", name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if !ends_within(c, Duration::from_secs(10)) {
+            eprintln!("crun did not forget `{name}` within 10 s");
+        }
     }
     fn exec(&self, name: &str, sub: &str, terminal: bool, argv: &[String]) -> Command {
         let mut c = self.command(None);
@@ -150,5 +161,17 @@ pub mod cgroup {
     pub fn oom_kills(dir: &Path) -> u64 {
         let e = fs::read_to_string(dir.join("memory.events")).unwrap_or_default();
         e.lines().find_map(|l| l.strip_prefix("oom_kill ")?.parse().ok()).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nobody_waits_for_a_program_that_hangs() {
+        let (begin, mut c) = (Instant::now(), Command::new("sleep"));
+        c.arg("30");
+        assert!(!ends_within(c, Duration::from_millis(200)) && begin.elapsed() < Duration::from_secs(5));
+        assert!(ends_within(Command::new("true"), Duration::from_secs(5)));
     }
 }

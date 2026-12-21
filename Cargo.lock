@@ -1046,6 +1046,7 @@ dependencies = [
  "hickory-proto",
  "hpke",
  "http",
+ "http-body-util",
  "idna_adapter",
  "kermanich-file",
  "kermanich-hold",

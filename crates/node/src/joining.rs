@@ -5,6 +5,7 @@ use kermanich_proto::{
     join::*,
     node::*,
     tls::{Dialer, Purpose, SecretKey},
+    version::Program,
     wire::Link,
 };
 use serde::{Deserialize, Serialize};
@@ -133,7 +134,7 @@ const SMALLEST: u32 = 1280;
 /// Facts about this machine that the core has to know.
 pub fn hello(s: &Settings, key: &SecretKey) -> Hello {
     let text = |p: &str| fs::read_to_string(p).unwrap_or_default().trim().to_owned();
-    let cpus = std::thread::available_parallelism().map_or(1, |c| c.get() as u64);
+    let room = crate::reserve::room(s);
     let core = joined(&s.data).ok().flatten().and_then(|j| j.cores.first().map(|c| c.address));
     let own = s.address.or_else(|| own_address(core));
     Hello {
@@ -145,8 +146,8 @@ pub fn hello(s: &Settings, key: &SecretKey) -> Hello {
         protocol_max: PROTOCOL_MAX,
         platform: if cfg!(target_arch = "aarch64") { "linux/arm64" } else { "linux/amd64" }.into(),
         kernel: text("/proc/sys/kernel/osrelease"),
-        cpu_milli: cpus * 1000,
-        memory_bytes: sys::meminfo("MemTotal"),
+        cpu_milli: room.offered.cpu,
+        memory_bytes: room.offered.memory,
         slots: 252,
         address: net::node_address(),
         key: Some(key.public()),
@@ -157,6 +158,9 @@ pub fn hello(s: &Settings, key: &SecretKey) -> Hello {
         }),
         endpoint: own.map(|a| SocketAddr::from((a, tunnel::PORT))),
         packet_size: own.and_then(link_size).map_or(0, |m| m - m.min(TUNNEL_COST)),
+        whole: Some((room.whole.cpu, room.whole.memory)),
+        closed: s.closed,
+        program: Program::this(),
     }
 }
 

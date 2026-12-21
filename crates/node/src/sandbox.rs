@@ -4,6 +4,7 @@
 //! In memory, `/run/kermanich-node/copies/<id>/` is a `tmpfs` that is never swapped:
 //! `plan`, `hold.sock`, `crun/`, `ns/{user,net}`, `c/<container>/{config.json,files,root}`,
 //! `scratch/<name>`, `volumes/<id>`. On disk, `copies/<id>/` has `scratch`, `upper` and `logs`.
+use crate::space::{self, Space};
 use crate::{
     bundle::{self, Place},
     identity,
@@ -54,6 +55,7 @@ pub struct Sandbox {
     pub copy: String,
     pub run: PathBuf,
     pub keep: PathBuf,
+    pub space: Space,
     /// Largest packet of its link, 0 for the usual one.
     pub packet_size: u32,
 }
@@ -119,6 +121,7 @@ impl Sandbox {
         let first = if a.host.is_some() { 0 } else { slot.first_id() };
         self.memory(first).map_err(io)?;
         self.control_group().map_err(io)?;
+        let written = self.written(a, slot).map_err(io)?;
         let ns = self.run.join("ns");
         sys::make_namespaces(&ns, slot.first_id(), IDS).map_err(io)?;
         let user_ns = match a.host {
@@ -156,7 +159,8 @@ impl Sandbox {
             let (image, layers) = &images[i];
             let home = self.run.join("c").join(&c.name);
             let root = home.join("root");
-            self.root(&home, &root, &c.name, layers, user_ns.as_ref(), first).map_err(io)?;
+            self.root(&home, &root, &written.join("upper").join(&c.name), layers, user_ns.as_ref(), first)
+                .map_err(io)?;
             let file = |p: &str| {
                 let mut s = String::new();
                 let f = sys::open_inside(&root, p);
@@ -169,7 +173,7 @@ impl Sandbox {
             for name in ["hosts", "resolv.conf", "hostname"] {
                 binds.push((self.run.join(name), format!("/etc/{name}"), true));
             }
-            for s in self.scratch(c, first).map_err(io)? {
+            for s in self.scratch(c, &written.join("scratch"), first).map_err(io)? {
                 binds.push(s);
             }
             for f in a.host.iter().flat_map(|h| &h.folders).filter(|f| f.container == c.name) {
@@ -246,13 +250,24 @@ impl Sandbox {
         }
         dir(&self.run.join("crun"), 0o700)
     }
+    /// Folder on disk for scratch space and the written layer. A copy that was made before there was a
+    /// space for all keeps its own folder.
+    fn written(&self, a: &Assignment, slot: Slot) -> io::Result<PathBuf> {
+        let old = ["scratch", "upper"].iter().any(|d| self.keep.join(d).exists());
+        let Some(home) = self.space.of(&self.copy).filter(|_| !old) else { return Ok(self.keep.clone()) };
+        let on_disk = a.containers.iter().flat_map(|c| &c.scratch).filter(|s| !s.memory);
+        // Containers that share one by name each bring its size.
+        let sizes: BTreeMap<&str, u64> = on_disk.map(|s| (s.name.as_str(), s.bytes)).collect();
+        self.space.limit(&home, slot.first_id(), sizes.values().sum::<u64>() + space::BESIDE)?;
+        Ok(home)
+    }
     fn file(&self, p: &Path, b: &[u8], mode: u32, owner: (u32, u32)) -> io::Result<()> {
         fs::write(p, b)?;
         fs::set_permissions(p, fs::Permissions::from_mode(mode))?;
         sys::chown(p, owner.0, owner.1)
     }
     fn control_group(&self) -> io::Result<()> {
-        prepare_group()?;
+        crate::reserve::prepare_group()?;
         let g = self.group();
         dir(&g.join("hold"), 0o755)?;
         fs::write(g.join("cgroup.subtree_control"), "+cpu +memory +pids +io")
@@ -263,14 +278,13 @@ impl Sandbox {
         &self,
         home: &Path,
         root: &Path,
-        name: &str,
+        upper: &Path,
         layers: &[PathBuf],
         user_ns: Option<&fs::File>,
         first: u32,
     ) -> io::Result<()> {
         dir(home, 0o711)?;
         dir(root, 0o711)?;
-        let upper = self.keep.join("upper").join(name);
         let (u, w) = (upper.join("u"), upper.join("w"));
         dir(&u, 0o755)?;
         dir(&w, 0o755)?;
@@ -296,7 +310,7 @@ impl Sandbox {
         }
         Ok(())
     }
-    fn scratch(&self, c: &Container, first: u32) -> io::Result<Extra> {
+    fn scratch(&self, c: &Container, on_disk: &Path, first: u32) -> io::Result<Extra> {
         let mut all = c.scratch.clone();
         if !all.iter().any(|s| s.path == "/tmp") {
             let name = format!("tmp.{}", c.name);
@@ -313,7 +327,7 @@ impl Sandbox {
                     let options = [("size", size.as_str()), ("noswap", "")];
                     sys::mount_new("tmpfs", &at, &options, M::MOUNT_ATTR_NOSUID | M::MOUNT_ATTR_NODEV)?;
                 } else {
-                    let disk = self.keep.join("scratch").join(&name);
+                    let disk = on_disk.join(&name);
                     dir(&disk, 0o711)?;
                     sys::bind(&disk, &at)?;
                 }
@@ -372,10 +386,11 @@ impl Sandbox {
         }
         cgroup::remove(&g)?;
         if all {
-            for d in ["scratch", "upper"] {
-                match fs::remove_dir_all(self.keep.join(d)) {
+            let own = ["scratch", "upper"].map(|d| self.keep.join(d));
+            for d in own.into_iter().chain(self.space.of(&self.copy)) {
+                match fs::remove_dir_all(&d) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                        log!("copy {}: cannot remove {d}: {e}", self.copy)
+                        log!("copy {}: cannot remove {}: {e}", self.copy, d.display())
                     }
                     _ => {}
                 }
@@ -383,17 +398,6 @@ impl Sandbox {
         }
         Ok(())
     }
-}
-
-/// The group of all copies. It leaves memory for the system, so programs cannot starve the agent.
-pub fn prepare_group() -> io::Result<()> {
-    let g = cgroup::path(GROUP);
-    fs::write(cgroup::path("cgroup.subtree_control"), "+cpu +memory +pids +io")?;
-    dir(&g, 0o755)?;
-    fs::write(g.join("cgroup.subtree_control"), "+cpu +memory +pids +io")?;
-    let total = sys::meminfo("MemTotal");
-    let kept = (total / 20).max(512 << 20).min(total / 4);
-    fs::write(g.join("memory.max"), (total - kept).to_string())
 }
 
 /// A new volume is empty and belongs to root. It is given to the program that uses it first.

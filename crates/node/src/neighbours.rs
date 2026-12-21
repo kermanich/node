@@ -151,7 +151,7 @@ pub async fn serve(n: Arc<Node>) {
         };
         while let Ok((s, from)) = l.accept().await {
             let IpAddr::V4(from) = from.ip() else { continue };
-            let peer = n.traffic.lock().unwrap().network().peers.iter().find(|p| p.address == from).cloned();
+            let peer = n.front.lock().unwrap().peers.iter().find(|p| p.address == from).cloned();
             let Some(p) = peer else { continue };
             let n = n.clone();
             tokio::spawn(async move { answer(&n, p.node, s).await });
@@ -168,7 +168,7 @@ async fn answer(n: &Node, node: Id, s: TcpStream) {
     let mut changed = n.neighbours.changed.subscribe();
     let mut last = None;
     loop {
-        let here = n.traffic.lock().unwrap().standings();
+        let here = n.front.lock().unwrap().standings.clone();
         let say = Says::Here((last.as_ref() != Some(&here)).then(|| here.clone()));
         last = Some(here);
         if l.out.send(say).await.is_err() {
@@ -204,7 +204,7 @@ async fn answer(n: &Node, node: Id, s: TcpStream) {
 pub async fn ask_all(n: Arc<Node>) {
     let mut tasks: BTreeMap<Id, (Peer, tokio::task::AbortHandle)> = BTreeMap::new();
     loop {
-        let peers = n.traffic.lock().unwrap().network().peers.clone();
+        let peers = n.front.lock().unwrap().peers.clone();
         tasks.retain(|id, (_, t)| {
             let stays = peers.iter().any(|p| p.node == *id);
             if !stays {

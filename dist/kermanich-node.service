@@ -15,9 +15,16 @@ KillMode=process
 OOMScoreAdjust=-900
 # Programs cannot take this from the agent.
 MemoryMin=64M
+# It needs about 60 MiB. If it ever takes much more, it starts again and programs go on, instead of the kernel
+# killing programs for it. Files that an image is unpacked from count too, but the kernel drops those.
+MemoryMax=1G
+# A helper that was killed is no reason to end.
+OOMPolicy=continue
 # Otherwise glibc gives many threads a pool of their own and keeps what they once took.
 Environment=MALLOC_ARENA_MAX=2
 CPUWeight=1000
+IOWeight=1000
+Slice=kermanich.slice
 LimitNOFILE=65536
 # Mounts of copies must be visible to the machine, so there are no private mounts here.
 TasksMax=infinity

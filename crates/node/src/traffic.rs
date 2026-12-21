@@ -12,7 +12,7 @@ use crate::{
 use kermanich_hold::plan::{read_json, write_file, write_json};
 use kermanich_model::Id;
 use kermanich_proto::{
-    network::NetworkState,
+    network::{NetworkState, Peer},
     node::{Service, Services, Target},
 };
 use serde::{Deserialize, Serialize};
@@ -24,8 +24,8 @@ use std::{
     net::Ipv4Addr,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, RwLock},
-    time::Duration,
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 
 /// Names that the resolver answers. Shared with it.
@@ -65,12 +65,44 @@ pub struct Traffic {
     known: Option<BTreeSet<Ipv4Addr>>,
     /// The last network that came did not fit, and why. New copies wait.
     pub stuck: Option<String>,
+    /// The state that did not fit. Tried again, because the reason may pass.
+    pub wanted: Option<Wanted>,
+    /// Nobody knows what the network permits, so `network` is a closed one that we made up.
+    pub blind: bool,
+    /// The kernel may not have what is noted here.
+    behind: bool,
+    /// Stands for a kernel that takes no rules.
+    #[cfg(test)]
+    refuses: bool,
+    pub front: Arc<Mutex<Front>>,
     edge: Option<EdgePorts>,
     node: Id,
     proxied: Proxied,
     nft: Option<Child>,
     serial: u64,
     now: String,
+}
+
+pub struct Wanted {
+    pub state: NetworkState,
+    pub tries: u32,
+    pub next: Instant,
+}
+impl Wanted {
+    /// 10 s, 20 s and so on, up to about 5 minutes.
+    pub fn new(state: NetworkState, tries: u32) -> Wanted {
+        Wanted { state, tries, next: Instant::now() + Duration::from_secs(10 << tries.min(5)) }
+    }
+}
+/// What others ask for all the time. They must not wait for `Traffic`, which is held while the kernel takes
+/// rules: the node would look dead to its neighbours.
+#[derive(Default)]
+pub struct Front {
+    pub standings: Here,
+    pub peers: Vec<Peer>,
+    /// Revisions in force.
+    pub services: u64,
+    pub network: u64,
 }
 
 /// Takes the new list, except where it looks like an accident. Returns what was kept.
@@ -380,21 +412,28 @@ impl Traffic {
     ) -> io::Result<Traffic> {
         let file = data.join("services");
         // With a damaged file the rules in the kernel stay as they are until the core sends a list.
-        let (saved, mut damaged): (Saved, bool) = match read_json(&file) {
+        let (saved, damaged): (Saved, bool) = match read_json(&file) {
             Ok(s) => (s.unwrap_or_default(), false),
             Err(e) => {
                 log!("services: the last list cannot be read: {e}");
                 (Saved::default(), true)
             }
         };
-        let network = read_json(&data.join("network")).unwrap_or_else(|e| {
-            // The rules in the kernel stay, see `damaged`.
-            log!("network: the last state cannot be read: {e}");
-            damaged = true;
-            None
+        let there = fs::read_dir(data.join("copies")).is_ok_and(|mut l| l.next().is_some());
+        let network = match read_json(&data.join("network")) {
+            Ok(None) if there => Err("it is not there".to_owned()),
+            Ok(n) => Ok(n.unwrap_or_default()),
+            Err(e) => Err(e.to_string()),
+        };
+        let blind = network.is_err();
+        let network = network.unwrap_or_else(|e| {
+            // The rules in the kernel stay, see `blind`. After a start of the machine there are none, and
+            // not to know what is permitted must not mean that everything is. New copies may start: they
+            // too are closed until a core says more.
+            log!("ALERT network: the last state cannot be read: {e}. Without a core nothing is let through");
+            NetworkState { enforce: true, ..Default::default() }
         });
-        let network = network.unwrap_or_default();
-        Ok(Traffic {
+        let t = Traffic {
             file,
             rules: run.join("rules.nft"),
             hosts,
@@ -407,13 +446,29 @@ impl Traffic {
             network,
             known: None,
             stuck: None,
+            wanted: None,
+            blind,
+            behind: true,
+            #[cfg(test)]
+            refuses: false,
             edge: None,
             node,
             proxied: Proxied::new(),
             nft: None,
             serial: std::process::id().into(),
             now: String::new(),
-        })
+            front: Arc::default(),
+        };
+        t.show();
+        Ok(t)
+    }
+    fn show(&self) {
+        *self.front.lock().unwrap() = Front {
+            standings: self.standings(),
+            peers: self.network.peers.clone(),
+            services: self.revision(),
+            network: self.network.revision,
+        };
     }
     pub fn revision(&self) -> u64 {
         self.services.as_ref().map_or(0, |s| s.revision)
@@ -426,11 +481,17 @@ impl Traffic {
         shares(s, port, self.view())
     }
     pub fn set_proxied(&mut self, p: Proxied) -> Result<(), String> {
-        if self.proxied == p {
+        if self.proxied == p && !self.behind {
             return Ok(());
         }
         self.proxied = p;
         self.apply()
+    }
+    /// A copy that nobody asks about any more.
+    pub fn forget(&mut self, copy: &Id) {
+        if !self.own.contains_key(copy) {
+            self.local.remove(copy);
+        }
     }
     /// Before the first `apply`.
     pub fn set_proxied_quietly(&mut self, p: Proxied) {
@@ -484,9 +545,15 @@ impl Traffic {
         keep(&new)?;
         self.far.retain(|n, _| new.peers.iter().any(|p| p.node == *n));
         let old = std::mem::replace(&mut self.network, new);
+        let blind = std::mem::take(&mut self.blind);
         if let Err(e) = self.apply() {
-            self.network = old;
-            keep(&self.network)?;
+            (self.network, self.blind) = (old, blind);
+            // Our guess of a closed network is nothing to write down.
+            if blind {
+                let _ = fs::remove_file(&file);
+            } else {
+                keep(&self.network)?;
+            }
             let _ = self.apply();
             return Err(e);
         }
@@ -494,9 +561,19 @@ impl Traffic {
     }
     pub fn set_own_quietly(&mut self, copy: &Id, who: (Ipv4Addr, Id)) {
         self.own.insert(copy.clone(), who);
+        self.show();
     }
     /// Takes one change in. The caller applies, after as many of them as there are.
     pub fn note(&mut self, c: Change) -> Done {
+        let d = self.take_in(c);
+        self.behind |= !d.known;
+        d
+    }
+    /// Something was noted that the kernel does not know yet, perhaps because it refused.
+    pub fn behind(&self) -> bool {
+        self.behind
+    }
+    fn take_in(&mut self, c: Change) -> Done {
         let (mut known, mut address) = (false, None);
         match c {
             Change::Local(copy, what) => {
@@ -544,9 +621,10 @@ impl Traffic {
     /// For copies that had gone before the start. The first `apply` takes it in.
     pub fn set_local_quietly(&mut self, copy: &Id, what: Local) {
         self.local.insert(copy.clone(), what);
+        self.show();
     }
     pub fn set_edge(&mut self, e: Option<EdgePorts>) -> Result<(), String> {
-        if self.edge == e {
+        if self.edge == e && !self.behind {
             return Ok(());
         }
         self.edge = e;
@@ -555,9 +633,21 @@ impl Traffic {
 
     /// Puts everything in force, read back from the kernel.
     pub fn apply(&mut self) -> Result<(), String> {
+        let r = self.bring();
+        self.behind = r.is_err();
+        self.show();
+        r
+    }
+    fn bring(&mut self) -> Result<(), String> {
+        #[cfg(test)]
+        if self.refuses {
+            return Err("refused".into());
+        }
         let all = self.network.copies.iter().map(|c| c.address);
         self.known = self.network.enforce.then(|| all.collect());
-        if self.damaged && sys::run("nft", &["--terse", "list", "table", "inet", "kermanich"]).is_ok() {
+        if (self.damaged || self.blind)
+            && sys::run("nft", &["--terse", "list", "table", "inet", "kermanich"]).is_ok()
+        {
             return Ok(());
         }
         let mut names: HashMap<String, Vec<Ipv4Addr>> = HashMap::new();
@@ -581,10 +671,17 @@ impl Traffic {
         fs::write(&self.rules, text).map_err(|e| format!("{}: {e}", self.rules.display()))?;
         for attempt in 0..2 {
             self.send(&self.rules.clone())?;
-            for _ in 0..100 {
+            for round in 0..100 {
                 if self.in_force() {
                     self.now = plain;
                     return Ok(());
+                }
+                // Whoever holds the rules makes others wait, so a refusal shall be known soon.
+                if round == 10
+                    && let Err(why) = sys::run("nft", &["--check", "--file", &self.rules.to_string_lossy()])
+                {
+                    self.now.clear();
+                    return Err(format!("the kernel did not take the rules: {why}"));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -887,5 +984,45 @@ mod tests {
         assert!(one.starts_with("127.0.0.1 localhost\n# kermanich") && one.contains("1.1.1.1 b.internal"));
         assert_eq!(hosts_text(&one, &names), one);
         assert_eq!(hosts_text(&one, &HashMap::new()), "127.0.0.1 localhost\n");
+    }
+    fn on_disk(name: &str) -> (PathBuf, impl Fn() -> Traffic) {
+        let d = std::env::temp_dir().join(format!("kerm-traffic-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("copies")).unwrap();
+        let at = d.clone();
+        let open = move || Traffic::new(&at, &at, at.join("hosts"), Names::default(), id(1)).unwrap();
+        (d, open)
+    }
+    /// After a start of the machine the kernel has no rules, so what is loaded then is all there is.
+    #[test]
+    fn a_network_that_cannot_be_read_is_closed() {
+        let (d, open) = on_disk("blind");
+        let t = open();
+        assert!(!t.network.enforce && t.stuck.is_none(), "a new machine");
+        fs::create_dir(d.join("copies/one")).unwrap();
+        let closed = |t: &Traffic| t.network.enforce && t.blind && t.stuck.is_none();
+        assert!(closed(&open()), "copies, but no file");
+        fs::write(d.join("network"), "{").unwrap();
+        assert!(closed(&open()), "half a file");
+        let fine = NetworkState { revision: 5, ..Default::default() };
+        write_json(&d.join("network"), &fine, 0o600).unwrap();
+        let t = open();
+        assert!(t.network == fine && t.stuck.is_none() && !t.blind);
+        fs::remove_dir_all(d).unwrap();
+    }
+    /// Here no kernel takes rules, because the test has no rights to change them.
+    #[test]
+    fn what_the_kernel_refused_is_not_known() {
+        let (d, open) = on_disk("refused");
+        let mut t = open();
+        t.refuses = true;
+        let t = Arc::new(Mutex::new(t));
+        let c = crate::changes::Changes::new(t.clone());
+        let own = || Change::Own(id(7), Some((Ipv4Addr::new(100, 64, 0, 7), id(70))));
+        for round in 0..2 {
+            assert!(c.put_now(own()).is_err(), "round {round}");
+        }
+        assert!(t.lock().unwrap().set_edge(None).is_err());
+        fs::remove_dir_all(d).unwrap();
     }
 }

@@ -112,12 +112,12 @@ pub fn layer(from: impl Read, root: &Path, bytes: u64, files: u64) -> io::Result
     };
     let mut plain = Hashed { from: plain, sum: Sha256::new(), left: bytes };
     let mut a = tar::Archive::new(&mut plain);
-    let mut dirs = Vec::new();
+    let (mut dirs, mut room) = (Vec::new(), bytes);
     for (n, e) in a.entries()?.enumerate() {
         if n as u64 >= files {
             return Err(bad(format!("more than {files} files")));
         }
-        entry(e?, root, &mut dirs)?;
+        entry(e?, root, &mut dirs, &mut room)?;
     }
     // Times of folders last, because filling them changes the time.
     for (p, t) in dirs.iter().rev() {
@@ -164,7 +164,13 @@ fn set_time(p: &Path, t: u64) -> io::Result<()> {
     let t = Timestamps { last_access: t, last_modification: t };
     Ok(rustix::fs::utimensat(CWD, p, &t, AtFlags::SYMLINK_NOFOLLOW)?)
 }
-fn entry(mut e: tar::Entry<impl Read>, root: &Path, dirs: &mut Vec<(PathBuf, u64)>) -> io::Result<()> {
+/// `room`: how many bytes all files together may still take.
+fn entry(
+    mut e: tar::Entry<impl Read>,
+    root: &Path,
+    dirs: &mut Vec<(PathBuf, u64)>,
+    room: &mut u64,
+) -> io::Result<()> {
     use tar::EntryType::*;
     let name = e.path()?.into_owned();
     let kind = e.header().entry_type();
@@ -205,7 +211,9 @@ fn entry(mut e: tar::Entry<impl Read>, root: &Path, dirs: &mut Vec<(PathBuf, u64
         Regular | Continuous | GNUSparse => {
             remove(&p)?;
             let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p)?;
-            io::copy(&mut e, &mut f)?;
+            // Holes are not in the archive, so its own limit does not see them.
+            let n = io::copy(&mut (&mut e).take(*room + 1), &mut f)?;
+            *room = room.checked_sub(n).ok_or_else(|| bad("the layer is too large".into()))?;
         }
         Symlink => {
             let to = e.link_name()?.ok_or_else(|| bad(format!("`{}` links nowhere", name.display())))?;
@@ -305,6 +313,26 @@ mod tests {
         // An absolute path lands inside.
         layer(&raw("/etc/x", b"x")[..], &d, 1 << 20, 100).unwrap();
         assert!(d.join("etc/x").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn holes_count_as_well() {
+        let d = root("holes");
+        let mut h = header(tar::EntryType::GNUSparse, 0);
+        h.as_old_mut().name[..1].copy_from_slice(b"f");
+        let g = h.as_gnu_mut().unwrap();
+        // One empty piece at the end, so the archive has nothing of the 8 MiB before it.
+        let octal = |n: u64| -> [u8; 12] { format!("{n:011o}\0").into_bytes().try_into().unwrap() };
+        (g.sparse[0].offset, g.sparse[0].numbytes) = (octal(8 << 20), octal(0));
+        g.realsize = octal(8 << 20);
+        h.set_cksum();
+        let mut b = tar::Builder::new(Vec::new());
+        b.append(&h, io::empty()).unwrap();
+        let a = b.into_inner().unwrap();
+        assert!(layer(&a[..], &d, 16 << 20, 100).is_ok());
+        let e = layer(&a[..], &d, 1 << 20, 100).unwrap_err();
+        assert!(e.to_string().contains("too large"), "{e}");
+        assert!(fs::metadata(d.join("f")).unwrap().len() <= (1 << 20) + 1);
         fs::remove_dir_all(d).unwrap();
     }
 }

@@ -74,7 +74,8 @@ impl Issued {
         p.distinguished_name = rcgen::DistinguishedName::new();
         let csr = p.serialize_request(&key).map_err(|e| e.to_string())?.der().to_vec();
         let q = Request::Certificate { copy: copy.clone(), node: n.s.node.clone(), csr };
-        let courier = n.s.peers.join("courier.sock");
+        // On a machine without a core there is none beside it (found by e2e/protect/closed.sh).
+        let courier = n.s.courier();
         let ask = wire::call(&courier, &q);
         let cert = match tokio::time::timeout(Duration::from_secs(20), ask).await {
             Ok(Ok(Reply::Certificate(c))) => c,

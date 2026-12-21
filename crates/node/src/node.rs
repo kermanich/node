@@ -11,14 +11,15 @@ use crate::{
     neighbours::{Far, Neighbours},
     net,
     sandbox::Given,
-    sandbox::{self, Sandbox, Slot},
+    sandbox::{Sandbox, Slot},
     secrets::{Secrets, find},
     sessions::Sessions,
     settings::Settings,
+    space::Space,
     sys,
-    traffic::{Local, Names, Traffic},
+    traffic::{Front, Local, Names, Traffic},
     tunnel::Tunnel,
-    volumes::{Lvm, Volumes},
+    volumes::{Disks, Lvm, Volumes},
 };
 use kermanich_hold::{
     logs,
@@ -80,8 +81,11 @@ pub struct Node {
     pub images: Images,
     pub secrets: Secrets,
     pub identity: Identity,
-    pub volumes: Arc<Mutex<Volumes<Lvm>>>,
+    pub volumes: Arc<Volumes<Lvm>>,
     pub traffic: Arc<Mutex<Traffic>>,
+    pub front: Arc<Mutex<Front>>,
+    /// As last seen. `None` also while nobody has ordered a volume, because the first look makes the pool.
+    pub pool: Mutex<Option<Pool>>,
     changes: Arc<Changes>,
     pub names: Names,
     pub out: Outbox,
@@ -105,7 +109,9 @@ impl Node {
     pub fn new(s: Settings) -> io::Result<Arc<Node>> {
         use std::os::unix::fs::DirBuilderExt;
         let dir = |p: PathBuf, mode| fs::DirBuilder::new().recursive(true).mode(mode).create(p);
-        dir(s.data.clone(), 0o755)?;
+        // Programs of copies have to pass through it to their volumes, and nobody has to look inside.
+        dir(s.data.clone(), 0o711)?;
+        fs::set_permissions(&s.data, std::os::unix::fs::PermissionsExt::from_mode(0o711))?;
         for d in ["copies", "gone", "images", "volumes", "edge"] {
             dir(s.data.join(d), 0o700)?;
         }
@@ -114,16 +120,19 @@ impl Node {
         dir(s.run.join("volumes"), 0o700)?;
         let names = Names::default();
         let traffic = Traffic::new(&s.data, &s.run, s.hosts_file.clone(), names.clone(), s.node.clone())?;
+        let front = traffic.front.clone();
         let traffic = Arc::new(Mutex::new(traffic));
-        let courier = if s.joined.is_some() { &s.run } else { &s.peers }.join("courier.sock");
+        let courier = s.courier();
         let freed = read_json(&s.data.join("slots")).unwrap_or_default().unwrap_or_default();
         Ok(Arc::new(Node {
             images: Images::new(s.data.join("images"), &s.plain_http)?,
             identity: Identity::default(),
             secrets: Secrets::new(&s.data.join("node.key"), courier, &s.installation, &s.node),
-            volumes: Arc::new(Mutex::new(Volumes::new(s.data.join("volumes"), Lvm::new(&s))?)),
+            volumes: Arc::new(Volumes::new(s.data.join("volumes"), Lvm::new(&s))?),
+            pool: Mutex::default(),
             changes: Changes::new(traffic.clone()),
             traffic,
+            front,
             names,
             out: Outbox::default(),
             edge: EdgeProxy::new(&s)?,
@@ -151,6 +160,7 @@ impl Node {
             copy: copy.to_string(),
             run,
             keep: self.keep(copy),
+            space: Space::new(&self.s.data),
             packet_size: 0,
         }
     }
@@ -240,10 +250,14 @@ impl Node {
             let old = e
                 .metadata()
                 .and_then(|m| m.modified())
-                .is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(7 * 86_400)));
+                .is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_millis(KEEP_GONE_MS)));
             if old {
                 let _ = fs::remove_file(e.path());
             } else if let Ok(Some(s)) = read_json::<CopyState>(&e.path()) {
+                // An agent of an older version, that was here for a while, does not know this folder.
+                if let Some(left) = Space::new(&self.s.data).of(s.copy.as_str()).filter(|d| d.exists()) {
+                    let _ = fs::remove_dir_all(left);
+                }
                 self.traffic.lock().unwrap().set_local_quietly(&s.copy, Local::Leaving);
                 self.out.copies.lock().unwrap().insert(s.copy.clone(), s);
             }
@@ -251,6 +265,22 @@ impl Node {
         log!("{} copies on disk", found.len());
         for (a, k) in found {
             self.start_worker(a, k);
+        }
+    }
+    /// Copies that went long ago. Until then each is told to every core that we meet, because it may not
+    /// know it yet.
+    fn forget_old(&self) {
+        let now = self.now();
+        let mut all = self.out.copies.lock().unwrap();
+        let old = old_ones(&all, now);
+        for (id, forget) in old {
+            if forget {
+                all.remove(&id);
+                self.traffic.lock().unwrap().forget(&id);
+                let _ = fs::remove_file(self.s.data.join("gone").join(id.as_str()));
+            } else if let Some(s) = all.get_mut(&id) {
+                s.last_output = String::new();
+            }
         }
     }
     /// Commands that an earlier agent had started in a container.
@@ -329,9 +359,16 @@ impl Node {
         }
         // A damaged copy is repaired by its assignment. What it was doing is unknown, so a holder
         // that still runs is taken over.
-        self.damaged.lock().unwrap().remove(&copy);
+        let was_damaged = self.damaged.lock().unwrap().remove(&copy);
         let k = self.load(&copy).map_or_else(|_| Kept::default(), |l| l.1);
         let k = Kept { slot: k.slot.or_else(|| self.slot_on_machine(&copy)), ..k };
+        if let (true, Some(s), false) = (was_damaged, k.slot, edge::is_proxy(&copy)) {
+            // Its programs run already, so nobody builds it and says who it is.
+            let who = (own_address(&a, Slot(s)), a.workload_id.clone());
+            if let Err(e) = self.changes.put(Change::Own(copy.clone(), Some(who))).await {
+                log!("network: {e}");
+            }
+        }
         self.start_worker(a, k);
     }
     pub async fn stop(self: &Arc<Self>, copy: Id, reason: String) {
@@ -371,7 +408,7 @@ impl Node {
     }
     pub async fn volume(self: &Arc<Self>, o: VolumeOrder) {
         let v = self.volumes.clone();
-        let s = sys::blocking(move || v.lock().unwrap().order(o)).await;
+        let s = sys::blocking(move || v.order(o)).await;
         self.volume_state(s);
         self.wake_all();
     }
@@ -385,13 +422,13 @@ impl Node {
     /// Looks again at volumes whose last order did not work, or at all of them.
     pub async fn look_at_volumes(self: &Arc<Self>, all: bool) {
         let v = self.volumes.clone();
-        for id in sys::blocking(move || v.lock().unwrap().all()).await {
+        for id in sys::blocking(move || v.all()).await {
             let last = self.out.volumes.lock().unwrap().get(&id).cloned();
             if !all && last.as_ref().is_some_and(|s| s.state != VolumeIs::Failed) {
                 continue;
             }
             let v = self.volumes.clone();
-            let s = sys::blocking(move || v.lock().unwrap().state(&id)).await;
+            let s = sys::blocking(move || v.state(&id)).await;
             if last.as_ref() != Some(&s) {
                 self.volume_state(s);
                 self.wake_all();
@@ -474,7 +511,7 @@ impl Node {
         };
         let mut mounts = BTreeMap::new();
         for v in a.volumes.iter().map(|m| &m.volume).collect::<BTreeSet<_>>() {
-            mounts.insert(v.to_string(), self.volumes.lock().unwrap().attach(v, &a.copy)?);
+            mounts.insert(v.to_string(), self.volumes.attach(v, &a.copy)?);
         }
         let extra = if edge::is_proxy(&a.copy) { self.edge.folders() } else { vec![] };
         bx.packet_size = self.traffic.lock().unwrap().network().packet_size;
@@ -526,6 +563,20 @@ pub fn blank(copy: &Id, revision: u64, phase: Phase, at: u64) -> CopyState {
     }
 }
 
+const KEEP_GONE_MS: u64 = 7 * 86_400_000;
+/// So many of the newest keep what their programs wrote last.
+const WITH_OUTPUT: usize = 200;
+/// Copies that have gone: true when they are forgotten, false when only their output is.
+fn old_ones(all: &BTreeMap<Id, CopyState>, now: u64) -> Vec<(Id, bool)> {
+    let mut gone: Vec<&CopyState> = all.values().filter(|s| s.phase == Phase::Gone).collect();
+    gone.sort_by_key(|s| std::cmp::Reverse(s.at));
+    let one = |(i, s): (usize, &CopyState)| {
+        let old = now.saturating_sub(s.at) > KEEP_GONE_MS;
+        (old || i >= WITH_OUTPUT && !s.last_output.is_empty()).then(|| (s.copy.clone(), old))
+    };
+    gone.into_iter().enumerate().filter_map(one).collect()
+}
+
 /// Connects to a holder. `None` when there is none.
 pub async fn connect(socket: PathBuf) -> Option<Held> {
     let (r, mut w) = UnixStream::connect(socket).await.ok()?.into_split();
@@ -554,11 +605,13 @@ pub async fn connect(socket: PathBuf) -> Option<Held> {
 
 /// One shared `Node` for all workers.
 impl Host for Node {
-    async fn save(&self, copy: &Id, k: &Kept) {
-        let (f, k, c) = (self.keep(copy).join("state"), k.clone(), copy.clone());
-        if let Err(e) = sys::blocking(move || write_json(&f, &k, 0o600)).await {
-            log!("copy {c}: cannot write down its state: {e}");
-        }
+    async fn save(&self, copy: &Id, k: &Kept) -> Result<(), String> {
+        let (f, k) = (self.keep(copy).join("state"), k.clone());
+        let r = sys::blocking(move || write_json(&f, &k, 0o600)).await;
+        r.map_err(|e| {
+            log!("copy {copy}: cannot write down its state: {e}");
+            e.to_string()
+        })
     }
     fn slot(&self, copy: &Id) -> Option<u8> {
         if edge::is_proxy(copy) {
@@ -607,7 +660,7 @@ impl Host for Node {
     async fn take_apart(&self, copy: &Id, slot: Option<u8>, all: bool) -> Result<(), String> {
         tokio::task::block_in_place(|| {
             self.sandbox(copy).take_apart(slot.map(Slot), all).map_err(|e| e.to_string())?;
-            self.volumes.lock().unwrap().detach(copy)
+            self.volumes.detach(copy)
         })
     }
     async fn forget(&self, s: &CopyState, slot: Option<u8>) {
@@ -770,7 +823,7 @@ pub async fn look_after(n: Arc<Node>) {
     let mut round = 0u64;
     let mut crowded = false;
     loop {
-        if let Err(e) = sandbox::prepare_group() {
+        if let Err(e) = crate::reserve::prepare_group() {
             log!("control groups: {e}");
         }
         let (t, me) = (n.traffic.clone(), n.clone());
@@ -778,12 +831,17 @@ pub async fn look_after(n: Arc<Node>) {
             net::prepare_host()?;
             let mut t = t.lock().unwrap();
             t.apply()?;
+            if t.blind {
+                // The state without peers is made up, and the tunnel may work.
+                return Ok(());
+            }
             me.tunnel.look(&t.network().peers);
             me.tunnel.set(t.network())
         });
         if let Err(e) = r.await {
             log!("network: {e}");
         }
+        crate::link::try_network_again(&n).await;
         match net::room_for_connections() {
             Ok(used) => {
                 if used >= 90 && !crowded {
@@ -793,13 +851,44 @@ pub async fn look_after(n: Arc<Node>) {
             }
             Err(e) => log!("table of connections: {e}"),
         }
-        n.look_at_volumes(round.is_multiple_of(30)).await;
         if round.is_multiple_of(6) {
             let n = n.clone();
             sys::blocking(move || clean_images(&n)).await;
         }
         n.try_unwritten().await;
-        n.edge.look_after(&n).await;
+        if n.edge.look_after(&n).await {
+            crate::link::tell_revisions(&n);
+        }
+        n.forget_old();
+        round += 1;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+/// Beside `look_after`, because a disk that hangs must not keep us from looking after the rest.
+pub async fn look_at_disks(n: Arc<Node>) {
+    let (mut round, mut full) = (0u64, false);
+    loop {
+        n.look_at_volumes(round.is_multiple_of(30)).await;
+        let me = n.clone();
+        let pool = sys::blocking(move || {
+            // The first look makes the pool, so without a volume group it waits until somebody needs one.
+            let wanted = me.s.volume_group.is_some() || !me.volumes.all().is_empty();
+            wanted.then(|| me.volumes.disks.pool())
+        });
+        let pool = match pool.await {
+            Some(Err(e)) => {
+                log!("room for volumes: {e}");
+                None
+            }
+            p => p.and_then(Result::ok),
+        };
+        let now = pool.is_some_and(|p| p.used >= 80);
+        if now && !full {
+            let used = pool.map_or(0, |p| p.used);
+            log!("ALERT the disk for volumes is {used} % full. At 100 % every volume of this machine fails");
+        }
+        full = now;
+        *n.pool.lock().unwrap() = pool;
         round += 1;
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
@@ -821,5 +910,26 @@ fn clean_images(n: &Node) {
     }
     if used(95) {
         log!("the disk is over 95 % full and no unused image is left");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn what_went_long_ago_is_forgotten() {
+        let id = |n: u64| Id::from_parts(9, n.into());
+        let now = 2 * KEEP_GONE_MS;
+        let mut all = BTreeMap::new();
+        for n in 0..300u64 {
+            let s = CopyState { last_output: "x".into(), ..blank(&id(n), 1, Phase::Gone, now - n) };
+            all.insert(id(n), s);
+        }
+        all.insert(id(1000), blank(&id(1000), 1, Phase::Gone, 5));
+        // It runs, however old its last news are.
+        all.insert(id(1001), blank(&id(1001), 1, Phase::Running, 5));
+        let old = old_ones(&all, now);
+        assert_eq!(old.iter().filter(|o| o.1).map(|o| o.0.clone()).collect::<Vec<_>>(), [id(1000)]);
+        assert_eq!(old.len(), 101);
     }
 }

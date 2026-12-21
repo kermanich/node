@@ -52,17 +52,10 @@ impl Changes {
             return r;
         }
         let all = std::mem::take(&mut *self.waiting.lock().unwrap());
-        let mut new = false;
         let (changes, places): (Vec<_>, Vec<_>) = all.into_iter().unzip();
-        let done: Vec<Done> = changes
-            .into_iter()
-            .map(|c| {
-                let d = t.note(c);
-                new |= !d.known;
-                d
-            })
-            .collect();
-        let r = if new { t.apply() } else { Ok(()) };
+        let done: Vec<Done> = changes.into_iter().map(|c| t.note(c)).collect();
+        // Also when nothing is new, but the kernel refused the time before.
+        let r = if t.behind() { t.apply() } else { Ok(()) };
         for (p, d) in places.into_iter().zip(done) {
             *p.lock().unwrap() = Some(r.clone().map(|()| d));
         }

@@ -107,6 +107,43 @@ Measured in a VM with 6 shared CPUs and 3 GB, `node-test-core weights proxy-dies
 
 A connection that the dead Envoy refused stays in the kernel's table for 10 s, with the way to Envoy. A caller that takes the same port again was led there again: once a request failed 3.6 s after the kill. So the agent removes refused and unanswered connections to Envoy from the table, after the kernel's rules lead past it (Linux v6.12, `net/netfilter/nf_conntrack_proto_tcp.c:996-1029`). It does not do this for every copy that stops, because each time costs a walk through the whole table: 20 replacements took 15 s instead of 8. Not tried: the same test with only this rule switched off.
 
-**Open: replacing copies behind the edge.** `rolling` replaces 20 copies under 200 requests a second. Most runs lose nothing, but on 2026-12-20 one or two of about 3,000 requests through the edge got a 503 in 3 of 7 runs on a freshly started VM. Calls to the service address never failed. The reason is not found. A guess: a request that is under way when the copy ends. The edge repeats only requests that were never sent.
+**Replacing copies behind the edge** lost one or two of about 3,000 requests in 3 of 7 runs (`503`). Section 11 has the reason.
 
 Envoy counts as recovered only after 5 healthy seconds, so one that falls over again and again is restarted with growing pauses.
+
+## 11. Later: no request lost in a change
+
+Found on 2026-12-20 with three machines, ten replacements and 190,000 requests ([`core/e2e/change`](../core/e2e/change)), before anything was changed:
+
+| Failed | Where and when | Reason | Now |
+|---|---|---|---|
+| 15, `503 no healthy upstream` | proxy and edge, always within 0.5 s of the moment when the **last** copy of the old version left the lists | its list was emptied while routes still named the version. This was also the open question of section 10 | the files are written in this order: copies, clusters, routes, listeners. Envoy confirms. Only then are the lists of versions emptied that no route names |
+| 1, `No route to host` | plain TCP, 14 s after a copy had gone | the kernel remembers the way of a connection whose last packet is missing (30 s) or that was never answered (120 s). The copy is gone, the caller's port is free again, and whoever takes it is led the old way | 2 s and 5 s. From `TIME_WAIT` the kernel starts anew by itself |
+| 67, no answer in 5 s | after a power cut | requests that were already on a connection to the machine | see "Second attempt" |
+
+Besides, a copy now gets its signal 0.5 s after all nodes confirmed that it left the lists. What was sent just before that may still be on its way. A copy that was never ready, and a job, does not wait.
+
+**Second attempt** (ports `http` and `grpc`, and the edge)
+
+- **Any request** goes to another copy when it certainly did not begin: there was no connection, no byte of it was sent, or the program said so itself (HTTP/2 `REFUSED_STREAM` and the last number in `GOAWAY`).
+- **`GET`, `HEAD` and `OPTIONS`** also when the connection broke before an answer began ([RFC 9110, 9.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1)). A program that changes something on `GET` is not safe behind any proxy or browser.
+- **Nothing else is repeated**: no `POST`, `PUT` or `DELETE` and no gRPC call that was sent. An answer is never thrown away, whatever its status.
+- One more attempt, at another copy. So a program that is broken everywhere gets each request twice at most. (With two, all copies broken got 1.9 times the normal number of requests: the budget counts what is open at one moment, and does not hold back copies that fail within a millisecond.) Second attempts are at most a fifth of what is under way, but ten are always allowed. With three, reads failed while one copy of three broke all its connections.
+- A connection whose other side acknowledges nothing for 3 s is broken (`TCP_USER_TIMEOUT`). A program that only takes long is not affected: its kernel answers.
+
+**Copies that fail.** After 5 broken connections, 5 answers `502`–`504` (gRPC `UNAVAILABLE`), or 10 of any `5xx`, all in a row, a copy gets nothing for 10 s, then 20 s, up to a minute. Each proxy judges by itself. Failed connections and failed answers are counted together: counted apart, as Envoy can do (`split_external_local_origin_errors`), each new connection that works starts the count again, and a copy that takes requests and breaks was never found (894 of 42,351 requests failed in a minute). Never more than half of the copies of a version, so one that is alone always stays. Limit: of a gRPC answer the proxy judges only the head. An error that follows after a message has been sent does not count.
+
+**Traces.** The header `traceparent` passes unchanged as long as tracing is off. With `Telemetry.alsoSend` the proxy adds its own step and sends spans over OTLP. The edge decides by the trace ID, so a stranger cannot switch it on; between programs the decision of the caller holds.
+
+Plain `tcp` ports have none of this, because nobody can see there where a request ends.
+
+**Measured** (three VMs, 2026-12-20, `core/e2e/change`): 12 replacements, 0 of 236,740 requests failed (before: 20 of 190,121). A machine without power: 51 of 36,581 failed (before 67), POST and gRPC calls that were under way, plain TCP lines, and a few reads when many connections gave up at once. One copy of three broken for a minute: 297 failed when it broke connections, 555 when it answered `503` (before 894 and 4,753); it got 616 requests instead of a third. All copies broken: ×1.52 the normal number of requests. Later build, 2026-12-21: 12 more replacements, 0 of 165,217 failed; a power cut 34 of 36,427, none of them a read.
+
+Each protection taken out once (programs built without it): without the second attempt 364 reads failed while one copy broke its connections; without ejection that copy got 15,819 requests instead of 616 and 6,662 failed instead of 297; without `TCP_USER_TIMEOUT` 16 reads failed after a power cut, with it none. Not shown by any test: the retry budget (one second attempt already bounds an outage at twice) and the pause of 0.5 s before the signal (6 replacements, 0 of 158,426 failed without it). The write order and the shorter conntrack times are shown by the run before them (15 and 1 failures).
+
+| Prior art | Take | Do differently |
+|---|---|---|
+| Kubernetes `1218fe6f`: `pkg/proxy/topology.go:40-129` (copies that end serve if no other is left), `pkg/kubelet/kuberuntime/kuberuntime_container.go:924` (`preStop` before the signal) | leave the lists first, then the signal | nodes confirm, so a fixed 0.5 s is enough; people write `preStop: sleep 15` there because nobody confirms |
+| [AWS Load Balancer Controller, readiness gate](https://github.com/kubernetes-sigs/aws-load-balancer-controller/blob/6915c742d6a619402f0cded5e2942617fa300e1c/docs/deploy/pod_readiness_gate.md) | a new copy counts only when what sends requests knows it | we ask our own proxies |
+| Istio `67e7fc44`: `pilot/pkg/networking/core/route/retry/retry.go:36-42` | another attempt goes to another host | one more attempt, Istio makes two. Istio also repeats on `unavailable` and `cancelled`, which a program may send after it changed something. We do not |
+| Envoy v1.40.2: `source/common/router/router.cc`, `source/common/upstream/outlier_detection_impl.cc` | `reset-before-request`, retry budget, ejection with a share | |

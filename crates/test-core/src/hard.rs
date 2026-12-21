@@ -425,6 +425,7 @@ pub async fn rolling(c: &Arc<Core>) {
             http_port: 80,
             https_port: 443,
             hosts: vec![EdgeHost { route: "Route/shop".into(), hosts, http: HttpMode::Serve, rules }],
+            tracing: None,
         }
     };
     let mut live = Vec::new();
@@ -564,6 +565,39 @@ pub async fn full_disk(c: &Arc<Core>) {
     c.ready(&b.copy).await;
 }
 
+/// One copy fills whatever it can. It ends at its own share, and nobody else notices.
+pub async fn full_scratch(c: &Arc<Core>) {
+    let home = format!("{DATA}/scratch");
+    let free =
+        |at: &str| sh(&format!("df -BM --output=avail {at} | tail -1 | tr -dc 0-9")).trim().parse::<u64>();
+    let (under, inside) = (free(DATA).unwrap(), free(&home).unwrap());
+    let fill = "cd /tmp; busybox dd if=/dev/zero of=a bs=1M 2>&1; cp a b 2>&1; echo ended; sleep 1000";
+    let a = assignment("greedy", vec![container("main", Role::Main, &["sh", "-c", fill])]);
+    c.assign(&a);
+    let neighbour = web("neighbour", "fine");
+    c.assign(&neighbour);
+    c.ready(&neighbour.copy).await;
+    let used = || inside.saturating_sub(free(&home).unwrap());
+    let end = std::time::Instant::now() + Duration::from_secs(120);
+    while used() < 1000 {
+        assert!(std::time::Instant::now() < end, "only {} MiB were written", used());
+        sleep(Duration::from_secs(1)).await;
+    }
+    sleep(Duration::from_secs(5)).await;
+    println!("one copy filled {} MiB of {inside}, and the disk below lost {}", used(), {
+        under.saturating_sub(free(DATA).unwrap())
+    });
+    assert!(used() <= 1100, "more than its share");
+    assert!(under.saturating_sub(free(DATA).unwrap()) < 100);
+    let b = web("later", "x");
+    c.assign(&b);
+    c.ready(&b.copy).await;
+    c.stop(&a.copy);
+    c.gone(&a.copy).await;
+    sleep(Duration::from_secs(3)).await;
+    assert!(used() < 100, "{} MiB stayed", used());
+}
+
 #[derive(Serialize, Deserialize)]
 struct Before {
     copy: Id,
@@ -609,7 +643,7 @@ pub async fn before_reboot(c: &Arc<Core>) {
     let rules = vec![EdgeRule { path: "/".into(), service: id, port: 80, timeout_ms: 5000 }];
     let hosts = vec!["shop.example.test".into()];
     let host = EdgeHost { route: "Route/shop".into(), hosts, http: HttpMode::Redirect, rules };
-    c.edge(Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![host] });
+    c.edge(Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![host], tracing: None });
     c.until("the edge is in force", 200, |s| (s.applied == (1, 1)).then_some(())).await;
     write_json(Path::new(NOTE), &Before { copy: a.copy, job: job.copy, address: s.address.unwrap() }, 0o600)
         .unwrap();
@@ -655,8 +689,45 @@ pub async fn rebooted(c: &Arc<Core>) {
         (Phase::Finished, Some(6)),
         "the job did not run twice"
     );
-    c.edge(Edge { revision: 2, http_port: 80, https_port: 443, hosts: vec![] });
+    c.edge(Edge { revision: 2, http_port: 80, https_port: 443, hosts: vec![], tracing: None });
     c.until("no routes", 60, |s| (s.applied.1 == 2).then_some(())).await;
     c.forget_edge();
     std::fs::remove_file(NOTE).unwrap();
+}
+
+/// The kernel refuses new rules for a while. The node says so, takes no new copies, and tries again although
+/// nobody sends anything. Otherwise a permission that was taken back would stay open.
+pub async fn network_heals(c: &Arc<Core>) {
+    let a = web("before", "x");
+    c.assign(&a);
+    c.ready(&a.copy).await;
+    let (program, real) = ("/usr/sbin/nft", "/usr/sbin/nft.real");
+    sh(&format!("cp {program} {real}; mount --bind /bin/false {program}; pkill -x nft; true"));
+    let mut s = c.wanted.lock().unwrap().network.clone().unwrap_or_default();
+    (s.revision, s.enforce, s.on_purpose_empty) = (s.revision + 1000, true, true);
+    c.seen.lock().unwrap().network_refused.clear();
+    c.wanted.lock().unwrap().network = Some(s.clone());
+    c.send(ToNode::Network(Box::new(s.clone())));
+    let why = c.until("a refusal", 30, |x| x.network_refused.get(&s.revision).cloned()).await;
+    println!("refused: {why}");
+    let b = web("meanwhile", "x");
+    c.assign(&b);
+    c.until("no new copies", 30, |x| {
+        x.copies.get(&b.copy).filter(|s| s.reason == "RulesNotLoaded").map(drop)
+    })
+    .await;
+    sh(&format!("umount {program}"));
+    let begin = std::time::Instant::now();
+    c.until("the rules come by themselves", 90, |x| (x.network == s.revision).then_some(())).await;
+    println!("in force {:.1} s after the reason had passed", begin.elapsed().as_secs_f32());
+    assert!(sh("nft list table inet kermanich").contains("chain permitted"));
+    c.ready(&b.copy).await;
+    for x in [&a, &b] {
+        c.stop(&x.copy);
+        c.gone(&x.copy).await;
+    }
+    (s.revision, s.enforce) = (s.revision + 1, false);
+    c.wanted.lock().unwrap().network = Some(s.clone());
+    c.send(ToNode::Network(Box::new(s.clone())));
+    c.until("open again", 30, |x| (x.network == s.revision).then_some(())).await;
 }

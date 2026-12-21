@@ -1,6 +1,6 @@
 //! The connection to the core. We dial, say what we hold, and take orders. Nothing here is needed
 //! for what already runs.
-use crate::{joining, log, node::Node, sessions, sys, usage};
+use crate::{edge::Not, joining, log, node::Node, sessions, sys, traffic::Wanted, usage};
 use kermanich_proto::{
     join::CoreAt,
     network::{List, NetworkChange, NetworkState, ServicesChange},
@@ -119,7 +119,7 @@ async fn talk<S: AsyncRead + AsyncWrite + Send + 'static>(n: &Arc<Node>, s: S) -
             Some(ToNode::NotLeader { leader }) => return Ok(End::Elsewhere(leader)),
             Some(ToNode::Refused { why }) => return Err(format!("the core refused this node: {why}")),
             Some(ToNode::Cores(l)) => n.cores.set(l),
-            Some(ToNode::Welcome { protocol, installation, now, term, history }) => {
+            Some(ToNode::Welcome { protocol, installation, now, term, history, .. }) => {
                 welcome(n, protocol, &installation, now)?;
                 n.cores.listen_to(term, &history)?;
                 break;
@@ -211,7 +211,8 @@ async fn in_order(n: Arc<Node>, mut orders: mpsc::UnboundedReceiver<Lane>) {
         let done = match o {
             Lane::Services(s) => set_services(&n, s).await,
             Lane::ServicesChange(c) => {
-                let held = n.traffic.lock().unwrap().list().0.unwrap_or_default();
+                let t = n.traffic.clone();
+                let held = sys::blocking(move || t.lock().unwrap().list().0.unwrap_or_default()).await;
                 match held.changed(&c) {
                     Some(s) => set_services(&n, s).await,
                     None => {
@@ -220,11 +221,12 @@ async fn in_order(n: Arc<Node>, mut orders: mpsc::UnboundedReceiver<Lane>) {
                     }
                 }
             }
-            Lane::Network(s) => set_network(&n, s).await,
+            Lane::Network(s) => set_network(&n, s, 0).await,
             Lane::NetworkChange(c) => {
-                let held = n.traffic.lock().unwrap().network().clone();
+                let t = n.traffic.clone();
+                let held = sys::blocking(move || t.lock().unwrap().network().clone()).await;
                 match held.changed(&c) {
-                    Some(s) => set_network(&n, s).await,
+                    Some(s) => set_network(&n, s, 0).await,
                     None => {
                         n.out.send(FromNode::SendWhole(List::Network));
                         false
@@ -234,25 +236,33 @@ async fn in_order(n: Arc<Node>, mut orders: mpsc::UnboundedReceiver<Lane>) {
             Lane::Edge(e) => {
                 let revision = e.revision;
                 let r = n.edge.set(&n, e).await;
-                if let Err(why) = &r {
-                    log!("edge proxy: refused: {why}");
-                    n.out.send(FromNode::EdgeRefused { revision, why: why.clone() });
+                match &r {
+                    Err(Not::Refused(why)) => {
+                        log!("edge proxy: refused: {why}");
+                        n.out.send(FromNode::EdgeRefused { revision, why: why.clone() });
+                    }
+                    Err(Not::Yet(why)) => log!("edge proxy: not in force yet: {why}"),
+                    _ => {}
                 }
                 r.is_ok()
             }
         };
         if done {
-            let (services, network) = {
-                let t = n.traffic.lock().unwrap();
-                (t.revision(), t.network().revision)
-            };
-            n.out.send(FromNode::Applied { services, edge: n.edge.revision(), network });
+            tell_revisions(&n);
         }
     }
 }
+pub fn tell_revisions(n: &Node) {
+    let (services, network) = {
+        let f = n.front.lock().unwrap();
+        (f.services, f.network)
+    };
+    n.out.send(FromNode::Applied { services, edge: n.edge.revision(), network });
+}
 async fn set_services(n: &Arc<Node>, s: Services) -> bool {
     let (t, revision) = (n.traffic.clone(), s.revision);
-    let before = t.lock().unwrap().list();
+    let list = t.clone();
+    let before = sys::blocking(move || list.lock().unwrap().list()).await;
     let r = match sys::blocking(move || t.lock().unwrap().set_services(s)).await {
         Ok(()) => n.edge.follow(n).await,
         Err(e) => Err(e),
@@ -267,29 +277,59 @@ async fn set_services(n: &Arc<Node>, s: Services) -> bool {
     n.out.send(FromNode::ServicesRefused { revision, why });
     false
 }
-async fn set_network(n: &Arc<Node>, s: NetworkState) -> bool {
+/// The last state that did not fit, for as long as no other one has come. A permission that was taken back
+/// must not stay open because one program failed once.
+pub async fn try_network_again(n: &Arc<Node>) {
+    let t = n.traffic.clone();
+    let again = sys::blocking(move || {
+        let t = t.lock().unwrap();
+        let due = t.wanted.as_ref().filter(|w| w.next <= std::time::Instant::now());
+        due.map(|w| (w.state.clone(), w.tries + 1))
+    });
+    if let Some((s, tries)) = again.await
+        && set_network(n, s, tries).await
+    {
+        tell_revisions(n);
+    }
+}
+/// `tries`: how often this same state was refused before. 0: the core has just sent it.
+async fn set_network(n: &Arc<Node>, s: NetworkState, tries: u32) -> bool {
     let (me, revision) = (n.clone(), s.revision);
-    let before = n.traffic.lock().unwrap().network().clone();
     let r = sys::blocking(move || {
         let mut t = me.traffic.lock().unwrap();
-        let old = t.network().clone();
-        t.set_network(s)?;
-        let r = me.tunnel.set(t.network());
-        if let Err(why) = r {
-            let _ = t.set_network(old);
-            let _ = me.tunnel.set(t.network());
-            t.stuck = Some(why.clone());
-            return Err(why);
+        if tries > 0 && t.wanted.as_ref().is_none_or(|w| w.state != s) {
+            // The core has sent another one meanwhile.
+            return Ok(None);
         }
-        Ok(())
+        let old = t.network().clone();
+        let blind = t.blind;
+        let mut r = t.set_network(s.clone());
+        if r.is_ok() {
+            r = me.tunnel.set(t.network());
+            if let Err(why) = &r {
+                if blind {
+                    t.blind = true;
+                } else {
+                    let _ = t.set_network(old.clone());
+                    let _ = me.tunnel.set(t.network());
+                }
+                t.stuck = Some(why.clone());
+            }
+        }
+        t.wanted = r.is_err().then(|| Wanted::new(s, tries));
+        r.map(|()| Some((t.network().host != old.host, old)))
     })
     .await;
-    if let Err(why) = r {
-        log!("network: refused: {why}");
-        n.out.send(FromNode::NetworkRefused { revision, why });
-        return false;
-    }
-    if n.traffic.lock().unwrap().network().host != before.host {
+    let (other_host, before) = match r {
+        Ok(Some(x)) => x,
+        Ok(None) => return false,
+        Err(why) => {
+            log!("network: refused: {why}");
+            n.out.send(FromNode::NetworkRefused { revision, why });
+            return false;
+        }
+    };
+    if other_host {
         tokio::spawn(undo_if_locked_out(n.clone(), revision, before));
     }
     if let Err(e) = n.edge.follow(n).await {

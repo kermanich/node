@@ -167,7 +167,7 @@ pub async fn edge_numbers(c: &Arc<Core>) {
         http: HttpMode::Serve,
         rules: vec![rule("/", 80), rule("/t.Shop/", 81)],
     };
-    c.edge(Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![host] });
+    c.edge(Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![host], tracing: None });
     c.until("the edge is in force", 200, |s| (s.applied.1 == 1).then_some(())).await;
     c.proxy_serves(true, 120).await;
     std::fs::write("/tmp/grpc-empty", [0u8; 5]).unwrap();
@@ -199,7 +199,7 @@ pub async fn edge_numbers(c: &Arc<Core>) {
     );
     assert_eq!(of(&plain), (22, 4, 3));
     assert_eq!(of(&g), (9, 2, 1));
-    c.edge(Edge { revision: 2, http_port: 80, https_port: 443, hosts: vec![] });
+    c.edge(Edge { revision: 2, http_port: 80, https_port: 443, hosts: vec![], tracing: None });
     c.until("no routes", 60, |s| (s.applied.1 == 2).then_some(())).await;
     c.forget_edge();
 }

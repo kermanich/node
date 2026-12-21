@@ -1,0 +1,9 @@
+# The text is that of `SLICE` in core/crates/setup/src/units.rs.
+[Unit]
+Description=The programs of kermanich itself, before any copy
+Before=slices.target
+
+[Slice]
+MemoryMin=1G
+CPUWeight=1000
+IOWeight=1000

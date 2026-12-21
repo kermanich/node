@@ -6,7 +6,7 @@
 //! connection, so that Envoy can start again while the agent is down.
 use crate::{traffic::Share, unpack::hex};
 use kermanich_model::Id;
-use kermanich_proto::node::{HttpCounts, Service};
+use kermanich_proto::node::{HttpCounts, Service, Tracing};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, net::Ipv4Addr};
@@ -72,6 +72,31 @@ pub fn endpoints(cluster: &str, to: &[(Ipv4Addr, u16)]) -> Value {
         "endpoints": [{"lb_endpoints": to.iter().map(one).collect::<Vec<_>>()}],
     }])
 }
+/// A machine without power does not refuse, it is silent. Then another copy gets the request.
+const CONNECT: &str = "1s";
+/// `TCP_USER_TIMEOUT`: how long the machine on the other side may leave our packets unanswered, in
+/// milliseconds. Its kernel answers also for a program that takes long or hangs. The same time after
+/// which the agents count a silent machine as gone.
+const UNANSWERED: u64 = 3000;
+fn patience() -> Value {
+    json!({"description": "TCP_USER_TIMEOUT", "level": 6, "name": 18, "int_value": UNANSWERED, "state": "STATE_PREBIND"})
+}
+/// A copy that fails again and again gets no requests for 10 s, then for 20 s, at most for a minute.
+/// Never more than half of the copies of a version: where most fail, the copies are not the reason, and
+/// the others must not drown. So a copy that is alone always stays.
+fn failing() -> Value {
+    json!({
+        // Answers 502, 503, 504 and `UNAVAILABLE`, no connection, and broken before an answer. Not counted
+        // apart (`split_external_local_origin_errors`): there each new connection that works starts the
+        // count again, so a copy that takes a request and breaks was never found.
+        "consecutive_gateway_failure": 5, "enforcing_consecutive_gateway_failure": 100,
+        "consecutive_5xx": 10, "enforcing_consecutive_5xx": 100,
+        // Comparing copies by statistics is for the rollout to do.
+        "enforcing_success_rate": 0, "enforcing_local_origin_success_rate": 0,
+        "interval": "1s", "base_ejection_time": "10s", "max_ejection_time": "60s",
+        "max_ejection_percent": 50,
+    })
+}
 pub fn cluster(name: &str) -> Value {
     // Many programs close an idle connection after 5 s, some after 2. A request that is sent at that
     // moment fails, so we are faster.
@@ -86,13 +111,18 @@ pub fn cluster(name: &str) -> Value {
     }
     json!({
         "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
-        "name": name, "type": "EDS", "connect_timeout": "2s", "lb_policy": "LEAST_REQUEST",
+        "name": name, "type": "EDS", "connect_timeout": CONNECT, "lb_policy": "LEAST_REQUEST",
         "eds_cluster_config": {"eds_config": source(name)},
         // The agent decides who is ready.
         "common_lb_config": {"healthy_panic_threshold": {"value": 0}},
         // Envoy's own limit of 1,024 would refuse requests that the copies can take.
         "circuit_breakers": {"thresholds": [{"max_connections": 50_000, "max_pending_requests": 50_000,
-            "max_requests": 50_000, "max_retries": 1_000}]},
+            "max_requests": 50_000, "max_retries": 1_000,
+            // So that attempts cannot multiply an outage: of all requests that are open now, one in five
+            // may be a second attempt.
+            "retry_budget": {"budget_percent": {"value": 20}, "min_retry_concurrency": 10}}]},
+        "outlier_detection": failing(),
+        "upstream_bind_config": {"socket_options": [patience()]},
         "typed_extension_protocol_options": {"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": http},
     })
 }
@@ -104,18 +134,37 @@ pub fn route_table(name: &str, hosts: &Value) -> Value {
         "validate_clusters": false,
     }])
 }
+/// When a request may go to another copy. Always: when no byte of it was sent, or when the program itself
+/// said that it did not begin (HTTP/2: `REFUSED_STREAM`, or a number above that of its `GOAWAY`).
+const NOT_SEEN: &str = "connect-failure,refused-stream,reset-before-request";
+/// These ask for nothing but an answer (RFC 9110, 9.2.1), so they may also be sent again when the
+/// connection broke before an answer began. An answer is never thrown away, whatever it says.
+const ONLY_READS: &str = "GET|HEAD|OPTIONS";
+/// One route for requests that only read, and one for all others, which includes every gRPC call.
+pub fn both_ways(matches: &Value, route: &Value) -> [Value; 2] {
+    let one = |reads: bool| {
+        let (mut m, mut r) = (matches.clone(), route.clone());
+        let on = if reads { format!("{NOT_SEEN},reset") } else { NOT_SEEN.into() };
+        if reads {
+            m["headers"] =
+                json!([{"name": ":method", "string_match": {"safe_regex": {"regex": ONLY_READS}}}]);
+        }
+        // One more attempt and not two: the budget counts what is open at one moment, so it does not hold
+        // back programs that fail within a millisecond. With one, an outage arrives at most twice.
+        r["retry_policy"] = json!({"retry_on": on, "num_retries": 1, "host_selection_retry_max_attempts": 5,
+            "retry_host_predicate": [{"name": "previous", "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate"}}]});
+        json!({"match": m, "route": r})
+    };
+    [one(true), one(false)]
+}
 pub fn routes(p: &Port) -> Value {
     let route = p.to(json!({
         // How long a request may take is up to the two programs.
         "timeout": "0s",
-        // Only when no connection could be made, so the program cannot have seen the request.
-        "retry_policy": {"retry_on": "connect-failure", "num_retries": 1,
-            "host_selection_retry_max_attempts": 5,
-            "retry_host_predicate": [{"name": "previous", "typed_config": {
-                "@type": "type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate"}}]},
         "upgrade_configs": [{"upgrade_type": "websocket"}],
     }));
-    json!([{"name": "all", "domains": ["*"], "routes": [{"match": {"prefix": "/"}, "route": route}]}])
+    json!([{"name": "all", "domains": ["*"], "routes": both_ways(&json!({"prefix": "/"}), &route)}])
 }
 fn routes_from(name: &str) -> Value {
     json!({"route_config_name": name, "config_source": source(name)})
@@ -182,6 +231,70 @@ fn counted(grpc: bool) -> Value {
         ),
     ])
 }
+/// Cluster of the place that takes spans. It only exists while there is one.
+pub const SPANS: &str = "spans";
+pub fn spans_cluster(t: &Tracing) -> Value {
+    let http = if t.http { "http_protocol_options" } else { "http2_protocol_options" };
+    let mut c = json!({
+        "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+        "name": SPANS, "type": "STRICT_DNS", "connect_timeout": "2s", "dns_lookup_family": "V4_ONLY",
+        "load_assignment": {"cluster_name": SPANS, "endpoints": [{"lb_endpoints": [{"endpoint": {"address":
+            {"socket_address": {"address": t.host, "port_value": t.port}}}}]}]},
+        "typed_extension_protocol_options": {"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": {
+            "@type": "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
+            "explicit_http_config": {http: {}}}},
+    });
+    if t.tls {
+        let kind = if t.host.parse::<Ipv4Addr>().is_ok() { "IP_ADDRESS" } else { "DNS" };
+        c["transport_socket"] = json!({"name": "tls", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+            "sni": t.host,
+            "common_tls_context": {"validation_context": {
+                "trusted_ca": {"filename": "/etc/ssl/certs/ca-certificates.crt"},
+                "match_typed_subject_alt_names": [{"san_type": kind, "matcher": {"exact": t.host}}]}}}});
+    }
+    c
+}
+/// One span for each request and one for each try at a copy. The share is decided from the trace ID, so
+/// every node decides alike. Between programs a caller that has decided already is followed. From
+/// outside nobody can order spans that way.
+pub fn traced(manager: &mut Value, t: &Tracing, node: &str, service: Option<&str>) {
+    let sampler = |name: &str, more: Value| {
+        let mut c = json!({"@type": format!("type.googleapis.com/envoy.extensions.tracers.opentelemetry.samplers.v3.{name}SamplerConfig")});
+        for (k, v) in more.as_object().into_iter().flatten() {
+            c[k] = v.clone();
+        }
+        let name = if name == "ParentBased" { "parent_based" } else { "trace_id_ratio_based" };
+        json!({"name": format!("envoy.tracers.opentelemetry.samplers.{name}"), "typed_config": c})
+    };
+    let share = json!({"sampling_percentage": {"numerator": t.sample, "denominator": "MILLION"}});
+    let mut by = sampler("TraceIdRatioBased", share);
+    if service.is_some() {
+        by = sampler("ParentBased", json!({"wrapped_sampler": by}));
+    }
+    let mut to = json!({
+        "@type": "type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig",
+        "service_name": service.unwrap_or("edge"), "sampler": by,
+    });
+    if t.http {
+        let scheme = if t.tls { "https" } else { "http" };
+        to["http_service"] = json!({"http_uri": {"uri": format!("{scheme}://{}:{}/v1/traces", t.host, t.port),
+            "cluster": SPANS, "timeout": "5s"}});
+    } else {
+        to["grpc_service"] =
+            json!({"envoy_grpc": {"cluster_name": SPANS, "authority": t.host}, "timeout": "5s"});
+    }
+    let m = &mut manager["typed_config"];
+    m["tracing"] = json!({
+        "provider": {"name": "envoy.tracers.opentelemetry", "typed_config": to},
+        "spawn_upstream_span": true,
+        "custom_tags": [{"tag": "kermanich.node", "literal": {"value": node}}],
+    });
+    // Otherwise only a request with our own number would get a span, and programs would see that number.
+    m["request_id_extension"] = json!({"typed_config": {
+        "@type": "type.googleapis.com/envoy.extensions.request_id.uuid.v3.UuidRequestIdConfig",
+        "pack_trace_reason": false, "use_request_id_for_trace_sampling": false}});
+}
 /// The part that all our listeners share. `table` names the routes.
 pub fn manager(table: &str, grpc: bool, more: Value) -> Value {
     let mut m = json!({
@@ -199,10 +312,10 @@ pub fn manager(table: &str, grpc: bool, more: Value) -> Value {
     }
     json!({"name": "http", "typed_config": m})
 }
-pub fn listener(p: &Port, at: u16) -> Value {
+pub fn listener(p: &Port, at: u16, spans: Option<(&Tracing, &str, &str)>) -> Value {
     let table = format!("r-{}", p.key());
     // Between our own programs nothing is changed on the way.
-    let m = manager(
+    let mut m = manager(
         &table,
         p.grpc,
         json!({
@@ -212,6 +325,9 @@ pub fn listener(p: &Port, at: u16) -> Value {
             "http_protocol_options": {"accept_http_10": true},
         }),
     );
+    if let Some((t, node, service)) = spans {
+        traced(&mut m, t, node, Some(service));
+    }
     json!({
         "@type": "type.googleapis.com/envoy.config.listener.v3.Listener",
         "name": format!("i-{}", p.key()),
@@ -280,6 +396,41 @@ mod tests {
         assert_eq!(two["timeout"], "0s");
         assert_eq!(port(&[]).to(json!({}))["cluster"], "nobody");
         assert_ne!(one.cluster("v1"), Port { grpc: true, ..one.clone() }.cluster("v1"));
+    }
+    /// A request that may have had an effect is never sent twice.
+    #[test]
+    fn only_reads_are_sent_again_after_they_were_sent() {
+        let r = &routes(&port(&[("v1", 1)]))[0]["routes"];
+        let on = |i: usize| r[i]["route"]["retry_policy"]["retry_on"].as_str().unwrap().to_owned();
+        assert_eq!(on(0), "connect-failure,refused-stream,reset-before-request,reset");
+        assert_eq!(r[0]["match"]["headers"][0]["string_match"]["safe_regex"]["regex"], "GET|HEAD|OPTIONS");
+        assert_eq!(on(1), "connect-failure,refused-stream,reset-before-request");
+        assert!(r[1]["match"].get("headers").is_none() && r.get(2).is_none());
+    }
+    #[test]
+    fn spans_go_nowhere_unless_somebody_says_where() {
+        let p = port(&[("v1", 1)]);
+        let manager = |l: &Value| l["filter_chains"][0]["filters"][0]["typed_config"].clone();
+        let off = manager(&listener(&p, 10_001, None));
+        assert!(off.get("tracing").is_none() && off.get("request_id_extension").is_none());
+        let t = Tracing::at("http://10.0.0.5:4317", false, 100_000).unwrap();
+        let on = manager(&listener(&p, 10_001, Some((&t, "m1", "shop"))));
+        let to = &on["tracing"]["provider"]["typed_config"];
+        assert_eq!(to["grpc_service"]["envoy_grpc"]["cluster_name"], SPANS);
+        let share = &to["sampler"]["typed_config"]["wrapped_sampler"]["typed_config"]["sampling_percentage"];
+        assert_eq!(
+            (share["numerator"].as_u64(), share["denominator"].as_str()),
+            (Some(100_000), Some("MILLION"))
+        );
+        // From outside nobody decides for us what is kept.
+        let mut edge = manager(&listener(&p, 1, None));
+        edge = json!({"typed_config": edge});
+        traced(&mut edge, &t, "m1", None);
+        let by = &edge["typed_config"]["tracing"]["provider"]["typed_config"]["sampler"]["name"];
+        assert_eq!(by, "envoy.tracers.opentelemetry.samplers.trace_id_ratio_based");
+        for wrong in ["10.0.0.5:4317", "http://", "http://a/b", "http://a:0", "http://a b", "http://a:1:2"] {
+            assert!(Tracing::at(wrong, false, 1).is_err(), "{wrong}");
+        }
     }
     #[test]
     fn the_same_content_is_the_same_version() {
