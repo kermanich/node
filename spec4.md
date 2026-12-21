@@ -31,7 +31,7 @@ If A is not stable by hour 5, B is moved to the next build and the final test lo
 | Copies | `100.64.0.0/11`, a /24 per node |
 | Lasting addresses | `100.104.0.0/13` |
 | Service addresses | `100.112.0.0/14` |
-| IPv6 | a random private /48 per installation |
+| IPv6 | a private /48 per installation, from a hash of its name; each IPv6 address is the image of an IPv4 one ([`spec7.md`](spec7.md) section 5) |
 | Resolver | `169.254.53.1` and `.2` on every node |
 | WireGuard | 14600/udp |
 | Core | 14610/tcp; between members 14611/tcp |

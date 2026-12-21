@@ -157,6 +157,12 @@ fn client(plain_http: &[String], more: HashMap<String, Vec<reqwest::Url>>) -> Re
 }
 /// The login for this image: the one that names most of its place.
 pub fn login_for<'a>(all: &'a [node::Login], image: &str) -> Option<&'a node::Login> {
+    // Most copies have no login. Parsing takes a regular expression, and each thread that parses at the same
+    // time as another keeps a cache of its own for it, up to 2 MiB, for good: thirty copies at once left the
+    // agent 40 MiB larger.
+    if all.is_empty() {
+        return None;
+    }
     // What the pull will use, not what the text looks like.
     let r: Reference = image.parse().ok()?;
     let place = registry::repository(&format!("{}/{}", r.registry(), r.repository()));

@@ -11,6 +11,7 @@ mod mesh;
 mod simple;
 
 use crate::core::Core;
+use kermanich_proto::node::{Services, ToNode};
 use std::{process::Command, sync::Arc};
 
 /// Runs a shell line and gives its output.
@@ -31,6 +32,10 @@ async fn clean(c: &Arc<Core>) {
     for h in &held {
         c.gone(&h.copy).await;
     }
+    // The node keeps the services of the scenario before, with revision numbers that this one uses again.
+    // Otherwise "revision 1 is in force" would be true before this scenario's list has arrived.
+    c.send(ToNode::Services(Services { revision: 0, services: vec![], on_purpose_empty: true }));
+    c.until("no services", 30, |s| (s.applied.0 == 0).then_some(())).await;
 }
 
 #[tokio::main]

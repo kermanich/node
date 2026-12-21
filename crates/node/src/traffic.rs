@@ -220,6 +220,8 @@ pub type Proxied = BTreeMap<(Id, u16), u16>;
 /// The complete table as text. The same input gives the same text.
 pub fn ruleset(p: &Picture, comment: &str) -> String {
     let (mut map, mut chains, mut own) = (Vec::new(), String::new(), BTreeSet::new());
+    // The same for IPv6: each address is replaced by its image (`net::six`).
+    let (mut map6, mut own6) = (Vec::new(), BTreeSet::new());
     let proxy = edge::address();
     for s in p.services {
         for (i, port) in s.ports.iter().enumerate() {
@@ -232,9 +234,27 @@ pub fn ruleset(p: &Picture, comment: &str) -> String {
             map.push(format!("{} . {proto} . {} : goto {chain}", s.address, port.port));
             own.extend(to.iter().map(|t| format!("{} . {}", t.0, t.0)));
             if let Some(at) = p.proxied.get(&(s.id.clone(), port.port)).filter(|_| !port.udp) {
+                // The proxy speaks with the caller's address to copies that have IPv4, so it cannot
+                // take callers over IPv6. Such a port is refused there (`nobody`).
                 let _ = writeln!(chains, "\tchain {chain} {{ meta l4proto tcp dnat ip to {proxy}:{at}; }}");
                 continue;
             }
+            let (Some(address6), Some(to6)) = (
+                net::six(s.address),
+                to.iter().map(|(a, p)| Some((net::six(*a)?, *p))).collect::<Option<Vec<_>>>(),
+            ) else {
+                continue;
+            };
+            map6.push(format!("{address6} . {proto} . {} : goto {chain}6", port.port));
+            own6.extend(to6.iter().map(|t| format!("{} . {}", t.0, t.0)));
+            let list: Vec<String> =
+                to6.iter().enumerate().map(|(i, (a, p))| format!("{i} : {a} . {p}")).collect();
+            let _ = writeln!(
+                chains,
+                "\tchain {chain}6 {{ meta l4proto {proto} dnat ip6 to numgen random mod {} map {{ {} }}; }}",
+                to6.len(),
+                list.join(", ")
+            );
             let list: Vec<String> =
                 to.iter().enumerate().map(|(i, (a, p))| format!("{i} : {a} . {p}")).collect();
             let _ = writeln!(
@@ -251,11 +271,20 @@ pub fn ruleset(p: &Picture, comment: &str) -> String {
     };
     let edge = p.edge.map_or(String::new(), |e| {
         let one = |from: u16, to: u16| {
-            format!(
+            let mut t = format!(
                 "\t\tfib daddr type local ip daddr != {} tcp dport {from} dnat ip to {}:{to}\n",
                 net::RESOLVER,
                 e.address
-            )
+            );
+            // `::1` cannot be led elsewhere: IPv6 has nothing like `route_localnet`.
+            if let Some(a) = net::six(e.address) {
+                let _ = writeln!(
+                    t,
+                    "\t\tfib daddr type local ip6 daddr != {{ ::1, fe80::/10, {} }} tcp dport {from} dnat ip6 to [{a}]:{to}",
+                    net::ours6()
+                );
+            }
+            t
         };
         let mut s = String::new();
         if e.http > 0 {
@@ -267,13 +296,17 @@ pub fn ruleset(p: &Picture, comment: &str) -> String {
         s
     });
     let (map, own) = (elements(map), elements(own.into_iter().collect()));
+    let (map6, own6) = (elements(map6), elements(own6.into_iter().collect()));
+    let (ours6, services6) = (net::ours6(), net::services6());
+    let (proxy6, outsider6, me6) =
+        (net::six_of(proxy), net::six_of(net::machine_address()), net::six_of(net::node_address()));
     let (copies, services) = (net::COPIES, net::SERVICES);
     let (me, outsider, link, mark) = (net::node_address(), net::machine_address(), edge::link(), net::MARK);
     let first = crate::mesh::FIRST_PORT;
     let (tunnel, lasting) = (tunnel::LINK, net::LASTING);
     let ours = format!("{copies}, {lasting}, {services}");
     let closed::Rules { sets, allowed, host } = closed::rules(p);
-    let select = "ip daddr . meta l4proto . th dport vmap @ports";
+    let select = "ip daddr . meta l4proto . th dport vmap @ports\n\t\tip6 daddr . meta l4proto . th dport vmap @ports6";
     format!(
         "destroy table inet kermanich
 table inet kermanich {{
@@ -281,6 +314,8 @@ table inet kermanich {{
 	comment \"{comment}\"
 	map ports {{ type ipv4_addr . inet_proto . inet_service : verdict; {map} }}
 	set self {{ type ipv4_addr . ipv4_addr; {own} }}
+	map ports6 {{ type ipv6_addr . inet_proto . inet_service : verdict; {map6} }}
+	set self6 {{ type ipv6_addr . ipv6_addr; {own6} }}
 {sets}{chains}	chain guard {{
 		type filter hook prerouting priority raw; policy accept;
 		iifname \"{link}\" ip saddr {{ {proxy}, {outsider} }} accept
@@ -288,10 +323,15 @@ table inet kermanich {{
 		iifname \"kc*\" iifname != \"{link}\" fib saddr . iif oif missing drop
 		iifname != {{ \"lo\", \"kc*\", \"{tunnel}\" }} ip saddr {{ {ours} }} drop
 		iifname != {{ \"lo\", \"kc*\", \"{tunnel}\" }} ip daddr {{ {ours} }} drop
+		iifname \"{link}\" ip6 saddr {{ {proxy6}, {outsider6} }} accept
+		iifname != {{ \"lo\", \"kc*\", \"{tunnel}\" }} ip6 saddr {ours6} drop
+		iifname != {{ \"lo\", \"kc*\", \"{tunnel}\" }} ip6 daddr {ours6} drop
+		iifname {{ \"kc*\", \"{tunnel}\" }} icmpv6 type {{ nd-router-advert, nd-redirect }} drop
 	}}
 	chain returns {{
 		type filter hook prerouting priority mangle; policy accept;
 		iifname \"{link}\" ip saddr != {proxy} ct state new ct mark set {mark}
+		iifname \"{link}\" ip6 saddr != {proxy6} ip6 saddr != fe80::/10 ct state new ct mark set {mark}
 		iifname != \"{link}\" ct direction reply ct mark {mark} meta mark set {mark}
 	}}
 	chain from_outside {{
@@ -308,20 +348,27 @@ table inet kermanich {{
 		ip saddr 127.0.0.0/8 oifname \"kc*\" snat ip to {me}
 		ip saddr {me} oifname \"{link}\" tcp dport >= {first} snat ip to {outsider}
 		ip saddr {{ {copies}, {lasting} }} ip daddr != 100.64.0.0/10 masquerade
+		ip6 saddr . ip6 daddr @self6 snat ip6 to {me6}
+		ip6 saddr ::1 oifname \"kc*\" snat ip6 to {me6}
+		ip6 saddr {me6} oifname \"{link}\" tcp dport >= {first} snat ip6 to {outsider6}
 	}}
 	chain nobody {{
 		meta l4proto tcp reject with tcp reset
-		reject with icmp port-unreachable
+		reject with icmpx port-unreachable
 	}}
 	chain forward {{
 		type filter hook forward priority filter; policy accept;
 		ip daddr {services} goto nobody
+		ip6 daddr {services6} goto nobody
 		iifname \"kc*\" ip daddr 169.254.0.0/16 goto nobody
 		tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
-{allowed}	}}
+{allowed}		meta nfproto ipv6 iifname {{ \"kc*\", \"{tunnel}\" }} ip6 daddr != {ours6} goto nobody
+		meta nfproto ipv6 oifname {{ \"kc*\", \"{tunnel}\" }} ip6 saddr != {ours6} goto nobody
+	}}
 	chain output {{
 		type filter hook output priority filter; policy accept;
 		ip daddr {services} goto nobody
+		ip6 daddr {services6} goto nobody
 	}}
 	chain input {{
 		type filter hook input priority filter; policy accept;

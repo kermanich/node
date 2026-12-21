@@ -91,6 +91,41 @@ async fn serve(version: &str) {
     let http = TcpListener::bind("0.0.0.0:8080").await.unwrap();
     let tcp = TcpListener::bind("0.0.0.0:9000").await.unwrap();
     let udp = UdpSocket::bind("0.0.0.0:9001").await.unwrap();
+    // The same ports over IPv6, where the copy has it, on sockets of their own: callers over IPv4 keep
+    // their plain addresses.
+    let six = || -> io::Result<(TcpListener, TcpListener, UdpSocket)> {
+        Ok((tcp6(8080)?, tcp6(9000)?, udp6(9001)?))
+    };
+    if let Ok((http6, tcp6, udp6)) = six() {
+        let (got, v) = (got.clone(), version.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, from)) = http6.accept().await else { continue };
+                let (got, v) = (got.clone(), v.clone());
+                tokio::spawn(async move { http1(s, from, &v, &got).await });
+            }
+        });
+        let v = version.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = tcp6.accept().await else { continue };
+                let v = v.clone();
+                tokio::spawn(async move {
+                    let _ = s.write_all(format!("{v}\n").as_bytes()).await;
+                    let _ = timeout(Duration::from_secs(60), s.read_u8()).await;
+                });
+            }
+        });
+        let v = version.clone();
+        tokio::spawn(async move {
+            let mut b = [0; 2048];
+            loop {
+                if let Ok((_, from)) = udp6.recv_from(&mut b).await {
+                    let _ = udp6.send_to(v.as_bytes(), from).await;
+                }
+            }
+        });
+    }
     let v = version.clone();
     tokio::spawn(async move {
         loop {
@@ -141,6 +176,22 @@ async fn serve(version: &str) {
         sleep(Duration::from_millis(5)).await;
     }
     sleep(Duration::from_millis(50)).await;
+}
+fn socket6(kind: socket2::Type, port: u16) -> io::Result<socket2::Socket> {
+    let s = socket2::Socket::new(socket2::Domain::IPV6, kind, None)?;
+    s.set_only_v6(true)?;
+    s.set_reuse_address(true)?;
+    s.set_nonblocking(true)?;
+    s.bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+    Ok(s)
+}
+fn tcp6(port: u16) -> io::Result<TcpListener> {
+    let s = socket6(socket2::Type::STREAM, port)?;
+    s.listen(1024)?;
+    TcpListener::from_std(s.into())
+}
+fn udp6(port: u16) -> io::Result<UdpSocket> {
+    UdpSocket::from_std(socket6(socket2::Type::DGRAM, port)?.into())
 }
 async fn http1(s: TcpStream, from: SocketAddr, version: &str, got: &Got) -> io::Result<()> {
     let mut s = BufReader::new(s);
@@ -270,6 +321,8 @@ struct Result_ {
     failed_to: u64,
     /// Single failures long after the first one: when, and what.
     late: Vec<(u64, String)>,
+    /// The first failures: when, and what.
+    first: Vec<(u64, String)>,
     millis: u64,
     /// Slowest answer.
     worst: u64,
@@ -281,6 +334,9 @@ impl Result_ {
         let at = at.as_millis() as u64;
         if self.failed == 0 {
             self.failed_from = at;
+        }
+        if self.first.len() < 10 {
+            self.first.push((at, e.clone()));
         }
         if at > self.failed_from + 1000 && self.late.len() < 30 {
             self.late.push((at, e.clone()));
@@ -471,7 +527,10 @@ async fn same_ports(to: &str, seconds: u64) {
 async fn once(to: &str, udp: Option<u16>, wait: Duration) -> io::Result<String> {
     let ask = async {
         if let Some(from) = udp {
-            let s = UdpSocket::bind(("0.0.0.0", from)).await?;
+            let s = match to.starts_with('[') {
+                true => UdpSocket::bind(("::", from)).await?,
+                false => UdpSocket::bind(("0.0.0.0", from)).await?,
+            };
             s.connect(to).await?;
             s.send(b"?").await?;
             let mut b = [0; 100];

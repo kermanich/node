@@ -128,6 +128,8 @@ pub fn rules(p: &Picture) -> Rules {
     };
     let here: BTreeSet<Ipv4Addr> = p.own.values().map(|o| o.0).collect();
     let (mut ways, mut open) = (BTreeSet::new(), BTreeSet::new());
+    let (mut ways6, mut open6) = (BTreeSet::new(), BTreeSet::new());
+    let six = |a: &Ipv4Addr| net::six(*a).map_or(String::new(), |a| a.to_string());
     let mut lines = String::new();
     let ours = format!("{}, {}, {}", net::COPIES, net::LASTING, net::SERVICES);
     for a in &p.network.allows {
@@ -136,14 +138,39 @@ pub fn rules(p: &Picture) -> Rules {
             let (Some(from), Some(to)) = (w.of.get(from), w.of.get(to)) else { continue };
             for f in from {
                 for t in to.iter().filter(|t| here.contains(f) || here.contains(t)) {
+                    let (f6, t6) = (six(f), six(t));
                     match a.port {
-                        Some(n) => ways.insert(format!("{f} . {t} . {proto} . {n}")),
-                        None => open.insert(format!("{f} . {t} . {proto}")),
+                        Some(n) => {
+                            ways.insert(format!("{f} . {t} . {proto} . {n}"));
+                            ways6.insert(format!("{f6} . {t6} . {proto} . {n}"))
+                        }
+                        None => {
+                            open.insert(format!("{f} . {t} . {proto}"));
+                            open6.insert(format!("{f6} . {t6} . {proto}"))
+                        }
                     };
                 }
             }
             continue;
         }
+        // The same permission for IPv6, with images of the same addresses. Nothing outside is reached
+        // over IPv6 yet, so ends outside have no rule there.
+        let end6 = |e: &End, side: &str| -> Option<String> {
+            Some(match e {
+                End::Workload(x) => {
+                    let l: Vec<String> = w.of.get(x)?.iter().map(six).collect();
+                    format!("ip6 {side} {{ {} }}", l.join(", "))
+                }
+                End::AnyWorkload => format!(
+                    "ip6 {side} {} ip6 {side} != {} ip6 {side} != @nodes6 ip6 {side} != @edges6",
+                    net::ours6(),
+                    net::services6()
+                ),
+                End::Outside | End::Addresses(_) => return None,
+                End::Nodes => format!("ip6 {side} @nodes6"),
+                End::Edge => format!("ip6 {side} @edges6"),
+            })
+        };
         let end = |e: &End, side: &str| -> Option<String> {
             Some(match e {
                 End::Workload(x) => {
@@ -172,14 +199,26 @@ pub fn rules(p: &Picture) -> Rules {
                 End::Edge => format!("ip {side} @edges"),
             })
         };
-        let (Some(from), Some(to)) = (end(&a.from, "saddr"), end(&a.to, "daddr")) else { continue };
         let port = a.port.map_or(format!("meta l4proto {proto}"), |n| format!("{proto} dport {n}"));
+        if let (Some(from), Some(to)) = (end6(&a.from, "saddr"), end6(&a.to, "daddr")) {
+            let _ = writeln!(lines, "\t\t{from} {to} {port} accept");
+        }
+        let (Some(from), Some(to)) = (end(&a.from, "saddr"), end(&a.to, "daddr")) else { continue };
         let _ = writeln!(lines, "\t\t{from} {to} {port} accept");
     }
     let known: BTreeSet<String> = w.is.keys().map(Ipv4Addr::to_string).collect();
     let nodes: BTreeSet<String> = at(0).into_iter().chain(at(1)).collect();
     let pair = "ipv4_addr . ipv4_addr . inet_proto";
+    let pair6 = "ipv6_addr . ipv6_addr . inet_proto";
+    let images = |l: &BTreeSet<String>| -> BTreeSet<String> {
+        l.iter().filter_map(|a| a.parse().ok()).filter_map(net::six).map(|a| a.to_string()).collect()
+    };
     let sets = [
+        set("known6", "ipv6_addr", &images(&known)),
+        set("nodes6", "ipv6_addr", &images(&nodes)),
+        set("edges6", "ipv6_addr", &images(&at(2))),
+        set("ways6", &format!("{pair6} . inet_service"), &ways6),
+        set("open6", pair6, &open6),
         set("known", "ipv4_addr", &known),
         set("nodes", "ipv4_addr", &nodes),
         set("edges", "ipv4_addr", &at(2)),
@@ -189,36 +228,47 @@ pub fn rules(p: &Picture) -> Rules {
         "\tcounter refused { }\n\tcounter unknown { }\n".into(),
         format!(
             "\tchain permitted {{\n\t\tip saddr . ip daddr . meta l4proto . th dport @ways accept\n\
-             \t\tip saddr . ip daddr . meta l4proto @open accept\n{lines}\t}}\n"
+             \t\tip saddr . ip daddr . meta l4proto @open accept\n\
+             \t\tip6 saddr . ip6 daddr . meta l4proto . th dport @ways6 accept\n\
+             \t\tip6 saddr . ip6 daddr . meta l4proto @open6 accept\n{lines}\t}}\n"
         ),
         "\tchain refuse {\n\t\tcounter name refused\n\t\tmeta l4proto tcp reject with tcp reset\n\
-         \t\treject with icmp admin-prohibited\n\t}\n"
+         \t\treject with icmpx admin-prohibited\n\t}\n"
             .into(),
     ];
     let (proxy, link, tunnel) = (edge::address(), edge::link(), tunnel::LINK);
     let answers = "ct direction reply ct state { established, related } accept\n\t\tct state related accept";
     let stranger = format!(
-        "iifname \"{tunnel}\" ip saddr != @known ip saddr != @nodes ip saddr != @edges counter name unknown drop"
+        "iifname \"{tunnel}\" ip saddr != @known ip saddr != @nodes ip saddr != @edges counter name unknown drop\n\
+         \t\tiifname \"{tunnel}\" ip6 saddr != @known6 ip6 saddr != @nodes6 ip6 saddr != @edges6 counter name unknown drop"
     );
+    // Copies do not call the proxy over IPv6: it serves them with their IPv4 address (`traffic.rs`).
+    let (ours6, proxy6) = (net::ours6(), net::six_of(proxy));
+    let (outsider, outsider6, http, https) =
+        (net::machine_address(), net::six_of(net::machine_address()), edge::HTTP, edge::HTTPS);
     let allowed = format!(
         "\t\t{answers}
 \t\tip saddr . ip daddr @self accept
-\t\tiifname \"{link}\" ip saddr {} accept
+\t\tip6 saddr . ip6 daddr @self6 accept
+\t\tiifname \"{link}\" ip saddr {outsider} accept
+\t\tiifname \"{link}\" ip6 saddr {outsider6} accept
 \t\tiifname \"kc*\" iifname != \"{link}\" ip daddr {proxy} ip saddr . ct original ip daddr . ct original proto-dst @calls accept
 \t\tiifname \"kc*\" iifname != \"{link}\" ip daddr {proxy} goto refuse
-\t\tiifname != {{ \"kc*\", \"{tunnel}\" }} ip daddr {proxy} tcp dport {{ {}, {} }} accept
+\t\tiifname \"kc*\" iifname != \"{link}\" ip6 daddr {proxy6} goto refuse
+\t\tiifname != {{ \"kc*\", \"{tunnel}\" }} ip daddr {proxy} tcp dport {{ {http}, {https} }} accept
+\t\tiifname != {{ \"kc*\", \"{tunnel}\" }} ip6 daddr {proxy6} tcp dport {{ {http}, {https} }} accept
 \t\tjump permitted
 \t\t{stranger}
 \t\tip saddr {{ {ours} }} goto refuse
 \t\tip daddr {{ {ours} }} goto refuse
-",
-        net::machine_address(),
-        edge::HTTP,
-        edge::HTTPS,
+\t\tip6 saddr {ours6} goto refuse
+\t\tip6 daddr {ours6} goto refuse
+"
     );
     let me = net::node_address();
     let mut host = format!(
         "\t\tiifname \"kc*\" ip daddr {} meta l4proto {{ tcp, udp }} th dport 53 accept
+\t\tiifname \"kc*\" ip6 daddr {} meta l4proto {{ tcp, udp }} th dport 53 accept
 \t\tiifname {{ \"kc*\", \"{tunnel}\" }} ct direction reply ct state {{ established, related }} accept
 \t\tiifname {{ \"kc*\", \"{tunnel}\" }} ct state related accept
 \t\tiifname \"{tunnel}\" ip saddr @nodes ip daddr {me} tcp dport {} accept
@@ -227,6 +277,7 @@ pub fn rules(p: &Picture) -> Rules {
 \t\tiifname {{ \"kc*\", \"{tunnel}\" }} goto refuse
 ",
         net::RESOLVER,
+        net::resolver6(),
         crate::neighbours::PORT,
     );
     if let Some(open) = &p.network.host {
@@ -309,6 +360,61 @@ mod tests {
         assert!(!t.contains("100.64.1.5 . 100.64.1.6"), "both ends are elsewhere");
         let open = NetworkState { enforce: false, ..state(vec![]) };
         assert!(!text(&open).contains("refuse"));
+    }
+    /// Closed by default holds for IPv6 too: each IPv6 permission is the image of an IPv4 one, nothing
+    /// outside is reached over IPv6, and whatever is left is refused.
+    #[test]
+    fn ipv6_permits_no_more_than_ipv4() {
+        let six = |a: [u8; 4]| net::six_of(Ipv4Addr::from(a)).to_string();
+        let t = text(&state(vec![
+            allow(End::Workload(id(100)), End::Workload(id(200)), Some(8080)),
+            allow(End::AnyWorkload, End::Outside, Some(443)),
+            allow(End::Workload(id(100)), End::Addresses("203.0.113.0/24".into()), Some(25)),
+            allow(End::Workload(id(100)), End::Nodes, Some(9100)),
+        ]));
+        let want = format!("{} . {} . tcp . 8080", six([100, 64, 0, 5]), six([100, 64, 1, 6]));
+        assert!(t.contains(&format!("set ways6 {{ type ipv6_addr . ipv6_addr . inet_proto . inet_service; elements = {{ {want} }}; }}")), "{t}");
+        let v6 = |port: &str| t.lines().filter(|l| l.contains("ip6 ") && l.contains(port)).count();
+        assert_eq!((v6("dport 443"), v6("dport 25")), (0, 0), "nothing outside over IPv6: {t}");
+        assert_eq!(v6("dport 9100"), 1, "{t}");
+        let ours6 = net::ours6();
+        for end in [format!("ip6 saddr {ours6} goto refuse"), format!("ip6 daddr {ours6} goto refuse")] {
+            assert!(t.contains(&end), "{end}: {t}");
+        }
+        assert!(t.contains("icmpv6 type { nd-router-advert, nd-redirect } drop"), "CVE-2020-10749");
+        assert!(!t.contains("reject with icmp "), "a reject for IPv4 only lets IPv6 pass on: {t}");
+        // Not enforced: copies still reach only ours over IPv6.
+        let open = text(&NetworkState { enforce: false, ..state(vec![]) });
+        assert!(
+            open.contains(&format!(
+                "meta nfproto ipv6 iifname {{ \"kc*\", \"kermw\" }} ip6 daddr != {ours6} goto nobody"
+            )),
+            "{open}"
+        );
+    }
+    /// The kernel takes both families' rules. Needs root and `nft`, so it says nothing elsewhere.
+    #[test]
+    fn the_kernel_takes_the_rules() {
+        use crate::sys;
+        if !rustix::process::geteuid().is_root() || sys::run("nft", &["--version"]).is_err() {
+            return;
+        }
+        let file = std::env::temp_dir().join(format!("kerm-rules-{}.nft", std::process::id()));
+        for enforce in [true, false] {
+            let s = NetworkState {
+                enforce,
+                ..state(vec![
+                    allow(End::Workload(id(100)), End::Workload(id(200)), Some(8080)),
+                    allow(End::AnyWorkload, End::Outside, Some(443)),
+                    allow(End::Workload(id(100)), End::Nodes, None),
+                    allow(End::Edge, End::AnyWorkload, Some(80)),
+                ])
+            };
+            std::fs::write(&file, text(&s)).unwrap();
+            let r = sys::run("nft", &["--check", "--file", &file.to_string_lossy()]);
+            let _ = std::fs::remove_file(&file);
+            assert!(r.is_ok(), "enforce {enforce}: {r:?}");
+        }
     }
     #[test]
     fn outside_is_never_us() {

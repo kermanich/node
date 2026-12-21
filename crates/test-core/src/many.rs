@@ -17,7 +17,7 @@ use kermanich_proto::{
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::Ipv4Addr,
+    net::{Ipv4Addr, Ipv6Addr},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -358,6 +358,36 @@ impl Many {
 }
 fn at(c: &CopyState) -> Ipv4Addr {
     c.address.unwrap()
+}
+/// The IPv6 image of one of our addresses, made here as the layout in `design/base-resources/node-network.md`
+/// says, not with the agent's code: 48 bits installation (read from the machine), 8 cell, 16 node,
+/// 32 workload, 24 copy.
+fn six(a: Ipv4Addr) -> Option<Ipv6Addr> {
+    static PREFIX: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let prefix = *PREFIX.get_or_init(|| {
+        let t = sh("ip -6 -o address show dev kerm0 scope global");
+        let a: Ipv6Addr = t
+            .split_whitespace()
+            .nth(3)
+            .and_then(|a| a.split('/').next()?.parse().ok())
+            .unwrap_or_else(|| panic!("no IPv6 on kerm0: {t}"));
+        a.to_bits() & !((1u128 << 80) - 1)
+    });
+    let b = u128::from(a.to_bits());
+    let [x, y, ..] = a.octets();
+    let (node, copy) = match (x, y) {
+        (100, 64..=95) => ((b >> 8) & 0x1fff, b & 0xff),
+        (100, 104..=111) => (0xfffe, b & 0x7_ffff),
+        (100, 112..=115) => (0xffff, b & 0x3_ffff),
+        _ => return None,
+    };
+    Some(Ipv6Addr::from_bits(prefix | node << 56 | copy))
+}
+/// `tcp:100.64.1.5:9000` over IPv6: `tcp:[fd…]:9000`.
+fn way6(way: &str) -> Option<String> {
+    let (kind, rest) = way.split_once(':')?;
+    let (a, port) = rest.rsplit_once(':')?;
+    Some(format!("{kind}:[{}]:{port}", six(a.parse().ok()?)?))
 }
 fn everywhere(to: &[(usize, CopyState)]) -> Vec<String> {
     let one = |c: &(usize, CopyState)| {
@@ -810,9 +840,25 @@ async fn pairs(
         }
     }
     let targets: Vec<String> = to.keys().cloned().collect();
+    let targets6: Vec<String> = targets.iter().filter_map(|w| way6(w)).collect();
+    let mut six_ok = 0;
     for (w, _, c) in copies {
         let t = Instant::now();
         let got = cl.reach(c, &targets).await;
+        // Closed by default holds for IPv6 as well: nothing works there that does not over IPv4, and
+        // between copies the same works.
+        let got6 = cl.reach(c, &targets6).await;
+        for (way, r) in &got {
+            let Some(r6) = way6(way).and_then(|w6| got6.get(&w6)) else { continue };
+            let direct = to[way].2.is_some();
+            // A service of the caller's own workload may lead to the caller, which it always reaches. Each
+            // family picks its copy by itself, so one may reach the caller and the other a refused sibling.
+            let own = !direct && to[way].0 == *w;
+            if (r6.is_ok() && r.is_err() && !own) || (direct && r6.is_ok() != r.is_ok()) {
+                wrong.push(format!("w{w} on {}: {way} {r:?}, over IPv6 {r6:?}", cl.m[c.0].name));
+            }
+            six_ok += usize::from(r6.is_ok());
+        }
         for (way, r) in got {
             let (target, port, copy) = &to[&way];
             tried += 1;
@@ -829,6 +875,7 @@ async fn pairs(
         assert!(t.elapsed() < Duration::from_secs(5), "refused at once, not after a wait");
     }
     assert!(wrong.is_empty(), "{} of {tried} ways are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    println!("over IPv6 as well: {six_ok} ways work, none that does not over IPv4");
     tried
 }
 /// The world, the machines, the metadata address, strangers.
@@ -841,6 +888,8 @@ async fn borders(cl: &Cluster, copies: &[Placed]) {
         format!("tcp:{}:14620", cl.m[0].address),
         format!("tcp:{}:14620", cl.m[1].address),
         "tcp:169.254.169.254:80".into(),
+        format!("tcp:[{}]:14620", six(cl.m[0].address).unwrap()),
+        format!("tcp:[{}]:14620", six(cl.m[1].address).unwrap()),
     ];
     let all =
         |to: End, port| Allow { from: End::AnyWorkload, to, port, udp: false, because: "x.yaml:1".into() };
@@ -863,6 +912,13 @@ async fn borders(cl: &Cluster, copies: &[Placed]) {
     let world = vec!["tcp:10.99.0.2:9000".to_owned()];
     let r = cl.reach(from, &world).await;
     assert!(r.values().all(Result::is_ok), "the world is open: {r:?}");
+    // Not over IPv6: copies reach nothing outside there yet.
+    sh(
+        "ip -6 address add fd99::1/64 dev world nodad; ip netns exec world ip -6 address add fd99::2/64 dev eth0 nodad; ip netns exec world ip -6 route add default via fd99::1",
+    );
+    sleep(Duration::from_secs(1)).await;
+    let r = cl.reach(from, &["tcp:[fd99::2]:9000".to_owned()]).await;
+    assert!(r.values().all(Result::is_err), "the world over IPv6: {r:?}");
     cl.put(cl.network(&[all(End::Addresses("10.99.0.0/24".into()), Some(9001))], true)).await;
     assert!(cl.reach(from, &world).await.values().all(Result::is_err), "another port");
     cl.put(cl.network(&[all(End::Addresses("10.99.0.0/24".into()), Some(9000))], true)).await;

@@ -1143,6 +1143,11 @@ fn edge_listeners(e: &Edge, certificates: &[Vec<(Vec<String>, String)>], node: &
             "per_connection_buffer_limit_bytes": 32768,
             "filter_chains": chains,
         });
+        // The same port over IPv6, on a socket of its own (`ipv4_compat` false sets `IPV6_V6ONLY`),
+        // so that callers over IPv4 keep their plain addresses.
+        if net::has_ipv6() {
+            l["additional_addresses"] = json!([{"address": {"socket_address": {"address": "::", "port_value": port, "ipv4_compat": false}}}]);
+        }
         if tls {
             l["listener_filters"] = json!([{"name": "tls", "typed_config": {
                 "@type": "type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector"}}]);

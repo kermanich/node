@@ -74,6 +74,7 @@ pub fn tls() {
 }
 fn agent() -> Result<(), String> {
     let s = settings::Settings::load()?;
+    net::set_installation(&s.installation);
     if let Some(j) = &s.joined {
         net::set_node_address(j.address);
     }

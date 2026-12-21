@@ -53,9 +53,16 @@ pub struct Tunnel {
     /// What was set last.
     now: Mutex<Option<(Vec<Peer>, u32)>>,
 }
+/// What a peer may send and receives, for both families. The IPv6 ranges are the images of the IPv4
+/// ones (`net::six`), so the tunnel lets through the same copies over both.
 fn ranges(p: &Peer) -> Vec<String> {
     let own = std::iter::once(format!("{}/24", net::first_of(p.address)));
-    own.chain(p.lasting.iter().map(|a| format!("{a}/32"))).collect()
+    let mut l: Vec<String> = own.chain(p.lasting.iter().map(|a| format!("{a}/32"))).collect();
+    if net::has_ipv6() {
+        l.push(net::block6(p.address));
+        l.extend(p.lasting.iter().filter_map(|a| net::six(*a)).map(|a| format!("{a}/128")));
+    }
+    l
 }
 impl Tunnel {
     pub fn new(data: &Path, run: &Path) -> Tunnel {

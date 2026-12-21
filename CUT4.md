@@ -5,7 +5,7 @@ Compared with [`spec4.md`](spec4.md). Section 10 there lists what was built diff
 | Left out | What happens instead |
 |---|---|
 | Node key in a TPM | a file that only root can read, `/var/lib/kermanich-node/tls.key` |
-| IPv6, between nodes and in copies | switched off inside copies |
+| IPv6 to the outside, AAAA answers, ports that Envoy serves over IPv6 | copies, services and tunnels have IPv6 inside the installation ([`spec7.md`](spec7.md) section 5). Copies reach the outside over IPv4 only |
 | Trying the packet size from node to node at joining | the size comes from the interface. A smaller one somewhere on the way is not noticed |
 | A saved time, so that a machine without a clock battery can open the tunnel | `systemd-timesyncd` does this on Debian and Ubuntu. Elsewhere WireGuard refuses the machine until its clock is right |
 | A reserve of tokens for a day without signing | a token lives an hour, and the old file stays |

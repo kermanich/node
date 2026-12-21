@@ -178,7 +178,9 @@ fn become_user(uid: u32, gid: u32) -> io::Result<()> {
     };
     if ok { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
-const MAP: &str = "Its export needs `all_squash` with `anonuid` and `anongid` of the user who owns the files";
+const MAP: &str = "Its export needs `all_squash` with `anonuid` and `anongid` of the user who owns the files. \
+                   Programs cannot change the owner of files there, so images that run `chown` on the folder at their \
+                   start fail";
 
 /// Asks as the user of the program. Linux cannot translate user IDs on NFS (as it does on disks here), so the
 /// server sees the ID that the copy has on this machine. Each copy has others, so the server has to treat all

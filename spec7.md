@@ -1,4 +1,4 @@
-# Private images, encrypted disks, snapshots, files on NFS
+# Private images, encrypted disks, snapshots, files on NFS, IPv6
 
 Status: built, 2026-12-21. The design is in [`registry.md`](https://github.com/kermanich/design/blob/main/base-resources/registry.md), [`secret.md`](https://github.com/kermanich/design/blob/main/base-resources/secret.md) and [`volume.md`](https://github.com/kermanich/design/blob/main/base-resources/volume.md). Parts of it are in the core and the sdk.
 
@@ -43,6 +43,8 @@ spec:
 ## 2. Encrypted volumes
 
 Every new volume is encrypted: LVM below, LUKS2 on the logical volume, `ext4` inside. There is nothing to switch on. `kermanich get Volume/x` shows `encrypted: true`.
+
+**Encryption does not protect a machine that is stolen whole.** It protects disks that leave the machine without it. Keys in a TPM come later (item 42).
 
 - **Volumes from before stay as they are** and say `encrypted: false`. To encrypt one, make a new volume and copy the content.
 - **Every volume has a key of its own**, 512 random bits, made by the courier and kept in OpenBao, as other secrets are. It is no `Secret` object, so no `access` can give it to a program. The core knows only its name. The key exists before anything names it.
@@ -155,4 +157,42 @@ The options are `vers=4.1,proto=tcp,hard,sec=sys,timeo=600,retrans=2,nosuid,node
 | csi-driver-nfs `996f0e39`: `pkg/nfs/nodeserver.go` | a limit for mounting | it can change owner and mode of the folder after mounting. We change nothing on the server |
 | Linux: `Documentation/filesystems/nfs/client-identifier.rst` | a name of its own for each client | – |
 
+## 5. IPv6 next to IPv4
 
+Every copy has an IPv6 address next to its IPv4 one, and so has every `Service` and every lasting address. IPv4 stays first: names answer with IPv4 only, as [`node-network.md`](../design/base-resources/node-network.md) section 4 says, and programs that never ask for IPv6 see no change.
+
+**Addresses are images.** Each IPv6 address is made from the IPv4 one, in the layout of `node-network.md`: 48 bits for the installation, 8 for the cell, 16 for the node, 32 for the workload, 24 for the copy. The installation's block is `fd` and 40 bits of SHA-256 of its name ([RFC 4193](https://datatracker.ietf.org/doc/html/rfc4193) private addresses). Lasting addresses have node number `fffe`, services `ffff`. One address has exactly one image, so:
+- nothing new is stored or sent: the core and older nodes work as before, and a node computes every address itself;
+- every rule for IPv6 is made by the same code, from the same permission, as its rule for IPv4.
+
+Cell and workload are 0 until the network row stores them (cells are not linked yet).
+
+**Closed by default holds for IPv6 as well.**
+- A permission between workloads opens the same port between the IPv6 images of the same copies. Nothing else opens anything over IPv6.
+- Nothing outside the installation is reached over IPv6: `Outside` and blocks of addresses in a `NetworkPolicy` are IPv4 only, and there is no translation of IPv6 senders. What is left is refused, also while the network is not closed: copies reach only the installation's block over IPv6.
+- Refusals use `reject with icmpx`. A plain `reject with icmp` in a table for both families rejects IPv4 only and lets IPv6 go on to the next rule.
+- Copies cannot steer the machine: no router advertisements are taken on their links, inside them or on the tunnel, and the table drops advertisements and redirects that come from copies ([CVE-2020-10749](https://groups.google.com/d/msg/kubernetes-security-announce/BMb_6ICCfp8/l_39ibg1AwAJ)).
+- Tested on three machines: `many-closed` tries every way between copies over both families against three random policies. A way that works over IPv6 and not over IPv4 fails the test, and between copies both must give the same answer. The one exception is a service of the caller's own workload: each family picks a copy by itself, and the caller always reaches itself. It passed with 3,600 ways and three policies. Outside machines, the nodes and a world behind one machine stay out over IPv6, also while the world is open over IPv4.
+
+**Where it works**
+
+| Part | IPv6 |
+|---|---|
+| Copies | address and default route through `fe80::1`, the node's end of the link, with a fixed hardware address |
+| Between machines | WireGuard lets through the images of each node's ranges. A node with an older agent lets nothing through over IPv6 |
+| `Service` | the image of its address leads to copies like the IPv4 one, for TCP and UDP. **Ports that Envoy serves are refused over IPv6**: the proxy calls copies with the caller's address, and a caller over IPv6 has no IPv4 address |
+| Resolver | listens on the node's IPv6 address as well, and answers with IPv4 only |
+| Edge | Envoy listens on `::` on a socket of its own (`IPV6_V6ONLY`), so callers over IPv4 keep their plain addresses in logs and checks |
+| Machines without IPv6 (`ipv6.disable=1`) | copies get IPv4 only, as before |
+
+**The machine keeps its own IPv6.** A machine that forwards IPv6 ignores router advertisements on interfaces with `accept_ra = 1` and loses the default route that came from them. The node sets those to `2` before it turns forwarding on. Docker does not do this, and machines lost their IPv6 default route ([Red Hat bug 1065001](https://bugzilla.redhat.com/show_bug.cgi?id=1065001)).
+
+**Not built:** AAAA answers for a port that asks for them (`ipv6: true`, a new field that waits for the store format), IPv6 to the outside (it needs either public addresses for copies or translation), Envoy-served ports over IPv6, links between cells, cell and workload numbers in the address, eBPF.
+
+| Source | Take | Do differently |
+|---|---|---|
+| [KEP-563](https://github.com/kubernetes/enhancements/tree/master/keps/sig-network/563-dual-stack) dual stack, kubernetes/enhancements `c8f520d6` | the first family of a cluster never changes (Services, rule 4), and Services from before stay as they were | Kubernetes allocates a second address and stores it (`clusterIPs`, `ipFamilyPolicy`). Ours is computed, so there is no policy field and no allocation that can fail |
+| same, "kube-proxy Operation" | iptables and ip6tables driven side by side | one `inet` table, with each IPv6 rule written next to its IPv4 twin by the same code. Two proxiers could drift apart |
+| same, "CoreDNS Operation" | AAAA records per address family of the Service | IPv4 answers only until a port asks: programs that try IPv6 first would reach ports that listen on IPv4 only |
+| CVE-2020-10749, containernetworking/plugins before 0.8.6 | IPv4-only clusters were open to rogue router advertisements from containers | advertisements are switched off on both ends of each link and dropped in the table |
+| Red Hat bug 1065001, docker/for-linux#1373 | forwarding switches off router advertisements on the machine | `accept_ra = 2` first |

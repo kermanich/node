@@ -108,6 +108,22 @@ fn failed(q: &[u8]) -> Option<Vec<u8>> {
 pub async fn serve(names: Names, zone: String) -> io::Result<()> {
     let udp = Arc::new(UdpSocket::bind((net::RESOLVER, 53)).await?);
     let tcp = TcpListener::bind((net::RESOLVER, 53)).await?;
+    // Also over IPv6, for programs that have only that. Names still answer with IPv4 only
+    // (`design/base-resources/node-network.md` section 4), so nothing changes for the others.
+    if net::has_ipv6() {
+        let six = net::resolver6();
+        match (UdpSocket::bind((six, 53)).await, TcpListener::bind((six, 53)).await) {
+            (Ok(u), Ok(t)) => {
+                let (names, zone) = (names.clone(), zone.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = serve_on(Arc::new(u), t, names, zone).await {
+                        log!("resolver over IPv6: {e}");
+                    }
+                });
+            }
+            (Err(e), _) | (_, Err(e)) => log!("resolver over IPv6: {e}"),
+        }
+    }
     serve_on(udp, tcp, names, zone).await
 }
 /// One copy must not take the places of all others, so each caller has only some of them.
