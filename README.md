@@ -32,6 +32,8 @@ tests/install.sh target/release     # as root: programs, systemd unit, example s
 
 `plainHttpRegistries: ["host.lima.internal:5555"]` allows pulling without TLS from these hosts only. Everything else stays HTTPS. Digests are always checked.
 
+Private registries need a `Secret` with `registry`, see [`spec7.md`](spec7.md).
+
 ### A further machine
 
 ```sh

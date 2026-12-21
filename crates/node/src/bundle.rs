@@ -39,10 +39,14 @@ const ROOT_USER: [&str; 6] =
 pub const CALLERS: &str = "addresses-of-callers";
 
 /// What this agent can do beyond the first protocol. The core asks for it with `needs`.
-pub const ABLE: [&str; 3] = ["lasting-address", "host-access", "certificates"];
+pub const ABLE: [&str; 5] = ["lasting-address", "host-access", "certificates", "registry-logins", "tokens"];
 
 /// Says no before anything is started.
 pub fn refuse(a: &Assignment) -> Result<(), String> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    if let Some(t) = a.tokens.iter().find(|t| t.file.starts_with('.') || !t.file.bytes().all(plain)) {
+        return Err(format!("`{}` is not a name for a token", t.file.escape_default()));
+    }
     if let Some(n) = a.needs.iter().find(|n| !ABLE.contains(&n.as_str())) {
         return Err(format!("this node does not know `{n}`"));
     }
@@ -384,6 +388,8 @@ pub mod tests {
             lasting_address: None,
             host: None,
             certificate: false,
+            tokens: vec![],
+            logins: vec![],
         }
     }
     fn place() -> Place<'static> {

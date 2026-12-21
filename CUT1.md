@@ -8,7 +8,6 @@ Compared with [`spec1.md`](spec1.md).
 | IPv6 | switched off inside copies |
 | LUKS for volumes | volumes are not encrypted |
 | `port-forward` | – |
-| Registry credentials | only public images, or a registry without login |
 | Closed by default | every copy can reach every other one, and the ports that the machine itself opens. Policy comes in build 4 |
 | A limit on what a program logs | four files of 16 MiB for each container, on the disk of the machine and outside of the scratch space |
 | Removing `low` copies, then large ones, when the disk is full | only unused images are removed. Running copies go on, new ones wait |

@@ -7,6 +7,7 @@ use crate::{
 use kermanich_hold::plan::{Order, State, Status};
 use kermanich_model::Id;
 use kermanich_proto::node::*;
+use kermanich_proto::{node::TokenFile, secrets::VersionRef};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{
@@ -96,8 +97,8 @@ pub trait Host: Send + Sync + 'static {
 const REBUILD_AFTER: u32 = 5;
 
 /// What `fetch` depends on.
-fn needs(a: &Assignment) -> (Vec<&String>, &Vec<kermanich_proto::secrets::VersionRef>, bool) {
-    (a.containers.iter().map(|c| &c.image).collect(), &a.secrets, a.certificate)
+fn needs(a: &Assignment) -> (Vec<&String>, &[VersionRef], bool, &[Login], &[TokenFile]) {
+    (a.containers.iter().map(|c| &c.image).collect(), &a.secrets, a.certificate, &a.logins, &a.tokens)
 }
 
 pub struct Worker<H> {

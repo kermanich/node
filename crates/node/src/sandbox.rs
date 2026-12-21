@@ -93,7 +93,7 @@ fn devices(a: &Assignment) -> Result<Vec<(String, char, u32, u32)>, String> {
 /// What the courier gave for this copy.
 pub struct Given {
     pub opened: Opened,
-    pub issued: Option<identity::Issued>,
+    pub papers: identity::Papers,
 }
 
 impl Sandbox {
@@ -197,9 +197,9 @@ impl Sandbox {
                 self.file(&at, bytes, 0o400, owner).map_err(io)?;
                 binds.push((at, f.path.clone(), true));
             }
-            if let Some(i) = &given.issued {
+            if !given.papers.none() {
                 let at = self.identity(&c.name);
-                i.write(&at, owner).map_err(io)?;
+                given.papers.write(&at, owner).map_err(io)?;
                 binds.push((at, identity::INSIDE.into(), true));
             }
             let env = env(a, c, &image.config.env, slot, &self.node_name, &given.opened)?;

@@ -8,7 +8,7 @@ Compared with [`spec4.md`](spec4.md). Section 10 there lists what was built diff
 | IPv6, between nodes and in copies | switched off inside copies |
 | Trying the packet size from node to node at joining | the size comes from the interface. A smaller one somewhere on the way is not noticed |
 | A saved time, so that a machine without a clock battery can open the tunnel | `systemd-timesyncd` does this on Debian and Ubuntu. Elsewhere WireGuard refuses the machine until its clock is right |
-| Tokens (`Identity.Token`) | only certificates |
+| A reserve of tokens for a day without signing | a token lives an hour, and the old file stays |
 | A program that does not read its renewed certificate | is not reported |
 | `sidecar`, processes of the host, the runtime's socket for `NodeService` | only network, folders, devices and capabilities |
 | Finding foreign rules on the host | a firewall that drops our packets shows only as "does not answer" |

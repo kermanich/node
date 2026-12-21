@@ -75,7 +75,7 @@ Before its key is known, a caller on 14610 has 5 s for TLS, 10 s for its first m
 
 ## 6. Certificates and tokens
 
-The agent makes the key on the node, asks for a certificate for each copy, and renews at two thirds of its life, spread at random. Files are replaced in place. If renewal fails the old files stay and an alert goes out. The program is never stopped for it.
+The agent makes the key on the node, asks for a certificate for each copy, and renews at two thirds of its life, spread at random. Files are replaced in place. Tokens (`identity.tokens`) lie in the same folder, one file for each audience, and are replaced one by one (`core/spec4.md`, section 19). If renewal fails the old files stay and an alert goes out. The program is never stopped for it.
 
 ## 7. Tests
 

@@ -1,14 +1,19 @@
-//! Certificates that name a copy's workload. The private key is made here and is only ever in memory:
+//! Certificates and tokens that name a copy's workload. The private key is made here and is only ever in memory:
 //! here and in the copy's folder, which is never swapped.
 //!
 //! A program sees `tls.crt`, `tls.key` and `ca.crt` in `/run/identity`. All three change in one step, as
 //! in Kubernetes `1218fe6f`, `pkg/volume/util/atomic_writer.go`: they lead through one link, and the
 //! link is replaced. Different: no file is written for each change, only for a new certificate.
+//!
+//! A token is one file beside them, for one audience, and is replaced by a new file of the same name. How long
+//! it lives is read from the token itself. As there, `pkg/kubelet/token/token_manager.go` (`requiresRefresh`):
+//! renewed early, with some chance in the time, and the old one is used while there is no new one. Different:
+//! at half of its life and not at 80 %, and no copy waits for a renewal.
 use crate::{log, node::Node, sys};
 use kermanich_model::Id;
 use kermanich_proto::{
-    node::Assignment,
-    secrets::{Certificate, Hidden, Reply, Request},
+    node::{Assignment, TokenFile},
+    secrets::{Certificate, Hidden, Reply, Request, Token},
     wire,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -25,17 +30,29 @@ pub const INSIDE: &str = "/run/identity";
 const NOW: &str = "..now";
 const FILES: [&str; 3] = ["tls.crt", "tls.key", "ca.crt"];
 
+/// Further apart, the clock here or that of the courier is wrong, and nobody could rely on a life.
+const CLOCKS: u64 = 300_000;
+
 #[derive(Clone)]
 pub struct Issued {
     pub cert: Certificate,
     key: Hidden,
 }
+/// What one copy gets.
+#[derive(Clone, Default)]
+pub struct Papers {
+    pub issued: Option<Issued>,
+    /// By file.
+    tokens: BTreeMap<String, Token>,
+}
 /// What was issued, until the copy is built. After that its folder has it.
 #[derive(Default)]
 pub struct Identity {
-    ready: Mutex<BTreeMap<Id, Issued>>,
+    ready: Mutex<BTreeMap<Id, Papers>>,
     /// Of copies whose last renewal failed: what was said, so that it is not said each time.
     failed: Mutex<BTreeMap<Id, String>>,
+    /// The same for tokens, with the time of the next attempt.
+    tokens: Mutex<BTreeMap<(Id, String), (String, u64)>>,
 }
 
 fn now() -> u64 {
@@ -66,6 +83,15 @@ fn check(c: &Certificate, key: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// On a machine without a core there is no courier beside it (found by e2e/protect/closed.sh).
+async fn courier(n: &Node, q: &Request) -> Result<Reply, String> {
+    let at = n.s.courier();
+    match tokio::time::timeout(Duration::from_secs(20), wire::call(&at, q)).await {
+        Ok(r) => r.map_err(|f| f.text),
+        Err(_) => Err("the courier did not answer within 20 s".into()),
+    }
+}
+
 impl Issued {
     async fn ask(n: &Node, copy: &Id) -> Result<Issued, String> {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
@@ -74,14 +100,8 @@ impl Issued {
         p.distinguished_name = rcgen::DistinguishedName::new();
         let csr = p.serialize_request(&key).map_err(|e| e.to_string())?.der().to_vec();
         let q = Request::Certificate { copy: copy.clone(), node: n.s.node.clone(), csr };
-        // On a machine without a core there is none beside it (found by e2e/protect/closed.sh).
-        let courier = n.s.courier();
-        let ask = wire::call(&courier, &q);
-        let cert = match tokio::time::timeout(Duration::from_secs(20), ask).await {
-            Ok(Ok(Reply::Certificate(c))) => c,
-            Ok(Ok(_)) => return Err("the courier gave another kind of answer".into()),
-            Ok(Err(f)) => return Err(f.text),
-            Err(_) => return Err("the courier did not answer within 20 s".into()),
+        let Reply::Certificate(cert) = courier(n, &q).await? else {
+            return Err("the courier gave another kind of answer".into());
         };
         let key = Hidden::new(key.serialize_pem().into_bytes());
         check(&cert, key.reveal())?;
@@ -120,6 +140,51 @@ impl Issued {
         Ok(())
     }
 }
+/// When a token begins and ends, by its own words. In milliseconds.
+fn token_life(jwt: &[u8]) -> Option<(u64, u64)> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let claims = jwt.split(|b| *b == b'.').nth(1)?;
+    let claims: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
+    let at = |k: &str| claims[k].as_u64()?.checked_mul(1000);
+    at("iat").zip(at("exp")).filter(|(from, until)| from < until)
+}
+async fn ask_token(n: &Node, copy: &Id, audience: &str) -> Result<Token, String> {
+    let q = Request::Token { copy: copy.clone(), node: n.s.node.clone(), audience: audience.into() };
+    let Reply::Token(t) = courier(n, &q).await? else {
+        return Err("the courier gave another kind of answer".into());
+    };
+    let (from, until) = token_life(t.jwt.reveal()).ok_or("the courier sent a token that cannot be read")?;
+    if from.abs_diff(now()) > CLOCKS || until <= now() {
+        return Err("the clock of this machine and that of the courier are more than 5 minutes apart".into());
+    }
+    Ok(t)
+}
+/// Replaces the file in one step. A program that is just reading the old one keeps it.
+fn write_token(dir: &Path, file: &str, t: &Token, owner: (u32, u32)) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+    let new = dir.join(format!("..new-{file}"));
+    let _ = fs::remove_file(&new);
+    fs::write(&new, t.jwt.reveal())?;
+    fs::set_permissions(&new, fs::Permissions::from_mode(0o400))?;
+    sys::chown(&new, owner.0, owner.1)?;
+    fs::rename(new, dir.join(file))
+}
+impl Papers {
+    pub fn complete(&self, a: &Assignment) -> bool {
+        (!a.certificate || self.issued.is_some())
+            && a.tokens.iter().all(|t| self.tokens.contains_key(&t.file))
+    }
+    pub fn none(&self) -> bool {
+        self.issued.is_none() && self.tokens.is_empty()
+    }
+    pub fn write(&self, dir: &Path, owner: (u32, u32)) -> io::Result<()> {
+        if let Some(i) = &self.issued {
+            i.write(dir, owner)?;
+        }
+        self.tokens.iter().try_for_each(|(file, t)| write_token(dir, file, t, owner))
+    }
+}
 fn life(dir: &Path) -> Option<(u64, u64)> {
     let t = fs::read_to_string(dir.join(NOW).join("life")).ok()?;
     let (a, b) = t.split_once(' ')?;
@@ -128,17 +193,71 @@ fn life(dir: &Path) -> Option<(u64, u64)> {
 
 impl Identity {
     /// Before a copy is built.
-    pub async fn fetch(&self, n: &Node, copy: &Id) -> Result<(), String> {
-        let fresh = |i: &Issued| now() < renew_at(copy, i.cert.from, i.cert.until);
-        if self.ready.lock().unwrap().get(copy).is_some_and(fresh) {
-            return Ok(());
-        }
-        let i = Issued::ask(n, copy).await?;
-        self.ready.lock().unwrap().insert(copy.clone(), i);
-        Ok(())
+    pub async fn fetch(&self, n: &Node, a: &Assignment) -> Result<(), (&'static str, String)> {
+        let copy = &a.copy;
+        let fresh = |from, until| now() < renew_at(copy, from, until);
+        // What is there after a failure is not asked for again.
+        let mut p = self.ready.lock().unwrap().get(copy).cloned().unwrap_or_default();
+        p.issued = p.issued.filter(|i| fresh(i.cert.from, i.cert.until));
+        p.tokens.retain(|_, t| fresh(t.from, t.until));
+        let mut all = async || {
+            if a.certificate && p.issued.is_none() {
+                p.issued = Some(Issued::ask(n, copy).await.map_err(|e| ("CertificateUnavailable", e))?);
+            }
+            for t in &a.tokens {
+                if !p.tokens.contains_key(&t.file) {
+                    let new = ask_token(n, copy, &t.audience).await.map_err(|e| ("TokenUnavailable", e))?;
+                    p.tokens.insert(t.file.clone(), new);
+                }
+            }
+            Ok(())
+        };
+        let done = all().await;
+        self.ready.lock().unwrap().insert(copy.clone(), p);
+        done
     }
-    pub fn take(&self, copy: &Id) -> Option<Issued> {
-        self.ready.lock().unwrap().remove(copy)
+    pub fn take(&self, copy: &Id) -> Papers {
+        self.ready.lock().unwrap().remove(copy).unwrap_or_default()
+    }
+    async fn renew_token(&self, n: &Node, a: &Assignment, t: &TokenFile) {
+        let folders = a.containers.iter().map(|c| n.sandbox(&a.copy).identity(&c.name));
+        let there: Vec<_> = folders.filter(|d| d.join(&t.file).exists()).collect();
+        let lives: Vec<_> =
+            there.iter().map(|d| fs::read(d.join(&t.file)).ok().and_then(|b| token_life(&b))).collect();
+        let late =
+            lives.iter().any(|l| l.is_none_or(|(from, until)| now() >= renew_at(&a.copy, from, until)));
+        let key = (a.copy.clone(), t.file.clone());
+        let wait = self.tokens.lock().unwrap().get(&key).map_or(0, |f| f.1);
+        // A clock that went back does not hold it up for longer than a minute.
+        if there.is_empty() || !late || (now() < wait && wait - now() <= AGAIN) {
+            return;
+        }
+        let write = |new: Token| {
+            for d in &there {
+                let m = fs::metadata(d.join(&t.file)).map_err(|e| e.to_string())?;
+                write_token(d, &t.file, &new, (m.uid(), m.gid())).map_err(|e| e.to_string())?;
+            }
+            Ok::<_, String>(())
+        };
+        match ask_token(n, &a.copy, &t.audience).await.and_then(write) {
+            Ok(()) => {
+                if self.tokens.lock().unwrap().remove(&key).is_some() {
+                    log!("copy {}: the token {} is renewed again", a.copy, t.file);
+                }
+            }
+            Err(e) => {
+                let left =
+                    lives.iter().flatten().map(|l| l.1).min().unwrap_or(0).saturating_sub(now()) / 60_000;
+                let old = self.tokens.lock().unwrap().insert(key, (e.clone(), now() + AGAIN));
+                if old.is_none_or(|o| o.0 != e) {
+                    log!(
+                        "ALERT copy {}: no new token {} ({e}). The old one works for {left} more minutes",
+                        a.copy,
+                        t.file
+                    );
+                }
+            }
+        }
     }
     /// Nothing is ever stopped because of a certificate. The old one stays until there is a new one.
     async fn renew(&self, n: &Node, a: &Assignment) {
@@ -176,12 +295,22 @@ impl Identity {
         }
     }
 }
+/// Between two attempts for one token. One lives 30 minutes longer when the first one fails.
+const AGAIN: u64 = 60_000;
+
 pub async fn keep_renewing(n: Arc<Node>) {
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        for a in n.assignments().iter().filter(|a| a.certificate) {
-            n.identity.renew(&n, a).await;
+        let all = n.assignments();
+        for a in &all {
+            if a.certificate {
+                n.identity.renew(&n, a).await;
+            }
+            for t in &a.tokens {
+                n.identity.renew_token(&n, a, t).await;
+            }
         }
+        n.identity.tokens.lock().unwrap().retain(|(copy, _), _| all.iter().any(|a| a.copy == *copy));
     }
 }
 
@@ -213,6 +342,34 @@ mod tests {
         let at: std::collections::BTreeSet<u64> =
             (0..50).map(|n| renew_at(&Id::from_parts(1, n), 1000, 11_000)).collect();
         assert!(at.len() > 20 && *at.first().unwrap() >= 5_000 && *at.last().unwrap() <= 6_000, "{at:?}");
+    }
+    #[test]
+    fn a_token_says_how_long_it_lives() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let jwt = |claims: &str| format!("e30.{}.c2ln", URL_SAFE_NO_PAD.encode(claims)).into_bytes();
+        assert_eq!(token_life(&jwt(r#"{"iat":100,"exp":3700}"#)), Some((100_000, 3_700_000)));
+        for bad in [r#"{"iat":100}"#, r#"{"iat":100,"exp":100}"#, r#"{"iat":"1","exp":9}"#, "", "[]"] {
+            assert_eq!(token_life(&jwt(bad)), None, "{bad}");
+        }
+        assert_eq!((token_life(b""), token_life(b"a.b.c")), (None, None));
+    }
+    #[test]
+    fn a_token_is_replaced_in_one_step() {
+        let dir = std::env::temp_dir().join(format!("kerm-token-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let me = (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
+        let token = |b: u8| Token { jwt: Hidden::new(vec![b; 900]), from: 0, until: 1 };
+        write_token(&dir, "aws", &token(1), me).unwrap();
+        let mut open = fs::File::open(dir.join("aws")).unwrap();
+        // What an interrupted change left behind is in nobody's way.
+        fs::write(dir.join("..new-aws"), "x").unwrap();
+        write_token(&dir, "aws", &token(2), me).unwrap();
+        let mut old = vec![];
+        io::Read::read_to_end(&mut open, &mut old).unwrap();
+        assert_eq!((old, fs::read(dir.join("aws")).unwrap()), (vec![1; 900], vec![2; 900]));
+        assert_eq!(fs::metadata(dir.join("aws")).unwrap().mode() & 0o777, 0o400);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
     /// Reads without pause while the set changes: certificate and key always belong together.
     #[test]

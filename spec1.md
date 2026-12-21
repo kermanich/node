@@ -46,7 +46,7 @@ images/                     content by digest
 - Layers are unpacked once and shared, read-only, through `overlayfs`. ID-mapped mounts give each copy its own user range without copying files. `node.md` wants one EROFS file per image instead. That is a later improvement behind the same interface, and not needed to run.
 - Unpacking treats the archive as hostile: no path leaves the target folder, no device files, size and file count limits, and it runs in a process of its own without network.
 - Clean-up starts at 80% disk use and ends at 70%. **Images of copies on this node, running or not, are never removed.**
-- Credentials for a registry come as a secret envelope.
+- A login for a private registry is a `Secret` and comes in the envelope of the copy, see [`spec7.md`](spec7.md).
 
 ## 5. Starting a copy
 

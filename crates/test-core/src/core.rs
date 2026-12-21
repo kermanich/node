@@ -8,7 +8,7 @@ use kermanich_proto::{
     Fault,
     network::{List, NetworkState},
     node::*,
-    secrets::{Certificate as Issued, Hidden, Opened, Reply, Request, Sealed, VersionRef},
+    secrets::{Certificate as Issued, Hidden, Opened, Reply, Request, Sealed, Token, VersionRef},
     wire::{self, Link},
 };
 use std::{
@@ -91,6 +91,17 @@ fn certificate(workload: &Id, csr: Vec<u8>, life: std::time::Duration) -> Issued
     let cert = q.signed_by(&Issuer::new(p, key)).unwrap();
     let from = kermanich_hold::logs::now_ms();
     Issued { chain: cert.pem(), ca: ca.pem(), from, until: from + life.as_millis() as u64 }
+}
+
+/// Only its form is right: nobody here checks a signature.
+fn token(workload: &Id, audience: &str, life: std::time::Duration) -> Token {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let from = kermanich_hold::logs::now_ms() / 1000;
+    let until = from + life.as_secs();
+    let name = format!("spiffe://laptop.internal/w/{workload}");
+    let claims = serde_json::json!({"sub": name, "aud": audience, "iat": from, "exp": until});
+    let jwt = format!("e30.{}.c2ln", URL_SAFE_NO_PAD.encode(claims.to_string()));
+    Token { jwt: Hidden::new(jwt.into_bytes()), from: from * 1000, until: until * 1000 }
 }
 
 impl Core {
@@ -245,6 +256,14 @@ impl Core {
                 };
                 let o = Opened { values: a.secrets.iter().map(hide).collect() };
                 Ok(Reply::Envelope(seal(key, &(INSTALLATION.into(), copy.clone(), node), &o)))
+            }
+            Request::Token { copy, audience, .. } => {
+                let a = w.copies.get(&copy).ok_or_else(|| Fault::new("Unknown", "no such copy"))?;
+                if !a.tokens.iter().any(|t| t.audience == audience) {
+                    return Err(Fault::new("NotAllowed", "no such audience"));
+                }
+                let life = w.certificates.ok_or_else(|| Fault::new("Sealed", "the courier is sealed"))?;
+                Ok(Reply::Token(token(&a.workload_id, &audience, life)))
             }
             Request::Certificate { copy, csr, .. } => {
                 let a = w.copies.get(&copy).ok_or_else(|| Fault::new("Unknown", "no such copy"))?;

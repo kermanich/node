@@ -11,6 +11,7 @@ kermanich-model.workspace = true
 kermanich-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+base64.workspace = true
 tokio.workspace = true
 hpke = { version = "0.15", default-features = false, features = ["alloc", "chacha", "getrandom", "hkdfsha2", "x25519"] }
 tar = { version = "0.4", default-features = false }

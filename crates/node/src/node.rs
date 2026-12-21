@@ -515,11 +515,30 @@ impl Node {
         }
         let extra = if edge::is_proxy(&a.copy) { self.edge.folders() } else { vec![] };
         bx.packet_size = self.traffic.lock().unwrap().network().packet_size;
-        let issued = self.identity.take(&a.copy);
-        if a.certificate && issued.is_none() {
-            return Err(("CertificateUnavailable", "it has to be asked for again".into()));
+        let papers = self.identity.take(&a.copy);
+        if !papers.complete(a) {
+            return Err((
+                "CertificateUnavailable",
+                "its certificate or token has to be asked for again".into(),
+            ));
         }
-        bx.build(a, slot, &list, &Given { opened, issued }, &mounts, &extra)
+        bx.build(a, slot, &list, &Given { opened, papers }, &mounts, &extra)
+    }
+    /// The login as it is now. It is asked for each time and never written to the disk of this machine.
+    async fn login(&self, copy: &Id, l: &Login) -> Result<images::Login, String> {
+        let o = self.secrets.open(copy, &self.secrets.fetch(copy).await?)?;
+        let mine = o.values.into_iter().filter(|v| v.0.secret == l.secret).max_by_key(|v| v.0.version);
+        let mut keys = mine.ok_or("the envelope has no login for the registry")?.1;
+        let mut take = |k: &str| {
+            let i = keys.iter().position(|x| x.0 == k);
+            i.map(|i| keys.swap_remove(i).1).ok_or_else(|| format!("the login for {} has no {k}", l.registry))
+        };
+        let (password, username) = (take("password")?, take("username")?);
+        let username = String::from_utf8(username.reveal().to_vec())
+            .ok()
+            .filter(|u| !u.contains(':'))
+            .ok_or_else(|| format!("the login for {} has a username that cannot be used", l.registry))?;
+        Ok(images::Login { secret: l.secret.clone(), username, password, login_at: l.login_at.clone() })
     }
     /// Opens the envelope on disk and checks that it has every version that is asked for.
     fn envelope(&self, a: &Assignment) -> Result<Opened, String> {
@@ -636,10 +655,19 @@ impl Host for Node {
     }
     async fn fetch(&self, a: &Assignment) -> Result<(), Trouble> {
         for c in &a.containers {
-            self.images.get(&c.image).await?;
+            let l = images::login_for(&a.logins, &c.image);
+            // Most copies start again where they were, and that must not need the courier or the registry.
+            if self.images.here(&c.image, l.map(|l| &l.secret)).is_some() {
+                continue;
+            }
+            let l = match l {
+                Some(l) => Some(self.login(&a.copy, l).await.map_err(|e| ("SecretsUnavailable", e))?),
+                None => None,
+            };
+            self.images.get(&c.image, l.as_ref()).await?;
         }
-        if a.certificate {
-            self.identity.fetch(self, &a.copy).await.map_err(|e| ("CertificateUnavailable", e))?;
+        if a.certificate || !a.tokens.is_empty() {
+            self.identity.fetch(self, a).await?;
         }
         if a.secrets.is_empty() || self.envelope(a).is_ok() {
             return Ok(());

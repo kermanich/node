@@ -172,3 +172,85 @@ pub async fn certificates(c: &Arc<Core>) {
         c.gone(&a.copy).await;
     }
 }
+
+/// Tokens for two audiences, each in a file that changes in its own time while the program runs.
+pub async fn tokens(c: &Arc<Core>) {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let set = |life: Option<u64>| {
+        c.wanted.lock().unwrap().certificates = life.map(Duration::from_secs);
+    };
+    let file = |audience: &str, file: &str| TokenFile { audience: audience.into(), file: file.into() };
+    let mut a = web("tokens", "x");
+    a.tokens = vec![file("sts.amazonaws.com", "aws"), file("https://vault.example.com", "vault.jwt")];
+    a.needs = strings(&["tokens"]);
+    // A name that leads elsewhere is refused before anything starts.
+    let mut bad = web("tokens-bad", "x");
+    bad.tokens = vec![file("a", "../../x")];
+    bad.needs = strings(&["tokens"]);
+    c.assign(&bad);
+    let said =
+        |s: &crate::core::Seen| s.copies.get(&bad.copy).filter(|s| s.text.contains("not a name")).cloned();
+    c.until("refused", 20, said).await;
+    c.stop(&bad.copy);
+    c.gone(&bad.copy).await;
+    // Without a token it does not start, and says why.
+    set(None);
+    c.assign(&a);
+    let waits = |s: &crate::core::Seen| s.copies.get(&a.copy).filter(|s| s.text.contains("sealed")).cloned();
+    c.until("waits for the courier", 20, waits).await;
+    set(Some(30));
+    c.ready(&a.copy).await;
+    let read = async |f: &str| {
+        let (t, code) = c.exec(&a.copy, &["cat", &format!("/run/identity/{f}")], None, false).await;
+        assert_eq!(code, Some(0), "{f}: {t}");
+        let claims = URL_SAFE_NO_PAD.decode(t.trim().split('.').nth(1).unwrap()).unwrap();
+        let claims: serde_json::Value = serde_json::from_slice(&claims).unwrap();
+        assert_eq!(claims["sub"], format!("spiffe://laptop.internal/w/{}", a.workload_id));
+        (claims["aud"].as_str().unwrap().to_owned(), claims["iat"].as_u64().unwrap())
+    };
+    let first = read("aws").await;
+    assert_eq!(
+        (first.0.as_str(), read("vault.jwt").await.0.as_str()),
+        ("sts.amazonaws.com", "https://vault.example.com")
+    );
+    let (t, code) = c.exec(&a.copy, &["ls", "/run/identity"], None, false).await;
+    assert_eq!((t.split_whitespace().collect::<Vec<_>>(), code), (vec!["aws", "vault.jwt"], Some(0)));
+    let (t, code) = c.exec(&a.copy, &["sh", "-c", "echo x > /run/identity/aws"], None, false).await;
+    assert_ne!(code, Some(0), "{t}");
+    let started = |s: &crate::core::Seen| s.copies.get(&a.copy).map(|c| c.restarts);
+    let before = c.until("state", 5, started).await;
+    // Renewed at half of its life, also after the agent was away.
+    let hellos = c.seen.lock().unwrap().hellos;
+    sh("systemctl restart kermanich-node");
+    c.until("the agent is back", 20, |s| (s.hellos > hellos).then_some(())).await;
+    let changed = async |file: &str, old: u64, seconds: u64| {
+        let begin = Instant::now();
+        while begin.elapsed() < Duration::from_secs(seconds) {
+            let now = read(file).await.1;
+            if now != old {
+                return Some(now);
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        None
+    };
+    let second = changed("aws", first.1, 25).await.expect("a new one");
+    changed("vault.jwt", first.1, 10).await.expect("the other one as well");
+    println!("renewed {} s after the first of 30 s", second - first.1);
+    // No new one: the old one stays, nothing stops, and somebody hears of it once.
+    set(None);
+    let kept = read("aws").await.1;
+    assert!(changed("aws", kept, 35).await.is_none(), "the old one stays, even when it has ended");
+    assert!(c.ready(&a.copy).await.ready);
+    let log = sh("journalctl -u kermanich-node -n 60 -o cat");
+    assert_eq!(
+        log.matches(&format!("ALERT copy {}: no new token aws", a.copy)).count(),
+        1,
+        "said once: {log}"
+    );
+    set(Some(3600));
+    changed("aws", kept, 75).await.expect("after the courier is back");
+    assert_eq!(c.until("state", 5, started).await, before, "the program was never stopped");
+    c.stop(&a.copy);
+    c.gone(&a.copy).await;
+}

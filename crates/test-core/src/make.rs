@@ -60,6 +60,8 @@ pub fn assignment(name: &str, containers: Vec<Container>) -> Assignment {
         lasting_address: None,
         host: None,
         certificate: false,
+        tokens: vec![],
+        logins: vec![],
     }
 }
 pub fn http_check(path: &str) -> Check {

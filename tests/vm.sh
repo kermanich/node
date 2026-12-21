@@ -29,7 +29,7 @@ if [ $# -gt 0 ]; then
     for s in "$@"; do run "$s"; done
     exit $failed
 fi
-for s in basic order failures jobs volumes secrets edge weights edge-numbers proxy-dies weight-changes host certificates sessions containment hostile holders damaged rolling full-scratch full-disk network-heals connections crowd thirty; do
+for s in basic order failures jobs volumes secrets edge weights edge-numbers proxy-dies weight-changes host certificates tokens sessions containment hostile holders damaged rolling full-scratch full-disk network-heals connections crowd thirty; do
     run $s
 done
 run before-reboot

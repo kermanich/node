@@ -52,6 +52,7 @@ async fn main() {
     match name.as_str() {
         "host" => host::host(&c).await,
         "certificates" => host::certificates(&c).await,
+        "tokens" => host::tokens(&c).await,
         "basic" => simple::basic(&c).await,
         "order" => simple::order(&c).await,
         "failures" => simple::failures(&c).await,

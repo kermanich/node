@@ -480,7 +480,7 @@ impl EdgeProxy {
         }
         let (n, image) = (n.clone(), self.assignment.containers[0].image.clone());
         *coming = Some(tokio::spawn(async move {
-            if let Err((_, why)) = n.images.get(&image).await {
+            if let Err((_, why)) = n.images.get(&image, None).await {
                 log!("proxy: the old one goes on, because the new one cannot be fetched: {why}");
                 sleep(Duration::from_secs(30)).await;
             }
@@ -878,6 +878,8 @@ fn assignment(image: &str) -> Assignment {
         lasting_address: None,
         host: None,
         certificate: false,
+        tokens: vec![],
+        logins: vec![],
     };
     let all = Sha256::digest(kermanich_proto::wire::encode(&a).expect("an assignment can be written"));
     a.copy = Id::from_parts(0, u128::from_be_bytes(all[..16].try_into().expect("16 bytes")) >> 48);
