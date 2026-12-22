@@ -8,7 +8,10 @@ use kermanich_proto::{
     tls::{Dialer, Purpose},
     wire::Link,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::UnixStream,
@@ -39,13 +42,8 @@ enum End {
 
 pub async fn keep_connected(n: Arc<Node>) {
     let (mut said, mut leader) = (String::new(), None::<CoreAt>);
-    let dialer = loop {
-        match Dialer::new(&n.cores.key) {
-            Ok(d) => break d,
-            Err(e) => log!("the node's key: {e}"),
-        }
-        tokio::time::sleep(Duration::from_secs(60)).await;
-    };
+    let dialer =
+        n.cores.key.clone().and_then(|k| Dialer::new(&k).map_err(|e| format!("the node's key: {e}")));
     loop {
         let mut why = Vec::new();
         // The one that leads, then a core on this machine, then every other one.
@@ -64,6 +62,13 @@ pub async fn keep_connected(n: Arc<Node>) {
             if leader.is_some() {
                 break;
             }
+            let dialer = match &dialer {
+                Ok(d) => d,
+                Err(e) => {
+                    why.push(e.clone());
+                    break;
+                }
+            };
             match dialer.dial(&c.address.to_string(), &[c.key], Purpose::Node).await {
                 Ok(s) => {
                     joining::give_up_in_time(s.get_ref().0);
@@ -109,7 +114,7 @@ async fn talk<S: AsyncRead + AsyncWrite + Send + 'static>(n: &Arc<Node>, s: S) -
     let mut link: Link<FromNode, ToNode> = Link::new(s);
     let closed = |_| "closed".to_owned();
     let me = n.clone();
-    let hello = sys::blocking(move || joining::hello(&me.s, &me.cores.key)).await;
+    let hello = sys::blocking(move || joining::hello(&me.s, me.cores.key.as_ref().ok())).await;
     link.out.send(FromNode::Hello(hello)).await.map_err(closed)?;
     link.out.send(FromNode::Holding(n.holding())).await.map_err(closed)?;
     // Nobody hears anything else, and gives no order, before he has proven to lead.
@@ -119,9 +124,10 @@ async fn talk<S: AsyncRead + AsyncWrite + Send + 'static>(n: &Arc<Node>, s: S) -
             Some(ToNode::NotLeader { leader }) => return Ok(End::Elsewhere(leader)),
             Some(ToNode::Refused { why }) => return Err(format!("the core refused this node: {why}")),
             Some(ToNode::Cores(l)) => n.cores.set(l),
-            Some(ToNode::Welcome { protocol, installation, now, term, history, .. }) => {
+            Some(ToNode::Welcome { protocol, installation, now, term, history, format, .. }) => {
                 welcome(n, protocol, &installation, now)?;
                 n.cores.listen_to(term, &history)?;
+                n.may_seal.store(format >= 2, Ordering::Relaxed);
                 break;
             }
             Some(_) => return Err("the core gives orders before it says who it is".into()),
@@ -179,7 +185,8 @@ async fn order(n: &Arc<Node>, m: ToNode, rules: &Queue, proxy: &Queue) -> Result
         ToNode::Edge(e) => drop(proxy.send(Lane::Edge(e))),
         ToNode::Session { session, order } => sessions::order(n, session, order),
         ToNode::Refused { why } => return Err(format!("the core refused this node: {why}")),
-        ToNode::Keep { .. } | ToNode::AllSent { .. } => {}
+        ToNode::Keep { copy } => n.keep_running(&copy),
+        ToNode::AllSent { .. } => {}
         ToNode::NotLeader { .. } => {}
         ToNode::Cores(l) => n.cores.set(l),
         ToNode::Joining(_) => return Err("this machine has joined already".into()),

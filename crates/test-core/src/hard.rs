@@ -10,10 +10,16 @@ use tokio::time::sleep;
 const VIP: Ipv4Addr = Ipv4Addr::new(100, 112, 0, 10);
 const DATA: &str = "/var/lib/kermanich-node";
 
+/// A 32-bit program for x86: `socketcall(SYS_SOCKET, [AF_ALG, SOCK_SEQPACKET, 0])`. It ends with 0 if it got the
+/// socket, else with the error. Assembled from ten lines, without its section table.
+const SOCKETCALL: &str = "7f454c46010101000000000000000000020003000100000054800408340000000000000000000000340020000100000000000000010000005400000054800408548004083900000039000000070000000100000083ec0cc7042426000000c744240405000000c744240800000000b866000000bb0100000089e1cd8031db85c0790489c3f7dbb801000000cd80";
+
 pub async fn containment(c: &Arc<Core>) {
     let mut a = web("prison", "x");
     a.containers[0].scratch =
         vec![Scratch { path: "/tmp".into(), name: "t".into(), bytes: 1 << 20, memory: true }];
+    // 64 processes at once need more on amd64 than what `web` has.
+    a.containers[0].memory_bytes = 96 << 20;
     let neighbour = web("neighbour", "x");
     c.assign(&a);
     c.assign(&neighbour);
@@ -74,6 +80,17 @@ pub async fn containment(c: &Arc<Core>) {
     for line in must_fail {
         let (out, code) = run(line).await;
         assert!(code.is_some_and(|n| n != 0), "`{line}` worked: {out} {code:?}");
+    }
+    // The old entrance for 32-bit programs has calls of its own, such as `socketcall`, which hides the address
+    // family behind a pointer. So the filter cannot look at it, and no 32-bit program may run at all.
+    if cfg!(target_arch = "x86_64") {
+        let escaped: String = SOCKETCALL.as_bytes().chunks(2).fold(String::new(), |s, b| {
+            s + "\\x" + std::str::from_utf8(b).unwrap()
+        });
+        let line = format!("printf '{escaped}' > /tmp/old; chmod +x /tmp/old; /tmp/old");
+        let (out, code) = run(&line).await;
+        println!("a 32-bit program that asks for the crypto code of the kernel: {code:?} {out}");
+        assert!(code.is_some_and(|n| n > 128), "a 32-bit program ran: {out} {code:?}");
     }
     // Files whose owner has more rights do not give them.
     let (out, _) = run("cp /bin/busybox /tmp/b && chmod 4755 /tmp/b && /tmp/b id -u").await;

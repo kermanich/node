@@ -6,7 +6,7 @@ use kermanich_proto::network::{NetworkState, Peer, is_tunnel_key};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    fs, io,
+    fs,
     io::Write as _,
     net::Ipv4Addr,
     path::{Path, PathBuf},
@@ -20,16 +20,11 @@ pub const LINK: &str = "kermw";
 /// The key stays the same over reboots, so that a node can return while the core is away. One that
 /// cannot be read is never replaced: the others would not know the new one.
 fn private_key(data: &Path) -> Result<String, String> {
-    let file = data.join("tunnel.key");
-    match fs::read_to_string(&file) {
-        Ok(k) => Ok(k.trim().to_owned()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let k = sys::run("wg", &["genkey"])?.trim().to_owned();
-            write_file(&file, k.as_bytes(), 0o600).map_err(|e| format!("{}: {e}", file.display()))?;
-            Ok(k)
-        }
-        Err(e) => Err(format!("{}: {e}", file.display())),
-    }
+    let make = || sys::run("wg", &["genkey"]).map(|k| k.trim().as_bytes().to_vec());
+    let k = crate::vault::key(&data.join(crate::vault::TUNNEL), make)
+        .map_err(|e| format!("the tunnel's key: {e}"))?;
+    let k = std::str::from_utf8(k.reveal()).map_err(|_| "the tunnel's key is damaged".to_owned())?;
+    Ok(k.trim().to_owned())
 }
 pub fn public_key(data: &Path) -> Result<String, String> {
     let key = private_key(data)?;

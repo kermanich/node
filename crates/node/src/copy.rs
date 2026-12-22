@@ -51,6 +51,8 @@ pub type Trouble = (&'static str, String);
 pub enum Msg {
     Assign(Arc<Assignment>),
     Stop,
+    /// The core still wants this copy here.
+    Keep,
     /// Something changed that the copy may be waiting for.
     Wake,
 }
@@ -95,6 +97,9 @@ pub trait Host: Send + Sync + 'static {
 }
 
 const REBUILD_AFTER: u32 = 5;
+/// How long a copy that may run elsewhere by now waits for a word of the core after a restart of the machine.
+/// Long enough for members that start at the same time, for example after a power cut of the whole site.
+const ASK: Duration = Duration::from_secs(120);
 
 /// What `fetch` depends on.
 fn needs(a: &Assignment) -> (Vec<&String>, &[VersionRef], bool, &[Login], &[TokenFile]) {
@@ -109,6 +114,9 @@ pub struct Worker<H> {
     said: CopyState,
     /// Restarts counted by holders that have gone.
     earlier: u32,
+    /// It was here before this agent. While the machine was off, somebody may have proven that, and
+    /// another machine may have its number or its work.
+    found: bool,
 }
 enum Next {
     Stop(Option<Held>),
@@ -135,7 +143,42 @@ impl<H: Host> Worker<H> {
             last_output: String::new(),
             at: 0,
         };
-        Worker { h, a, earlier: k.restarts, k, inbox, said }
+        Worker { h, a, earlier: k.restarts, k, inbox, said, found: false }
+    }
+    pub fn found(self) -> Worker<H> {
+        Worker { found: true, ..self }
+    }
+    /// Numbered copies, and jobs that have not begun: two of them at once may do harm. True when it has to stop.
+    /// Without an answer it starts, because what a machine was told to run it runs also without the core.
+    async fn ask(&mut self) -> bool {
+        let alone =
+            self.a.name.is_some() || self.a.restart != Restart::Always && self.k.step == Step::Prepare;
+        if !alone {
+            return false;
+        }
+        self.say(
+            Phase::Waiting,
+            "AsksCore",
+            "the machine started again, and this copy may be elsewhere by now",
+        );
+        let (until, revision) = (Instant::now() + ASK, self.a.revision);
+        loop {
+            tokio::select! {
+                () = sleep_until(until) => return false,
+                m = self.inbox.recv() => {
+                    let (keep, closed) = (matches!(m, Some(Msg::Keep)), m.is_none());
+                    if self.told_to_stop(m) {
+                        return true;
+                    }
+                    if keep || self.a.revision > revision {
+                        return false;
+                    }
+                    if closed {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        }
     }
     fn say(&mut self, phase: Phase, reason: &str, text: &str) {
         let mut s = self.said.clone();
@@ -183,6 +226,9 @@ impl<H: Host> Worker<H> {
             self.say(Phase::Running, "", "");
         } else if self.k.step < Step::Finished {
             self.say(Phase::Waiting, "", "");
+        }
+        if self.found && held.is_none() && self.k.step < Step::Finished && self.ask().await {
+            self.step(Step::Stopping).await;
         }
         loop {
             if self.k.step >= Step::Stopping {

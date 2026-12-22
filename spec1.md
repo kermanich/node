@@ -54,6 +54,7 @@ images/                     content by digest
 
 - **Low-level start:** the program `crun` (1.21, Debian package), behind our trait `Runtime` in `crates/hold/src/runtime.rs`. No other file knows it, so it can be replaced. The crate `libcontainer` 0.8.0 from youki was planned and did not work out: it links `pathrs` (MPL-2.0 or LGPL-3.0), and with a user namespace it always takes the systemd control group manager, while ours are plain folders. `crun` is GPL-2.0 and only run as a program, never linked.
 - **Always on:** user namespace, read-only root, no capabilities, `no_new_privs`, seccomp filter, masked `/proc` and `/sys`, process limit, control group v2. The `relax` entries of `pod.md` are the only way out. `root-user` and `writable-root` are supported in build 1, the others are refused.
+- **No 32-bit programs on amd64** (since 2026-12-22). moby's profile, from which our filter comes, lets them run, and their `socketcall` hides the address family behind a pointer. A container could open the sockets of the kernel's crypto code that the filter refuses. An image with 32-bit programs does not start here.
 - `memory` becomes `memory.max` with `memory.oom.group = 1`. `cpu` becomes `cpu.weight`, and `cpu.max` only with `cpuMax`.
 - The agent and system services have their own control group with guaranteed memory, so that programs cannot starve them.
 - **Restart:** by the holder after 1, 2, 4 … 60 s, reset after 10 quiet minutes. After five crashes the copy is rebuilt with empty scratch, and the core is told.
@@ -102,7 +103,7 @@ A configuration that Envoy rejects keeps the previous one and is reported on the
 |---|---|
 | Agent killed | programs, addresses and names that are cached keep working. Checks pause |
 | A holder dies | its copy is stopped completely and started again |
-| Core gone, for any time | everything continues, also after a reboot. New assignments wait |
+| Core gone, for any time | everything continues, also after a reboot. New assignments wait. After a reboot, numbered copies and jobs that had not begun wait up to two minutes for the core, because others may have their place ([`spec8-metal.md`](https://github.com/kermanich/core/blob/main/spec8-metal.md)) |
 | Reconnect after a long time | the node sends `Holding`. Copies the core does not know keep running until it answers |
 | Disk full | images first, then `low` copies, then copies above their own `disk` |
 | Clock wrong | reported. Nothing local depends on the time of day |

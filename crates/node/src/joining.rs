@@ -1,5 +1,5 @@
 //! How this machine became a node, the key that it proves, and which core it listens to.
-use crate::{log, net, node::Node, settings::Settings, sys, tunnel};
+use crate::{log, net, node::Node, settings::Settings, sys, tunnel, vault};
 use kermanich_hold::plan::{read_json, write_json};
 use kermanich_proto::{
     join::*,
@@ -30,7 +30,8 @@ pub struct Cores {
     file: std::path::PathBuf,
     list: Mutex<Vec<CoreAt>>,
     leader: Mutex<Leader>,
-    pub key: SecretKey,
+    /// Who we are, or why nobody can tell: then no other machine listens to us, and the rest goes on.
+    pub key: Result<SecretKey, String>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Leader {
@@ -54,7 +55,7 @@ impl Cores {
             list: Mutex::new(list),
             // Unreadable counts as never seen: a node that takes orders from nobody helps nobody.
             leader: Mutex::new(read_json(&data.join("leader")).ok().flatten().unwrap_or_default()),
-            key: SecretKey::load_or_create(&data.join("tls.key"))?,
+            key: identity_key(data),
         })
     }
     pub fn all(&self) -> Vec<CoreAt> {
@@ -94,7 +95,9 @@ pub async fn lead_to_courier(n: Arc<Node>) -> io::Result<()> {
     let _ = fs::remove_file(&at);
     let l = UnixListener::bind(&at)?;
     fs::set_permissions(&at, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    let dialer = Dialer::new(&n.cores.key)?;
+    // `wait_for_keys` has said why, and ends this program when there is one.
+    let Ok(key) = &n.cores.key else { return std::future::pending().await };
+    let dialer = Dialer::new(key)?;
     loop {
         let (mut near, _) = l.accept().await?;
         let (cores, dialer) = (n.cores.all(), dialer.clone());
@@ -132,7 +135,7 @@ const TUNNEL_COST: u32 = 80;
 const SMALLEST: u32 = 1280;
 
 /// Facts about this machine that the core has to know.
-pub fn hello(s: &Settings, key: &SecretKey) -> Hello {
+pub fn hello(s: &Settings, key: Option<&SecretKey>) -> Hello {
     let text = |p: &str| fs::read_to_string(p).unwrap_or_default().trim().to_owned();
     let room = crate::reserve::room(s);
     let core = joined(&s.data).ok().flatten().and_then(|j| j.cores.first().map(|c| c.address));
@@ -150,7 +153,7 @@ pub fn hello(s: &Settings, key: &SecretKey) -> Hello {
         memory_bytes: room.offered.memory,
         slots: 252,
         address: net::node_address(),
-        key: Some(key.public()),
+        key: key.map(SecretKey::public),
         features: crate::bundle::ABLE
             .into_iter()
             .chain([SNAPSHOTS, EBS])
@@ -166,6 +169,8 @@ pub fn hello(s: &Settings, key: &SecretKey) -> Hello {
         whole: Some((room.whole.cpu, room.whole.memory)),
         closed: s.closed,
         program: Program::this(),
+        // Only root can read it, and the agent is root.
+        hardware: text("/sys/class/dmi/id/product_uuid"),
     }
 }
 
@@ -188,6 +193,13 @@ fn overlap(routes: &[String]) -> Option<&String> {
     })
 }
 
+/// Who this node is. Sealed by the TPM where there is one (`vault.rs`).
+pub fn identity_key(data: &Path) -> Result<SecretKey, String> {
+    let k =
+        vault::key(&data.join(vault::IDENTITY), vault::random).map_err(|e| format!("the node's key: {e}"))?;
+    let seed = <[u8; 32]>::try_from(k.reveal()).map_err(|_| "the node's key: it holds no key".to_owned())?;
+    Ok(SecretKey::from_seed(seed))
+}
 /// `kermanich-node join <token>`. Asks again with the same key until a person has said yes or no.
 pub async fn join(token: &str) -> Result<(), String> {
     let t = JoinToken::read(token).ok_or("this is not a token, or part of it is missing")?;
@@ -196,14 +208,20 @@ pub async fn join(token: &str) -> Result<(), String> {
     if let Some(j) = joined(&data)? {
         return Err(format!("this machine is already node `{}` of `{}`", j.name, j.installation));
     }
-    let key = SecretKey::load_or_create(&data.join("tls.key")).map_err(|e| format!("the node's key: {e}"))?;
     let routes = routes()?;
     if let Some(r) = overlap(&routes) {
         return Err(format!("the machine already uses addresses that the nodes need: route `{r}`"));
     }
+    let a = ask_to_join(&data, t, routes).await?;
+    accept(&data, a)
+}
+/// With the keys in this folder.
+async fn ask_to_join(data: &Path, t: JoinToken, routes: Vec<String>) -> Result<Accepted, String> {
+    let key = identity_key(data)?;
     let mut s = Settings::unjoined(&t.name);
     s.address = s.address.or_else(|| own_address(t.cores.first().map(|c| c.address)));
-    let facts = hello(&s, &key);
+    s.data = data.into();
+    let facts = hello(&s, Some(&key));
     if facts.packet_size < SMALLEST {
         let n = facts.packet_size + TUNNEL_COST;
         return Err(format!("the network of this machine carries packets of {n} bytes, 1360 are needed"));
@@ -222,7 +240,7 @@ pub async fn join(token: &str) -> Result<(), String> {
         for c in &t.cores {
             let r = ask(&dialer, c, &q).await;
             match r {
-                Ok(JoinAnswer::Accepted(a)) => return accept(&data, *a),
+                Ok(JoinAnswer::Accepted(a)) => return Ok(*a),
                 Ok(JoinAnswer::Refused { why }) => return Err(format!("the core said no: {why}")),
                 Ok(JoinAnswer::Pending { .. }) => {}
                 Err(e) if e == last => {}
@@ -233,6 +251,96 @@ pub async fn join(token: &str) -> Result<(), String> {
             }
         }
         sleep(Duration::from_secs(2)).await;
+    }
+}
+/// `kermanich-node new-keys [<token>]`: for a node whose keys are lost with their TPM, or known to somebody.
+/// It stays the same node, and the courier encrypts for the new key what the old one opened, so nothing
+/// that is on its disks is lost. A machine that joined needs a token of `kermanich node replace-key`. On one
+/// with a core of its own, whoever is root there may do it.
+///
+/// The old keys stay in force until the new ones are accepted, and are kept beside them afterwards.
+pub async fn new_keys(token: Option<&str>) -> Result<(), String> {
+    let data = Settings::data();
+    let (new, done) = (data.join("new-keys"), data.join("new-keys/accepted"));
+    let err = |e: io::Error| format!("the new keys: {e}");
+    if !done.exists() {
+        let is = joined(&data)?;
+        // The keys of a try that broke off are used again: the core may have accepted them meanwhile.
+        fs::create_dir_all(&new).map_err(err)?;
+        fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(err)?;
+        for f in [vault::IDENTITY, vault::ENVELOPES] {
+            vault::key(&new.join(f), vault::random)?;
+        }
+        tunnel::public_key(&new)?;
+        match (is, token) {
+            (Some(j), Some(t)) => {
+                let t = JoinToken::read(t).ok_or("this is not a token, or part of it is missing")?;
+                if t.name != j.name {
+                    return Err(format!("this token is for `{}`, and this node is `{}`", t.name, j.name));
+                }
+                // The routes of this machine are those of a node, so there is nothing to look for.
+                let a = ask_to_join(&new, t, vec![]).await?;
+                if (&a.node, &a.installation) != (&j.node, &j.installation) {
+                    // These keys belong to the other one now.
+                    fs::remove_dir_all(&new).map_err(err)?;
+                    return Err(format!(
+                        "this token is for `{}` of `{}`, not for this node",
+                        a.name, a.installation
+                    ));
+                }
+            }
+            (Some(j), None) => {
+                let n = j.name;
+                return Err(format!("a token is needed: kermanich node replace-key {n}, where the core is"));
+            }
+            (None, Some(_)) => return Err("this machine did not join, so it needs no token".into()),
+            (None, None) => drop(Settings::load()?),
+        }
+        kermanich_hold::plan::write_file(&done, b"", 0o600).map_err(err)?;
+    }
+    let old = finish_new_keys(&data)?.unwrap_or_default();
+    println!(
+        "This node has new keys: {}\nThe old ones are in {}. Delete them when everything works.",
+        identity_key(&data)?.public(),
+        old.display()
+    );
+    sys::run("systemctl", &["try-restart", "kermanich-node"]).map(drop)
+}
+/// Puts new keys that were accepted in their place. Gives where the old ones are.
+pub fn finish_new_keys(data: &Path) -> Result<Option<std::path::PathBuf>, String> {
+    let (new, old) = (data.join("new-keys"), data.join("old-keys"));
+    if !new.join("accepted").exists() {
+        return Ok(None);
+    }
+    let work = || {
+        // Those of an earlier time are not overwritten: `new-keys/old` says which folder is meant.
+        let at = match read_json::<u64>(&new.join("old"))? {
+            Some(at) => at,
+            None => {
+                let at = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+                write_json(&new.join("old"), &at, 0o600)?;
+                at
+            }
+        };
+        let old = old.join(at.to_string());
+        vault::swap(&new, data, &old)?;
+        fs::remove_dir_all(&new)?;
+        Ok(old)
+    };
+    work().map(Some).map_err(|e: io::Error| format!("the new keys cannot take their place: {e}"))
+}
+/// While a key does not open: a TPM that comes late or fails for a moment is asked again. Then the agent
+/// starts anew, which stops no program.
+pub async fn wait_for_keys(data: std::path::PathBuf) {
+    let look = |d: std::path::PathBuf| sys::blocking(move || vault::locked(&d));
+    let Some(why) = look(data.clone()).await else { return };
+    log!("ALERT a key of this node does not open, and what needs it stands still: {why}");
+    loop {
+        sleep(Duration::from_secs(30)).await;
+        if look(data.clone()).await.is_none() {
+            log!("the keys of this node open again. The agent starts anew");
+            std::process::exit(0);
+        }
     }
 }
 async fn ask(d: &Dialer, c: &CoreAt, q: &JoinRequest) -> Result<JoinAnswer, String> {

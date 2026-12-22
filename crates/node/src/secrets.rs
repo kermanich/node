@@ -4,15 +4,17 @@ use hpke::{
     Deserializable, Kem as _, OpModeR, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,
     kem::X25519HkdfSha256 as Kem,
 };
-use kermanich_hold::plan::write_file;
 use kermanich_model::Id;
 use kermanich_proto::{
     secrets::{Hidden, Opened, Reply, Request, Sealed, VersionRef},
     wire,
 };
-use std::{fs, io, path::Path, path::PathBuf};
+use std::path::{Path, PathBuf};
 
 const INFO: &[u8] = b"kermanich envelope 1";
+
+/// How the courier tells who asks: our key in TLS.
+type Identity = Option<kermanich_proto::tls::PublicKey>;
 
 pub struct Secrets {
     /// Private and public key, or why there is none. Only copies with secrets need it.
@@ -20,6 +22,7 @@ pub struct Secrets {
     courier: PathBuf,
     installation: String,
     node: Id,
+    pub identity: Identity,
 }
 
 impl Secrets {
@@ -30,12 +33,12 @@ impl Secrets {
         if let Err(e) = &key {
             crate::log!("no secret can be opened: {e}");
         }
-        Secrets { key, courier, installation: installation.into(), node: node.clone() }
+        Secrets { key, courier, installation: installation.into(), node: node.clone(), identity: None }
     }
     /// Tells the courier our public key. Repeating it changes nothing.
     pub async fn register(&self) -> Result<(), String> {
         let public = self.key.as_ref().map_err(String::clone)?.1.clone();
-        let q = Request::NodeKey { node: self.node.clone(), public };
+        let q = Request::NodeKey { node: self.node.clone(), public, identity: self.identity };
         wire::call::<_, Reply>(&self.courier, &q).await.map(drop).map_err(|f| f.text)
     }
     pub async fn fetch(&self, copy: &Id) -> Result<Sealed, String> {
@@ -70,17 +73,7 @@ impl Secrets {
     }
 }
 fn read_key(file: &Path) -> Result<(<Kem as hpke::Kem>::PrivateKey, Vec<u8>), String> {
-    let raw = match fs::read(file) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut b = vec![0u8; 32];
-            getrandom::fill(&mut b).map_err(|e| e.to_string())?;
-            write_file(file, &b, 0o600).map_err(|e| format!("cannot write the node's key: {e}"))?;
-            b
-        }
-        Err(e) => return Err(format!("cannot read the node's key: {e}")),
-    };
-    let raw = Hidden::new(raw);
+    let raw = crate::vault::key(file, crate::vault::random).map_err(|e| format!("the node's key: {e}"))?;
     let key = <Kem as hpke::Kem>::PrivateKey::from_bytes(raw.reveal())
         .map_err(|_| "the node's key file is damaged")?;
     let public = Kem::sk_to_pk(&key).to_bytes().to_vec();
@@ -93,6 +86,7 @@ pub fn find<'a>(o: &'a Opened, what: &VersionRef, key: &str) -> Option<&'a Hidde
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn seal(public: &[u8], bound: &(String, Id, Id), o: &Opened) -> Sealed {
         let bound_to = wire::encode(bound).unwrap();

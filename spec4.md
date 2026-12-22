@@ -8,7 +8,7 @@ Status: both stages built, 2026-12-20. Section 10 says what is different and wha
 
 | In | Out, for later |
 |---|---|
-| joining with a token and a person's yes; node key in the TPM where there is one | joining with a cloud's statement, changing a node key |
+| joining with a token and a person's yes; node key in the TPM where there is one | joining with a cloud's statement. Changing a node key: [`spec7.md`](spec7.md), section 6 |
 | WireGuard between all nodes, one packet size per cell, tested at joining | exits with fixed addresses, links between cells, hourly tests per pair |
 | network closed by default, rules on both ends | policies for outside names, comparison mode, eBPF |
 | readiness from node to node, confirmed stop | subsets above 200 copies |

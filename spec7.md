@@ -1,4 +1,4 @@
-# Private images, encrypted disks, snapshots, files on NFS, IPv6
+# Private images, encrypted disks, snapshots, files on NFS, IPv6, keys in the TPM
 
 Status: built, 2026-12-21. The design is in [`registry.md`](https://github.com/kermanich/design/blob/main/base-resources/registry.md), [`secret.md`](https://github.com/kermanich/design/blob/main/base-resources/secret.md) and [`volume.md`](https://github.com/kermanich/design/blob/main/base-resources/volume.md). Parts of it are in the core and the sdk.
 
@@ -44,7 +44,7 @@ spec:
 
 Every new volume is encrypted: LVM below, LUKS2 on the logical volume, `ext4` inside. There is nothing to switch on. `kermanich get Volume/x` shows `encrypted: true`.
 
-**Encryption does not protect a machine that is stolen whole.** It protects disks that leave the machine without it. Keys in a TPM come later (item 42).
+**Encryption does not protect a machine that is stolen whole.** It protects disks that leave the machine without it. With a TPM that is also true for a system disk (section 6), except on the machines of the core.
 
 - **Volumes from before stay as they are** and say `encrypted: false`. To encrypt one, make a new volume and copy the content.
 - **Every volume has a key of its own**, 512 random bits, made by the courier and kept in OpenBao, as other secrets are. It is no `Secret` object, so no `access` can give it to a program. The core knows only its name. The key exists before anything names it.
@@ -59,7 +59,8 @@ Every new volume is encrypted: LVM below, LUKS2 on the logical volume, `ext4` in
 | What happens | What you have |
 |---|---|
 | A disk is taken out, sold or returned | nobody reads the volumes on it |
-| **A whole machine is stolen, with all its disks** | **no protection:** the key of the node is a file on the system disk, and opens the envelopes. This needs a TPM or a person at each start, and is not built. On the machines of the core, the key that unlocks OpenBao is there as well |
+| **A whole machine is stolen, with all its disks** | **no protection, with or without a TPM:** the machine starts and opens everything, as after a power cut. That needs a yes from outside the machine at each start, and is not built. On the machines of the core, the key that unlocks OpenBao is a file as well |
+| The system disk and the volumes leave a machine with a TPM, without the machine | nobody reads the volumes, unless it was a machine of the core (section 6) |
 | The core is lost and restored from a backup, the node is still there | the volume opens. The node has its envelope, and the restored OpenBao has the key |
 | The envelope on the node is lost | the node gets a new one from the core |
 | The system disk of a node is lost, and the disk with the volumes is left | the machine comes back as a new node and does not take the old volumes by itself, encrypted or not. A person can open them, see below |
@@ -196,3 +197,57 @@ Cell and workload are 0 until the network row stores them (cells are not linked 
 | same, "CoreDNS Operation" | AAAA records per address family of the Service | IPv4 answers only until a port asks: programs that try IPv6 first would reach ports that listen on IPv4 only |
 | CVE-2020-10749, containernetworking/plugins before 0.8.6 | IPv4-only clusters were open to rogue router advertisements from containers | advertisements are switched off on both ends of each link and dropped in the table |
 | Red Hat bug 1065001, docker/for-linux#1373 | forwarding switches off router advertisements on the machine | `accept_ra = 2` first |
+
+## 6. Keys in the TPM
+
+Status: built, 2026-12-22. Tested with TPMs in software (`swtpm`), not with a real chip.
+
+A node has three keys of its own: who it is in TLS (`tls.key`), what envelopes with secrets and volume keys are encrypted for (`node.key`), and WireGuard (`tunnel.key`). On a machine with a TPM 2.0 they lie on the disk only in sealed form, as `<name>.cred`, and only this TPM opens them. There is nothing to switch on. The machine needs `/dev/tpmrm0` and the package `tpm2-tools`, whose libraries systemd loads. `kermanich setup` installs it where there is a TPM.
+
+**What it protects, and what not**
+
+| What happens | With a TPM | Without |
+|---|---|---|
+| The disks of a node leave without the machine, or somebody copies them or a backup of them | the keys do not open: no secrets, no volumes, no posing as the node | whoever has them is the node |
+| **The same on a machine of the core** | **everything is open:** the key that unlocks OpenBao is a plain file, `/etc/openbao/seal.key` | everything is open |
+| **The whole machine is stolen** | **everything is open:** it starts and unlocks itself, as after a power cut | everything is open |
+| Somebody is root on the running machine | they can read the keys from the memory of the agent and take them along | the same |
+
+- **The keys are sealed by the TPM, not made in it.** The agent has them in memory while it runs. TLS here uses Ed25519 and the envelopes X25519, and TPMs do neither in general. Keys that never leave the chip would need P-256 in the TLS of all parts and in the envelopes.
+- **It is not tied to what the machine has booted** (PCRs). PCR 7, the usual choice, says which certificates Secure Boot used. A Debian installer on a USB stick gives the same value as the Debian on the disk, so it would not stop a thief of the whole machine. The other PCRs change with every update of the kernel or the firmware, and the node would not come back after it.
+- **Old plain keys may still be readable.** When keys from before are sealed, their files are deleted, but the blocks of a disk and old backups can still hold them. If that matters, make new keys (below).
+
+**When a key is sealed.** A new node seals its keys when it makes them. On a node from before, the plain files are sealed once two things are true: the courier has written down who the node is, and the upgrade is finished (`kermanich upgrade finish`). An agent of the release before would not find the plain files and would make new keys. The sealed file is opened once as a test before the plain one is deleted. If sealing fails, the plain file stays and the log says why.
+
+**When the TPM does not open them,** after a new mainboard, a cleared TPM, or on another machine:
+
+- **Nothing is deleted, and no key is replaced by itself.** The log says `ALERT` with the reason.
+- The agent runs on without keys. Programs that run stay up with their disks. What needs a key waits: a disk that is closed does not open, and programs that need secrets do not start. A node that joined is `silent` and then `unreachable` for the core. On a machine with a core of its own, agent and core still talk over the local socket.
+- It asks the TPM again every 30 s. When the keys open, the agent starts anew by itself.
+- **The data is not lost.** The keys of the volumes are in OpenBao, and the node gets them again in a new envelope as soon as it has new keys. They are lost only if OpenBao and all its backups are lost as well.
+
+```
+kermanich node replace-key n2        # where the core is: prints a token for 15 minutes
+kermanich-node new-keys <token>      # on the machine: makes new keys, and shows the fingerprint
+kermanich node accept n2 <fingerprint>
+```
+
+- It stays the same node, with its ID, address, labels, disks and copies. The old key counts until a person accepts the new one, and never after that. So this is also the answer when a key may have been copied.
+- On a machine with a core of its own: `kermanich-node new-keys`, without a token. Whoever is root there can do everything anyway.
+- The courier takes another key for envelopes only from a node that also has another identity than before, and the core tells it which identity TLS has proven. A node cannot change one without the other.
+- The old keys stay in `/var/lib/kermanich-node/old-keys/<time>/`. Delete them when everything works.
+- If the machine stops in the middle, the command or the next start of the agent finishes the work.
+- `replace-key` is refused until `kermanich upgrade finish`. Do not use `new-keys` on a machine of the core before that either.
+
+**Before a planned change of the mainboard:** write `tpm: off` into `/etc/kermanich/node.yaml` and restart the agent. The keys are plain files again. Remove the line after the change and restart, and the new TPM seals them. `tpm: off` is also for machines whose TPM makes trouble.
+
+**Tested:** [`tpm-run.sh`](https://github.com/kermanich/core/blob/main/e2e/disks/tpm-run.sh) with a real core on two machines, each with an encrypted disk: both lose their TPM, the programs run on, a closed disk does not open, new keys open it, and the content is the same. Then a planned change.
+
+**Not built:** sealing OpenBao's key on the machines of the core (designed in [`secret.md`](https://github.com/kermanich/design/blob/main/base-resources/secret.md)), a yes from outside at each start, a challenge at joining that proves the key is in a TPM, a list in `kermanich doctor` of nodes without a TPM (only their log says it).
+
+| Source | Take | Do differently |
+|---|---|---|
+| systemd `e3041c1c`: `man/systemd-creds.xml` | `systemd-creds encrypt --with-key=tpm2` with a name that is part of the seal, so that one key cannot be put in the place of another | not `auto` or `host+tpm2`: the host key lies on the same disk, adds nothing against its thief, and is one more thing to lose. No signed PCR policy |
+| same, `man/systemd-cryptenroll.xml` | always have a second way in, for the day the token is lost. PCRs over program code break with updates | the second way is not a recovery key per disk. The volume keys are in OpenBao, which has its own recovery file |
+| tpm2-tss | used only through systemd | no TPM library in our programs |
+| Kubernetes: kubernetes/enhancements `4bc1288e` | nothing to take: no KEP is about a TPM, and the kubelet keeps its client key in a file. (KEP-4205 is about pressure numbers of the kernel.) A kubelet that lost its key joins again with a bootstrap token | joining again keeps the node, its disks and its address, and needs a person |

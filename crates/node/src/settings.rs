@@ -141,6 +141,17 @@ impl Settings {
         })
     }
 }
+/// Whether a TPM shall seal the node's own keys (`vault.rs`). `node.yaml`: `tpm: auto`, the default, or `off`.
+pub fn tpm() -> Result<bool, String> {
+    let own = read(&path("KERMANICH_ETC", "/etc/kermanich").join("node.yaml"))?.unwrap_or(Value::Null);
+    match own.get("tpm") {
+        None | Some(Value::Null) => Ok(true),
+        Some(v) if v.as_text() == Some("auto") => Ok(true),
+        // YAML reads a bare `off` as false in some versions.
+        Some(v) if v.as_text() == Some("off") || v.as_bool() == Some(false) => Ok(false),
+        Some(_) => Err("node.yaml: `tpm` is `auto` or `off`".into()),
+    }
+}
 fn path(variable: &str, or: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(variable).unwrap_or_else(|| or.into()))
 }

@@ -8,6 +8,7 @@ mod dns;
 mod ebs;
 mod edge;
 mod halt;
+mod hardware;
 mod identity;
 mod images;
 mod joining;
@@ -32,6 +33,7 @@ mod traffic;
 mod tunnel;
 mod unpack;
 mod usage;
+mod vault;
 mod volumes;
 
 use std::{path::Path, time::Duration};
@@ -55,11 +57,17 @@ fn main() {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
             rt.map_err(|e| e.to_string()).and_then(|rt| rt.block_on(joining::join(token)))
         }
+        ["new-keys", ref token @ ..] if token.len() < 2 => {
+            tls();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            rt.map_err(|e| e.to_string())
+                .and_then(|rt| rt.block_on(joining::new_keys(token.first().copied())))
+        }
         ["--version"] => {
             println!("kermanich-node {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => Err("usage: kermanich-node [join <token> | halt]".into()),
+        _ => Err("usage: kermanich-node [join <token> | new-keys [<token>] | halt]".into()),
     };
     if let Err(e) = r {
         eprintln!("{e}");
@@ -82,6 +90,9 @@ fn agent() -> Result<(), String> {
     let lock = std::fs::File::create(s.data.join("lock")).map_err(|e| e.to_string())?;
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| "another kermanich-node is running on this machine")?;
+    if let Err(e) = joining::finish_new_keys(&s.data) {
+        log!("ALERT {e}");
+    }
     tls();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -105,7 +116,9 @@ fn agent() -> Result<(), String> {
         n.recover().await;
         tokio::spawn(dns::keep_serving(n.names.clone(), format!("{}.internal", n.s.installation)));
         tokio::spawn(node::look_after(n.clone()));
+        tokio::spawn(joining::wait_for_keys(n.s.data.clone()));
         tokio::spawn(node::look_at_disks(n.clone()));
+        tokio::spawn(hardware::keep_looking(n.clone()));
         tokio::spawn(neighbours::serve(n.clone()));
         tokio::spawn(neighbours::ask_all(n.clone()));
         if n.s.joined.is_some() {
@@ -121,12 +134,7 @@ fn agent() -> Result<(), String> {
         tokio::spawn(async move { m.edge.watch(m.clone()).await });
         tokio::spawn(identity::keep_renewing(n.clone()));
         tokio::spawn(numbers::keep_counting(n.clone()));
-        let m = n.clone();
-        tokio::spawn(async move {
-            while m.secrets.register().await.is_err() {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        });
+        tokio::spawn(node::register_and_seal(n.clone()));
         let mut end = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .map_err(|e| e.to_string())?;
         tokio::select! {

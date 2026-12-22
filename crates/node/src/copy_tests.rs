@@ -503,3 +503,44 @@ async fn a_job_starts_only_once_it_is_written_down() {
     f.until("ready", |s| s.ready).await;
     assert_eq!(f.0.lock().unwrap().disk.step, Step::Running);
 }
+
+/// The machine was off, and somebody else may have this number by now.
+#[tokio::test(start_paused = true)]
+async fn a_numbered_copy_asks_after_a_restart_of_the_machine() {
+    let numbered = || Assignment { name: Some("db-0".into()), ..one() };
+    let begin = |a: Assignment, k: Kept| {
+        let f = machine();
+        let (to, inbox) = mpsc::channel(16);
+        f.0.lock().unwrap().disk = k.clone();
+        tokio::spawn(Worker::new(f.clone(), Arc::new(a), k, inbox).found().run());
+        (f, to)
+    };
+    let quiet = |f: &Arc<Fake>| assert!(!f.log().iter().any(|l| l == "build"), "{:?}", f.log());
+    let long = Duration::from_secs(100);
+    // Told to stop: it never starts.
+    let (f, to) = begin(numbered(), running());
+    to.send(Msg::Wake).await.unwrap();
+    sleep(long).await;
+    quiet(&f);
+    assert_eq!(f.last().reason, "AsksCore");
+    to.send(Msg::Stop).await.unwrap();
+    f.until("gone", |s| s.phase == Phase::Gone).await;
+    quiet(&f);
+    // Still wanted: at once.
+    let (f, to) = begin(numbered(), running());
+    to.send(Msg::Keep).await.unwrap();
+    f.until("up", |s| s.phase == Phase::Running).await;
+    assert!(f.1.elapsed() < Duration::from_secs(60), "{:?}", f.1.elapsed());
+    // Nobody answers: two minutes later. The same for a job that had not begun.
+    for a in [numbered(), job()] {
+        let k = if a.name.is_some() { running() } else { Kept::default() };
+        let (f, _to) = begin(a, k);
+        sleep(long).await;
+        quiet(&f);
+        f.until("up", |s| s.phase == Phase::Running).await;
+    }
+    // Others may run twice, so they never wait.
+    let (f, _to) = begin(one(), running());
+    f.until("up", |s| s.phase == Phase::Running).await;
+    assert!(f.1.elapsed() < Duration::from_secs(60));
+}

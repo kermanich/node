@@ -55,7 +55,9 @@ pub fn filter() -> Value {
     let arch: &[&str] = if cfg!(target_arch = "aarch64") {
         &["SCMP_ARCH_AARCH64", "SCMP_ARCH_ARM"]
     } else {
-        &["SCMP_ARCH_X86_64", "SCMP_ARCH_X86", "SCMP_ARCH_X32"]
+        // Unlike moby, no 32-bit programs: their `socketcall` hides the address family behind a pointer, so
+        // it opened the sockets that are refused below. Calls of another kind end the program.
+        &["SCMP_ARCH_X86_64"]
     };
     let names: Vec<&str> = ALLOWED.split_whitespace().collect();
     let arg = |i: u32, value: u64, op: &str| json!({"index": i, "value": value, "op": op});

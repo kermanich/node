@@ -3,6 +3,7 @@ use crate::{
     changes::{Change, Changes},
     checks,
     copy::{Held, Host, Kept, Msg, Step, Trouble, Worker},
+    ebs::{Cloud, Nvme},
     edge::{self, EdgeProxy},
     identity::Identity,
     images::{self, Images},
@@ -19,7 +20,7 @@ use crate::{
     sys,
     traffic::{Front, Local, Names, Traffic},
     tunnel::Tunnel,
-    ebs::{Cloud, Nvme},
+    vault,
     volumes::{Disks, Keys, Lvm, Volumes},
 };
 use kermanich_hold::{
@@ -40,7 +41,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -89,6 +90,8 @@ pub struct Node {
     pub front: Arc<Mutex<Front>>,
     /// As last seen. `None` also while nobody has ordered a volume, because the first look makes the pool.
     pub pool: Mutex<Option<Pool>>,
+    /// About the machine itself, as last seen.
+    pub care: Mutex<Care>,
     changes: Arc<Changes>,
     pub names: Names,
     pub out: Outbox,
@@ -106,6 +109,8 @@ pub struct Node {
     /// Assignments that could not be written down, and so were not started.
     unwritten: Mutex<BTreeMap<Id, Assignment>>,
     counter: AtomicU64,
+    /// The core said that nobody goes back to the release before.
+    pub may_seal: AtomicBool,
 }
 
 impl Node {
@@ -126,7 +131,10 @@ impl Node {
         let front = traffic.front.clone();
         let traffic = Arc::new(Mutex::new(traffic));
         let courier = s.courier();
-        let secrets = Arc::new(Secrets::new(&s.data.join("node.key"), courier, &s.installation, &s.node));
+        let cores = Cores::new(&s.data)?;
+        let mut secrets = Secrets::new(&s.data.join(vault::ENVELOPES), courier, &s.installation, &s.node);
+        secrets.identity = cores.key.as_ref().ok().map(|k| k.public());
+        let secrets = Arc::new(secrets);
         let freed = read_json(&s.data.join("slots")).unwrap_or_default().unwrap_or_default();
         Ok(Arc::new(Node {
             images: Images::new(s.data.join("images"), &s.plain_http)?,
@@ -143,6 +151,7 @@ impl Node {
             )?),
             secrets,
             pool: Mutex::default(),
+            care: Mutex::default(),
             changes: Changes::new(traffic.clone()),
             traffic,
             front,
@@ -151,7 +160,7 @@ impl Node {
             edge: EdgeProxy::new(&s)?,
             past: Default::default(),
             sessions: Sessions::default(),
-            cores: Cores::new(&s.data)?,
+            cores,
             tunnel: Tunnel::new(&s.data, &s.run),
             neighbours: Neighbours::default(),
             slots: Mutex::new(Slots { freed, last: FIRST_SLOT - 1, ..Default::default() }),
@@ -160,6 +169,7 @@ impl Node {
             damaged: Mutex::default(),
             unwritten: Mutex::default(),
             counter: AtomicU64::new(0),
+            may_seal: Default::default(),
             s,
         }))
     }
@@ -277,7 +287,7 @@ impl Node {
         }
         log!("{} copies on disk", found.len());
         for (a, k) in found {
-            self.start_worker(a, k);
+            self.start_worker(a, k, true);
         }
     }
     /// Copies that went long ago. Until then each is told to every core that we meet, because it may not
@@ -308,7 +318,7 @@ impl Node {
             }
         }
     }
-    fn start_worker(self: &Arc<Self>, a: Assignment, k: Kept) {
+    fn start_worker(self: &Arc<Self>, a: Assignment, k: Kept, found: bool) {
         let (to, mut from) = mpsc::unbounded_channel();
         self.revisions.lock().unwrap().insert(a.copy.clone(), a.revision);
         let copy = a.copy.clone();
@@ -316,7 +326,8 @@ impl Node {
         let (tx, rx) = mpsc::channel(16);
         let n = self.clone();
         tokio::spawn(async move {
-            let w = tokio::spawn(Worker::new(n.clone(), Arc::new(a), k, rx).run());
+            let w = Worker::new(n.clone(), Arc::new(a), k, rx);
+            let w = tokio::spawn(if found { w.found() } else { w }.run());
             while let Some(m) = from.recv().await {
                 if tx.send(m).await.is_err() {
                     break;
@@ -382,7 +393,10 @@ impl Node {
                 log!("network: {e}");
             }
         }
-        self.start_worker(a, k);
+        self.start_worker(a, k, false);
+    }
+    pub fn keep_running(&self, copy: &Id) {
+        self.tell(copy, Msg::Keep);
     }
     pub async fn stop(self: &Arc<Self>, copy: Id, reason: String) {
         log!("copy {copy}: stop, {reason}");
@@ -959,6 +973,18 @@ impl Drop for Group {
     }
 }
 
+/// Tells the courier our key, and then lets the TPM seal keys that are still plain files. Before that, the
+/// courier has to know who we are, otherwise it would not take a new key after the TPM is lost. And nobody may
+/// go back to the release before: its agent would not find the plain files, and make new keys without a word.
+pub async fn register_and_seal(n: Arc<Node>) {
+    loop {
+        let known = n.secrets.register().await.is_ok();
+        if known && n.may_seal.load(Ordering::Relaxed) {
+            return sys::blocking(move || vault::seal_all(&n.s.data)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(if known { 30 } else { 5 })).await;
+    }
+}
 /// Every 10 s: compare with reality instead of trusting events alone.
 pub async fn look_after(n: Arc<Node>) {
     let mut round = 0u64;

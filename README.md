@@ -14,6 +14,7 @@ Linux 6.12 or newer, x86-64 or ARM64, tested on Debian 13.
 
 ```sh
 apt install crun cryptsetup-bin nftables conntrack iproute2 lvm2 thin-provisioning-tools e2fsprogs wireguard-tools
+apt install tpm2-tools                         # only where the machine has a TPM (/dev/tpmrm0)
 cargo build --release
 tests/install.sh target/release     # as root: programs, systemd unit, example settings
 ```
@@ -45,6 +46,8 @@ systemctl enable --now kermanich-node kermanich-copies
 
 The new machine has to reach 14610/tcp of the core and 14600/udp of every other node. Joining is refused if one of its routes overlaps with `100.64.0.0/11`, `100.104.0.0/13` or `100.112.0.0/14`, or if its packets are too small. What it was told is in `/var/lib/kermanich-node/joined`; the keys beside it never leave the machine.
 
+With a TPM the keys of the node lie on its disk only in sealed form (`tpm: off` in `node.yaml` ends that). **After a new mainboard or a cleared TPM** the programs run on, and closed disks and secrets wait for new keys: `kermanich node replace-key <name>` where the core is, and `kermanich-node new-keys <token>` on the machine. What this protects and what not: [`spec7.md`](spec7.md), section 6.
+
 ## Tests
 
 `cargo test` runs anywhere. `tests/vm.sh <folder with the built programs>` runs the rest as root in a VM that may break, and reboots it at the end.
@@ -54,7 +57,7 @@ Several machines: `tests/many.sh` prepares each of them, then `OTHERS=<addresses
 
 ## Specs
 
-[`spec1.md`](spec1.md) the thin whole · [`spec2.md`](spec2.md) traffic · [`spec4.md`](spec4.md) many machines · [`spec5.md`](spec5.md) services without a cloud
+[`spec1.md`](spec1.md) the thin whole · [`spec2.md`](spec2.md) traffic · [`spec4.md`](spec4.md) many machines · [`spec5.md`](spec5.md) services without a cloud · [`spec7.md`](spec7.md) registries, disks, NFS, IPv6, TPM · [`spec8.md`](spec8.md) microVMs (design only) · [`spec9-care.md`](spec9-care.md) hardware, updates, UPS
 
 ## Licence
 
