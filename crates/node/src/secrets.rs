@@ -26,6 +26,10 @@ pub struct Secrets {
 }
 
 impl Secrets {
+    /// Why the key of this node cannot be used.
+    pub fn trouble(&self) -> Option<&String> {
+        self.key.as_ref().err()
+    }
     /// Reads the node's key, or makes it on the very first start. A key that cannot be read is never
     /// replaced: a new one could not open what is already here.
     pub fn new(file: &Path, courier: PathBuf, installation: &str, node: &Id) -> Secrets {
@@ -71,6 +75,9 @@ impl Secrets {
         let plain = Hidden::new(plain);
         wire::decode(plain.reveal()).map_err(|_| "the content of the envelope is damaged".into())
     }
+}
+pub fn usable(file: &Path) -> Result<(), String> {
+    read_key(file).map(drop)
 }
 fn read_key(file: &Path) -> Result<(<Kem as hpke::Kem>::PrivateKey, Vec<u8>), String> {
     let raw = crate::vault::key(file, crate::vault::random).map_err(|e| format!("the node's key: {e}"))?;

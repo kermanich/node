@@ -394,8 +394,11 @@ impl<D: Disks> Volumes<D> {
                 }
                 Ok((VolumeIs::Ready, text))
             }
-            VolumeWant::Attached { .. } | VolumeWant::Released => {
-                Err("this is an order for a disk of the cloud".into())
+            VolumeWant::Attached { .. }
+            | VolumeWant::Released
+            | VolumeWant::Image { .. }
+            | VolumeWant::ImageGone { .. } => {
+                Err("this is an order for a disk that can go to another machine".into())
             }
             VolumeWant::Trashed => {
                 if let Some(c) = &k.held_by {

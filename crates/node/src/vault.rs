@@ -12,7 +12,7 @@ use kermanich_proto::secrets::Hidden;
 use std::{
     collections::BTreeMap,
     fs, io,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -39,8 +39,27 @@ pub trait Sealer {
 /// Not bound to what the machine has booted (PCRs). Any Debian installer starts with the same certificates
 /// as the system on the disk, so PCR 7 alone would stop no thief of the whole machine, while an update of
 /// the firmware would lock the node out.
+///
+/// `systemd-creds` puts our keys below a parent that is subject to the TPM's guard against guessing (systemd
+/// v257.13, `tpm2_get_legacy_template`: no `noDA`). A TPM that was in use for such a key and then lost its
+/// power counts that as a wrong guess, and after some of them, 3 to 32, it opens nothing for minutes or hours.
+/// So it is told after each use that we are done (`rest`).
 pub struct Tpm;
 const DEVICE: &str = "/dev/tpmrm0";
+/// `TPM2_Shutdown(TPM_SU_CLEAR)`: TPM 2.0 Library, part 3, section 9.4. Later commands work as before.
+const REST: [u8; 12] = [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x45, 0, 0];
+fn rest() -> io::Result<()> {
+    let mut f = fs::File::options().read(true).write(true).open(DEVICE)?;
+    f.write_all(&REST)?;
+    let mut answer = [0u8; 64];
+    let n = f.read(&mut answer)?;
+    match answer.get(6..10) {
+        Some([0, 0, 0, 0]) if n >= 10 => Ok(()),
+        code => Err(io::Error::other(format!("TPM2_Shutdown answers {code:02x?}"))),
+    }
+}
+/// What systemd says (`ENOLCK`) when the TPM is locked after wrong guesses.
+const GUESSED: &str = "No locks available";
 impl Sealer for Tpm {
     fn missing(&self) -> Option<String> {
         if !Path::new(DEVICE).exists() {
@@ -64,6 +83,7 @@ impl Sealer for Tpm {
 fn creds(args: &[&str], input: &[u8]) -> Result<Hidden, String> {
     let mut c = Command::new("systemd-creds")
         .args(args)
+        .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -72,7 +92,11 @@ fn creds(args: &[&str], input: &[u8]) -> Result<Hidden, String> {
     let mut stdin = c.stdin.take().expect("piped");
     let written = stdin.write_all(input);
     drop(stdin);
-    let o = c.wait_with_output().map_err(|e| e.to_string())?;
+    let o = c.wait_with_output();
+    if let Err(e) = rest() {
+        log!("the TPM may count the next power cut as a wrong guess: {e}");
+    }
+    let o = o.map_err(|e| e.to_string())?;
     let out = Hidden::new(o.stdout);
     if o.status.success() && written.is_ok() {
         return Ok(out);
@@ -203,6 +227,12 @@ pub fn keep(
                 );
                 Ok(p)
             }
+            (Err(e), None) if e.contains(GUESSED) => Err(format!(
+                "{} does not open now: the TPM of this machine takes power cuts for guesses and refuses \
+                 everything for a while. It opens by itself, within minutes or hours. The key is not lost: do \
+                 not make new ones",
+                sealed_at.display()
+            )),
             (Err(e), None) => Err(format!(
                 "{} does not open with the TPM of this machine: {e}. If the TPM was cleared or the mainboard \
                  changed: kermanich-node new-keys",
@@ -315,6 +345,28 @@ mod tests {
         assert_eq!(keep(&f, &chip(1), false, never).unwrap().reveal(), b"fresh");
         assert!(f.exists() && !sealed_file(&f).exists());
         assert_eq!(keep(&f, &chip(2), true, never).unwrap().reveal(), b"fresh");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn a_locked_tpm_is_no_reason_for_new_keys() {
+        struct Locked;
+        impl Sealer for Locked {
+            fn missing(&self) -> Option<String> {
+                None
+            }
+            fn seal(&self, _: &str, _: &Hidden) -> Result<Vec<u8>, String> {
+                Err("State not recoverable".into())
+            }
+            fn open(&self, _: &str, _: &[u8]) -> Result<Hidden, String> {
+                Err(format!("Failed to unseal secret using TPM2: {GUESSED}"))
+            }
+        }
+        let d = dir("locked");
+        let f = d.join("node.key");
+        keep(&f, &chip(1), true, new).unwrap();
+        let e = keep(&f, &Locked, true, never).unwrap_err();
+        assert!(e.contains("by itself") && !e.contains("new-keys"), "{e}");
+        assert_eq!(keep(&f, &chip(1), true, never).unwrap().reveal(), b"fresh");
         fs::remove_dir_all(d).unwrap();
     }
     #[test]

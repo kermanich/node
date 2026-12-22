@@ -21,7 +21,7 @@ use std::{
     fmt::Write as _,
     fs, io,
     io::Write as _,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, RwLock},
@@ -76,6 +76,7 @@ pub struct Traffic {
     refuses: bool,
     pub front: Arc<Mutex<Front>>,
     edge: Option<EdgePorts>,
+    speakers: BTreeSet<IpAddr>,
     node: Id,
     proxied: Proxied,
     nft: Option<Child>,
@@ -212,6 +213,8 @@ pub struct Picture<'a> {
     pub network: &'a NetworkState,
     pub own: &'a Own,
     pub edge: Option<EdgePorts>,
+    /// Machines that may send VRRP to this one.
+    pub speakers: &'a BTreeSet<IpAddr>,
     /// Ports of services that Envoy serves now, and where it listens for them.
     pub proxied: &'a Proxied,
 }
@@ -499,6 +502,7 @@ impl Traffic {
             #[cfg(test)]
             refuses: false,
             edge: None,
+            speakers: BTreeSet::new(),
             node,
             proxied: Proxied::new(),
             nft: None,
@@ -678,6 +682,18 @@ impl Traffic {
         self.apply()
     }
 
+    pub fn set_speakers(&mut self, s: BTreeSet<IpAddr>) -> Result<(), String> {
+        if self.speakers == s && !self.behind {
+            return Ok(());
+        }
+        self.speakers = s;
+        self.apply()
+    }
+    /// Before the first `apply`.
+    pub fn set_speakers_quietly(&mut self, s: BTreeSet<IpAddr>) {
+        self.speakers = s;
+    }
+
     /// Puts everything in force, read back from the kernel.
     pub fn apply(&mut self) -> Result<(), String> {
         let r = self.bring();
@@ -747,6 +763,7 @@ impl Traffic {
             network: &self.network,
             own: &self.own,
             edge: self.edge,
+            speakers: &self.speakers,
             proxied: &self.proxied,
         };
         ruleset(&p, comment)
@@ -891,7 +908,10 @@ mod tests {
         let (network, own) = (NetworkState::default(), Own::new());
         let rules = |local: &BTreeMap<Id, Local>, proxied: &Proxied| {
             let view = View { local, far: &BTreeMap::new(), node: &me, known: None };
-            ruleset(&Picture { services: &l, view, network: &network, own: &own, edge: None, proxied }, "x")
+            let speakers = &BTreeSet::new();
+            let p =
+                Picture { services: &l, view, network: &network, own: &own, edge: None, speakers, proxied };
+            ruleset(&p, "x")
         };
         let r = rules(&BTreeMap::new(), &none);
         assert!(r.contains("100.112.0.1 . tcp . 80 : goto s0"));

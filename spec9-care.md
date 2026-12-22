@@ -1,6 +1,6 @@
 # Spec 9: the machine looked after
 
-Built: section 1. Sections 2 and 3 are design until this line says otherwise.
+Built: sections 1 and 2. Section 3 is design until this line says otherwise.
 
 Three things that a cloud does for its machines and bare metal does not: it watches the hardware, installs
 updates, and survives a power cut. One idea holds all three together: **the agent says facts, the core
@@ -72,16 +72,20 @@ finished. A no is a sentence, and `kermanich updates` shows it.
 3. **One machine:** drain → install exactly the versions of the plan → reboot if due → back with a new boot ID →
    drain ends → watch → next. If it leads, it hands over the lead first.
 4. **Stop.** A machine that does not come back within 15 minutes, a failed install, or anything that is not
-   calm during the watch stops everything until `kermanich updates go-on`, with an urgent alert.
+   calm during the watch stops everything until a person says `kermanich updates start`, with an urgent alert.
    A drain that does not end within 30 minutes is taken back. The machine is skipped and named, and the next is tried.
 - An order carries the boot ID that it is meant for. An agent that has another one has done it already, so
   no order reboots twice.
 - `apt-get --no-remove`, own settings files are kept, held packages stay. What would remove a package is not done.
+- A reason for a reboot that is still there after the reboot is no reason for another one.
 - A reboot is due when `/run/reboot-required` says so, a newer kernel is installed than runs, or a running program
   of the system uses a library that was replaced.
-- `updates.window` only governs the start of a machine. `kermanich updates start` starts without the window.
+- `updates.window` only governs the start of a machine. `kermanich updates start` starts without it, and
+  `kermanich updates stop` lets no other machine begin.
 - The kernel and kermanich have separate ways: `kermanich upgrade` is untouched, and neither begins while the other is
   half done. The A/B images of the design replace step 3's install later; everything around it stays.
+- A machine that boots slowly may count as lost meanwhile. Whoever takes the power of lost machines (`core/spec8-metal.md`)
+  asks `upkeep::updates::restarts` first, or it cuts a machine that is just starting. **That question is not asked yet.**
 - `unattended-upgrades` may stay for installing, but must not reboot by itself. The plan warns if it does.
 
 ## 3. UPS

@@ -13,7 +13,7 @@ use kermanich_proto::network::{Allow, End, HostPort, NetworkState};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
 };
 
 /// Parts of the table in `traffic.rs`. All empty while nothing is enforced.
@@ -281,13 +281,34 @@ pub fn rules(p: &Picture) -> Rules {
         crate::neighbours::PORT,
     );
     if let Some(open) = &p.network.host {
-        host += &machine(open);
+        host += &machine(open, p.speakers);
     }
     Rules { sets: sets.concat(), allowed, host }
 }
+/// Machines that share addresses hear each other, and nobody else with this protocol. This stands before
+/// everything that lets answers in, because these messages belong to no connection.
+fn vrrp(speakers: &BTreeSet<IpAddr>) -> String {
+    let mut t = String::new();
+    let list = |six: bool| {
+        let l: Vec<String> = speakers.iter().filter(|a| a.is_ipv6() == six).map(IpAddr::to_string).collect();
+        (!l.is_empty()).then(|| l.join(", "))
+    };
+    let n = crate::vrrp::PROTOCOL;
+    if let Some(l) = list(false) {
+        let to = crate::vrrp::GROUP;
+        let _ = writeln!(t, "\t\tip saddr {{ {l} }} ip daddr {to} ip protocol {n} ip ttl 255 accept");
+    }
+    if let Some(l) = list(true) {
+        let to = crate::vrrp::GROUP6;
+        let _ = writeln!(t, "\t\tip6 saddr {{ {l} }} ip6 daddr {to} ip6 nexthdr {n} ip6 hoplimit 255 accept");
+    }
+    t + &format!("\t\tmeta l4proto {n} counter name refused drop\n")
+}
 /// The machine itself: closed for everything that comes in, except what keeps it on the network.
-fn machine(open: &[HostPort]) -> String {
-    let mut t = format!(
+fn machine(open: &[HostPort], speakers: &BTreeSet<IpAddr>) -> String {
+    let mut t = vrrp(speakers);
+    let _ = write!(
+        t,
         "\t\tiifname \"lo\" accept
 \t\tct state {{ established, related }} accept
 \t\tmeta l4proto {{ icmp, ipv6-icmp }} accept
@@ -348,7 +369,24 @@ mod tests {
         let (local, far) = (BTreeMap::<Id, Local>::new(), BTreeMap::<Id, Far>::new());
         let view = View { local: &local, far: &far, node: &id(1), known: None };
         let proxied = Proxied::new();
-        ruleset(&Picture { services: &[], view, network: s, own: &own, edge: None, proxied: &proxied }, "x")
+        let speakers = &["10.0.0.2", "10.0.0.3", "fe80::2"].map(|a| a.parse().unwrap()).into();
+        let p =
+            Picture { services: &[], view, network: s, own: &own, edge: None, speakers, proxied: &proxied };
+        ruleset(&p, "x")
+    }
+    /// The rule for other machines comes before those that let answers in: a stranger must not get in as one.
+    #[test]
+    fn vrrp_only_between_the_machines_that_share_addresses() {
+        let t = text(&NetworkState { host: Some(vec![]), ..state(vec![]) });
+        let at = |what: &str| t.find(what).unwrap_or_else(|| panic!("{what}: {t}"));
+        let four =
+            at("ip saddr { 10.0.0.2, 10.0.0.3 } ip daddr 224.0.0.18 ip protocol 112 ip ttl 255 accept");
+        let six = at("ip6 saddr { fe80::2 } ip6 daddr ff02::12 ip6 nexthdr 112 ip6 hoplimit 255 accept");
+        let nobody = at("meta l4proto 112 counter name refused drop");
+        assert!(four < six && six < nobody && nobody < at("iifname \"lo\" accept"));
+        assert_eq!(t.matches(" 112 ").count(), 3, "{t}");
+        let open = text(&NetworkState { host: None, ..state(vec![]) });
+        assert!(!open.contains(" 112 "), "the machine's own firewall is left alone");
     }
     #[test]
     fn only_pairs_with_an_end_here() {
@@ -403,6 +441,7 @@ mod tests {
         for enforce in [true, false] {
             let s = NetworkState {
                 enforce,
+                host: Some(vec![]),
                 ..state(vec![
                     allow(End::Workload(id(100)), End::Workload(id(200)), Some(8080)),
                     allow(End::AnyWorkload, End::Outside, Some(443)),

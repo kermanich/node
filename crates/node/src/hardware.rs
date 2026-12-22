@@ -310,7 +310,8 @@ impl Eyes {
         let real = |n: &String| {
             let to = fs::canonicalize(block.join(n)).unwrap_or_default();
             // Behind several ways an NVMe disk counts as virtual.
-            let odd = ["loop", "sr", "fd", "ram", "zram", "nbd"].iter().any(|p| numbered(n, p));
+            // An image of Ceph (rbd) comes and goes, and its faults are not of this machine.
+            let odd = ["loop", "sr", "fd", "ram", "zram", "nbd", "rbd"].iter().any(|p| numbered(n, p));
             let stick = text(&block.join(n).join("removable")).as_deref() == Some("1");
             !odd && !stick && (n.starts_with("nvme") || !to.to_string_lossy().contains("/devices/virtual/"))
         };

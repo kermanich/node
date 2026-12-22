@@ -90,6 +90,7 @@ pub async fn keep_telling(n: Arc<Node>) {
                 missing,
                 saw: me.neighbours.saw(),
                 late: me.identity.late(),
+                moving: me.moves.report(),
                 care: Some(Box::new(me.care.lock().unwrap().clone())),
             }
         });

@@ -135,7 +135,7 @@ const TUNNEL_COST: u32 = 80;
 const SMALLEST: u32 = 1280;
 
 /// Facts about this machine that the core has to know.
-pub fn hello(s: &Settings, key: Option<&SecretKey>) -> Hello {
+pub fn hello(s: &Settings, key: Option<&SecretKey>, locked: Option<&str>) -> Hello {
     let text = |p: &str| fs::read_to_string(p).unwrap_or_default().trim().to_owned();
     let room = crate::reserve::room(s);
     let core = joined(&s.data).ok().flatten().and_then(|j| j.cores.first().map(|c| c.address));
@@ -156,8 +156,9 @@ pub fn hello(s: &Settings, key: Option<&SecretKey>) -> Hello {
         key: key.map(SecretKey::public),
         features: crate::bundle::ABLE
             .into_iter()
-            .chain([SNAPSHOTS, EBS])
+            .chain([SNAPSHOTS, EBS, MOVES, LOOKED_AFTER])
             .chain(crate::luks::can_encrypt().then_some(ENCRYPTS))
+            .chain(crate::rbd::can_use().then_some(CEPH))
             .map(String::from)
             .collect(),
         tunnel_key: tunnel::public_key(&s.data).unwrap_or_else(|e| {
@@ -171,6 +172,9 @@ pub fn hello(s: &Settings, key: Option<&SecretKey>) -> Hello {
         program: Program::this(),
         // Only root can read it, and the agent is root.
         hardware: text("/sys/class/dmi/id/product_uuid"),
+        networks: crate::moving::networks(),
+        macs: crate::moving::macs(),
+        locked: locked.unwrap_or_default().to_owned(),
     }
 }
 
@@ -221,7 +225,7 @@ async fn ask_to_join(data: &Path, t: JoinToken, routes: Vec<String>) -> Result<A
     let mut s = Settings::unjoined(&t.name);
     s.address = s.address.or_else(|| own_address(t.cores.first().map(|c| c.address)));
     s.data = data.into();
-    let facts = hello(&s, Some(&key));
+    let facts = hello(&s, Some(&key), None);
     if facts.packet_size < SMALLEST {
         let n = facts.packet_size + TUNNEL_COST;
         return Err(format!("the network of this machine carries packets of {n} bytes, 1360 are needed"));
@@ -329,15 +333,21 @@ pub fn finish_new_keys(data: &Path) -> Result<Option<std::path::PathBuf>, String
     };
     work().map(Some).map_err(|e: io::Error| format!("the new keys cannot take their place: {e}"))
 }
+/// Why this node cannot use one of its keys now. Those that open are kept in memory from then on.
+pub fn locked(data: &Path) -> Option<String> {
+    let envelopes = || crate::secrets::usable(&data.join(vault::ENVELOPES)).err();
+    identity_key(data).err().or_else(envelopes).or_else(|| vault::locked(data))
+}
 /// While a key does not open: a TPM that comes late or fails for a moment is asked again. Then the agent
-/// starts anew, which stops no program.
-pub async fn wait_for_keys(data: std::path::PathBuf) {
-    let look = |d: std::path::PathBuf| sys::blocking(move || vault::locked(&d));
-    let Some(why) = look(data.clone()).await else { return };
+/// starts anew, which stops no program. `why` is what it began with and has told the core. Also when the keys
+/// opened a moment later, the agent holds what it could not read then.
+pub async fn wait_for_keys(data: std::path::PathBuf, why: Option<String>) {
+    let Some(why) = why else { return };
     log!("ALERT a key of this node does not open, and what needs it stands still: {why}");
     loop {
         sleep(Duration::from_secs(30)).await;
-        if look(data.clone()).await.is_none() {
+        let d = data.clone();
+        if sys::blocking(move || locked(&d)).await.is_none() {
             log!("the keys of this node open again. The agent starts anew");
             std::process::exit(0);
         }
@@ -411,6 +421,36 @@ mod tests {
         assert!(c.listen_to(4, "a").is_err(), "also after a restart");
         assert!(c.listen_to(1, "b").is_ok(), "the store was restored");
         assert!(c.listen_to(6, "a").is_ok());
+        fs::remove_dir_all(d).unwrap();
+    }
+    /// Each of the three keys counts, and what the core hears is the reason itself.
+    #[test]
+    fn the_core_hears_that_a_key_does_not_open() {
+        let d = std::env::temp_dir().join(format!("kerm-locked-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        assert_eq!(locked(&d), None, "the first two are made, and a tunnel without a key is no trouble");
+        let s = Settings::unjoined("x");
+        let key = identity_key(&d).unwrap();
+        assert_eq!(hello(&s, Some(&key), None).locked, "");
+        for name in vault::ALL {
+            // Sealed by a TPM that does not open it now.
+            let (plain, aside) = (d.join(name), d.join("aside"));
+            let sealed = d.join(format!("{name}.cred"));
+            let was = plain.exists();
+            if was {
+                fs::rename(&plain, &aside).unwrap();
+            }
+            fs::write(&sealed, b"not for this machine").unwrap();
+            let why = locked(&d).unwrap_or_else(|| panic!("{name} does not open"));
+            assert!(why.contains(name), "{why}");
+            assert_eq!(hello(&s, None, Some(&why)).locked, why);
+            assert!(sealed.exists() && !plain.exists(), "it is never replaced");
+            fs::remove_file(&sealed).unwrap();
+            if was {
+                fs::rename(&aside, &plain).unwrap();
+            }
+            assert_eq!(locked(&d), None, "it opens again");
+        }
         fs::remove_dir_all(d).unwrap();
     }
 }

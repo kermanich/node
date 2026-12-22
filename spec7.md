@@ -224,6 +224,7 @@ A node has three keys of its own: who it is in TLS (`tls.key`), what envelopes w
 - **Nothing is deleted, and no key is replaced by itself.** The log says `ALERT` with the reason.
 - The agent runs on without keys. Programs that run stay up with their disks. What needs a key waits: a disk that is closed does not open, and programs that need secrets do not start. A node that joined is `silent` and then `unreachable` for the core. On a machine with a core of its own, agent and core still talk over the local socket.
 - It asks the TPM again every 30 s. When the keys open, the agent starts anew by itself.
+- **After several power cuts in a short time a TPM can refuse everything for minutes or hours.** It takes a power cut for a wrong guess if a key below a guarded parent was in use, and the parent that `systemd-creds` makes is guarded. The agent therefore tells the TPM after each use that it is done (`TPM2_Shutdown`), and only a cut in the moment of opening counts. If it happens all the same, the log says so, and the keys open by themselves later. **Do not make new keys then.** Found on 2026-12-22 in a test with 200 faults: before that, every power cut counted, and the third within 1000 s locked the TPM of the test.
 - **The data is not lost.** The keys of the volumes are in OpenBao, and the node gets them again in a new envelope as soon as it has new keys. They are lost only if OpenBao and all its backups are lost as well.
 
 ```

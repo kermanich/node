@@ -15,10 +15,10 @@ const KEY_BYTES: &str = "64";
 pub fn can_encrypt() -> bool {
     sys::run("cryptsetup", &["--version"]).is_ok()
 }
-/// A key as a file for `cryptsetup` that lies in no folder and never on a disk. It goes with this value.
-struct KeyFile(OwnedFd);
+/// A key as a file for a program that lies in no folder and never on a disk. It goes with this value.
+pub struct KeyFile(OwnedFd);
 impl KeyFile {
-    fn new(k: &Hidden) -> Result<KeyFile, String> {
+    pub fn new(k: &Hidden) -> Result<KeyFile, String> {
         let f =
             rustix::fs::memfd_create("key", rustix::fs::MemfdFlags::CLOEXEC).map_err(|e| e.to_string())?;
         let mut f = fs::File::from(f);
@@ -26,7 +26,7 @@ impl KeyFile {
         Ok(KeyFile(f.into()))
     }
     /// Only root and only while we run. No child inherits it.
-    fn path(&self) -> String {
+    pub fn path(&self) -> String {
         format!("/proc/{}/fd/{}", std::process::id(), self.0.as_raw_fd())
     }
 }

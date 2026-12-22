@@ -123,13 +123,18 @@ fn disks_and_what_they_do_not_say() {
     let b = Box_::new("disks");
     b.put("sys/devices/pci0/nvme/nvme0n1/size", "1");
     b.put("sys/devices/virtual/block/dm-0/size", "1");
+    b.put("sys/devices/rbd/0/block/rbd0/size", "1");
     fs::create_dir_all(b.dir.join("sys/block")).unwrap();
-    for (n, to) in [("nvme0n1", "../devices/pci0/nvme/nvme0n1"), ("dm-0", "../devices/virtual/block/dm-0")] {
+    for (n, to) in [
+        ("nvme0n1", "../devices/pci0/nvme/nvme0n1"),
+        ("dm-0", "../devices/virtual/block/dm-0"),
+        ("rbd0", "../devices/rbd/0/block/rbd0"),
+    ] {
         std::os::unix::fs::symlink(to, b.dir.join("sys/block").join(n)).unwrap();
     }
     let mut e = b.eyes();
     let d = e.look(T).disks;
-    assert_eq!(d.len(), 1, "a volume of LVM is no disk: {d:?}");
+    assert_eq!(d.len(), 1, "a volume of LVM is no disk, and an image of Ceph none of this machine: {d:?}");
     assert!(matches!(&d[0].state, Measured::Missing(w) if w.contains("cannot run")) && !d[0].known, "{d:?}");
 
     b.smartctl(0, NVME);

@@ -3,14 +3,16 @@ use crate::{
     changes::{Change, Changes},
     checks,
     copy::{Held, Host, Kept, Msg, Step, Trouble, Worker},
-    ebs::{Cloud, Nvme},
+    ebs::{self, Cloud, Nvme},
     edge::{self, EdgeProxy},
     identity::Identity,
     images::{self, Images},
     joining::Cores,
     log,
+    moving::Moves,
     neighbours::{Far, Neighbours},
     net,
+    rbd::Programs,
     sandbox::Given,
     sandbox::{Sandbox, Slot},
     secrets::{Secrets, find},
@@ -85,20 +87,24 @@ pub struct Node {
     pub identity: Identity,
     pub volumes: Arc<Volumes<Lvm>>,
     /// Disks of the cloud. A volume is either here or there.
-    pub cloud: Arc<Cloud<Nvme>>,
+    pub cloud: Arc<Cloud<Nvme, Programs>>,
     pub traffic: Arc<Mutex<Traffic>>,
     pub front: Arc<Mutex<Front>>,
     /// As last seen. `None` also while nobody has ordered a volume, because the first look makes the pool.
     pub pool: Mutex<Option<Pool>>,
     /// About the machine itself, as last seen.
     pub care: Mutex<Care>,
+    pub desk: crate::updates::Desk,
     changes: Arc<Changes>,
     pub names: Names,
     pub out: Outbox,
     pub edge: EdgeProxy,
+    pub moves: Arc<Moves>,
     pub past: crate::numbers::Past,
     pub sessions: Sessions,
     pub cores: Cores,
+    /// Why keys of this node did not open when the agent started. It starts anew when they do.
+    pub locked: Option<String>,
     pub tunnel: Tunnel,
     pub neighbours: Neighbours,
     slots: Mutex<Slots>,
@@ -127,13 +133,18 @@ impl Node {
         dir(s.run.join("copies"), 0o711)?;
         dir(s.run.join("volumes"), 0o700)?;
         let names = Names::default();
-        let traffic = Traffic::new(&s.data, &s.run, s.hosts_file.clone(), names.clone(), s.node.clone())?;
+        let mut traffic = Traffic::new(&s.data, &s.run, s.hosts_file.clone(), names.clone(), s.node.clone())?;
+        let moves = Arc::new(Moves::new(&s.data)?);
+        traffic.set_speakers_quietly(moves.speakers());
         let front = traffic.front.clone();
         let traffic = Arc::new(Mutex::new(traffic));
         let courier = s.courier();
         let cores = Cores::new(&s.data)?;
         let mut secrets = Secrets::new(&s.data.join(vault::ENVELOPES), courier, &s.installation, &s.node);
         secrets.identity = cores.key.as_ref().ok().map(|k| k.public());
+        // The tunnel's key is made later, and is looked at here only if it is there.
+        let locked = cores.key.as_ref().err().or(secrets.trouble()).cloned();
+        let locked = locked.or_else(|| vault::locked(&s.data));
         let secrets = Arc::new(secrets);
         let freed = read_json(&s.data.join("slots")).unwrap_or_default().unwrap_or_default();
         Ok(Arc::new(Node {
@@ -142,6 +153,7 @@ impl Node {
             cloud: Arc::new(Cloud::new(
                 s.data.join("cloud-volumes"),
                 Nvme { mounts: s.run.join("volumes") },
+                Programs,
                 Box::new(Shelf { dir: s.data.join("volume-keys"), secrets: secrets.clone() }),
             )?),
             volumes: Arc::new(Volumes::new(
@@ -152,15 +164,18 @@ impl Node {
             secrets,
             pool: Mutex::default(),
             care: Mutex::default(),
+            desk: crate::updates::Desk::new(&s.data),
             changes: Changes::new(traffic.clone()),
             traffic,
             front,
             names,
             out: Outbox::default(),
             edge: EdgeProxy::new(&s)?,
+            moves,
             past: Default::default(),
             sessions: Sessions::default(),
             cores,
+            locked,
             tunnel: Tunnel::new(&s.data, &s.run),
             neighbours: Neighbours::default(),
             slots: Mutex::new(Slots { freed, last: FIRST_SLOT - 1, ..Default::default() }),
@@ -464,13 +479,14 @@ impl Node {
             let all: Vec<VersionRef> = [Some(k), of_source].into_iter().flatten().cloned().collect();
             self.volume_keys(&o.volume, &all).await;
         }
-        if let VolumeWant::Attached { key, .. } = &o.want {
-            self.volume_keys(&o.volume, std::slice::from_ref(key)).await;
+        let keys = ebs::keys_of(&o.want);
+        if !keys.is_empty() {
+            self.volume_keys(&o.volume, &keys).await;
         }
         let (v, c) = (self.volumes.clone(), self.cloud.clone());
         let s = sys::blocking(move || match &o.want {
-            VolumeWant::Attached { .. } | VolumeWant::Released => c.order(o),
-            _ => v.order(o),
+            VolumeWant::Exists { .. } | VolumeWant::Trashed | VolumeWant::Destroyed => v.order(o),
+            _ => c.order(o),
         })
         .await;
         if matches!(s.state, VolumeIs::Destroyed | VolumeIs::Released) {
@@ -815,7 +831,10 @@ impl Host for Node {
         tokio::task::block_in_place(|| {
             self.sandbox(copy).take_apart(slot.map(Slot), all).map_err(|e| e.to_string())?;
             self.volumes.detach(copy)?;
-            self.cloud.detach(copy)
+            // With nothing known about them the next round looks at once, and gives back what is not ours.
+            let free = self.cloud.detach(copy)?;
+            self.out.volumes.lock().unwrap().retain(|id, _| !free.contains(id));
+            Ok(())
         })
     }
     async fn forget(&self, s: &CopyState, slot: Option<u8>) {

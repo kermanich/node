@@ -1,6 +1,6 @@
 //! The connection to the core. We dial, say what we hold, and take orders. Nothing here is needed
 //! for what already runs.
-use crate::{edge::Not, joining, log, node::Node, sessions, sys, traffic::Wanted, usage};
+use crate::{edge::Not, joining, log, moving, node::Node, sessions, sys, traffic::Wanted, usage};
 use kermanich_proto::{
     join::CoreAt,
     network::{List, NetworkChange, NetworkState, ServicesChange},
@@ -26,6 +26,7 @@ enum Lane {
     Network(NetworkState),
     NetworkChange(NetworkChange),
     Edge(Edge),
+    Moving(Moving),
 }
 /// A core that is stopped in the middle of a greeting, or has lost its power, says nothing more.
 const ANSWER: Duration = Duration::from_secs(30);
@@ -114,7 +115,8 @@ async fn talk<S: AsyncRead + AsyncWrite + Send + 'static>(n: &Arc<Node>, s: S) -
     let mut link: Link<FromNode, ToNode> = Link::new(s);
     let closed = |_| "closed".to_owned();
     let me = n.clone();
-    let hello = sys::blocking(move || joining::hello(&me.s, me.cores.key.as_ref().ok())).await;
+    let hello = sys::blocking(move || joining::hello(&me.s, me.cores.key.as_ref().ok(), me.locked.as_deref())).await;
+    let networks = hello.networks.clone();
     link.out.send(FromNode::Hello(hello)).await.map_err(closed)?;
     link.out.send(FromNode::Holding(n.holding())).await.map_err(closed)?;
     // Nobody hears anything else, and gives no order, before he has proven to lead.
@@ -150,8 +152,16 @@ async fn talk<S: AsyncRead + AsyncWrite + Send + 'static>(n: &Arc<Node>, s: S) -
     };
     let (rules, proxy) = (queue(), queue());
     let _pulse = Abort(tokio::spawn(usage::keep_telling(n.clone())).abort_handle());
+    let mut look = tokio::time::interval(Duration::from_secs(30));
     loop {
         tokio::select! {
+            // Others hear only the addresses that the core has told them.
+            _ = look.tick(), if n.moves.needed() => {
+                let now = sys::blocking(moving::networks).await;
+                if !now.is_empty() && now != networks {
+                    return Err("this machine has other addresses now, so it says hello again".into());
+                }
+            }
             Some(m) = from.recv() => link.out.send(m).await.map_err(closed)?,
             m = link.inn.recv() => match m {
                 None => return Ok(End::Closed),
@@ -181,8 +191,10 @@ async fn order(n: &Arc<Node>, m: ToNode, rules: &Queue, proxy: &Queue) -> Result
             let n = n.clone();
             tokio::spawn(async move { n.volume(o).await });
         }
+        ToNode::Care(o) => crate::updates::order(n, o),
         ToNode::Services(s) => drop(rules.send(Lane::Services(s))),
         ToNode::Edge(e) => drop(proxy.send(Lane::Edge(e))),
+        ToNode::Moving(m) => drop(rules.send(Lane::Moving(m))),
         ToNode::Session { session, order } => sessions::order(n, session, order),
         ToNode::Refused { why } => return Err(format!("the core refused this node: {why}")),
         ToNode::Keep { copy } => n.keep_running(&copy),
@@ -239,6 +251,22 @@ async fn in_order(n: Arc<Node>, mut orders: mpsc::UnboundedReceiver<Lane>) {
                         false
                     }
                 }
+            }
+            Lane::Moving(m) => {
+                let n = n.clone();
+                sys::blocking(move || {
+                    if let Err(why) = moving::check(&m) {
+                        return log!("addresses that move: kept the list before: {why}");
+                    }
+                    // The others must be heard before we wait for their silence.
+                    let r = n.traffic.lock().unwrap().set_speakers(moving::speakers(&m));
+                    if let Err(e) = r {
+                        log!("ALERT addresses that move: the firewall may keep the other machines out: {e}");
+                    }
+                    n.moves.set(m);
+                })
+                .await;
+                false
             }
             Lane::Edge(e) => {
                 let revision = e.revision;

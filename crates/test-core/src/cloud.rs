@@ -104,7 +104,10 @@ pub async fn disk(c: &Arc<Core>) {
     c.stop(&a.copy);
     c.gone(&a.copy).await;
     is(&v, VolumeIs::Released, 3).await;
-    assert_eq!(sh(&format!("ls /dev/mapper | grep -c {v} || true; grep -c {v} /proc/self/mountinfo || true")), "0\n0");
+    assert_eq!(
+        sh(&format!("ls /dev/mapper | grep -c {v} || true; grep -c {v} /proc/self/mountinfo || true")),
+        "0\n0"
+    );
     assert!(!std::path::Path::new("/var/lib/kermanich-node/volume-keys").join(v.as_str()).exists());
     // Nothing brings it back here, also not a restart of the agent.
     let before = sum(&dev);

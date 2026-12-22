@@ -15,11 +15,13 @@ mod joining;
 mod link;
 mod luks;
 mod mesh;
+mod moving;
 mod neighbours;
 mod net;
 mod node;
 mod numbers;
 mod public;
+mod rbd;
 mod reserve;
 mod sandbox;
 mod seccomp;
@@ -32,9 +34,11 @@ mod sys;
 mod traffic;
 mod tunnel;
 mod unpack;
+mod updates;
 mod usage;
 mod vault;
 mod volumes;
+mod vrrp;
 
 use std::{path::Path, time::Duration};
 
@@ -116,11 +120,13 @@ fn agent() -> Result<(), String> {
         n.recover().await;
         tokio::spawn(dns::keep_serving(n.names.clone(), format!("{}.internal", n.s.installation)));
         tokio::spawn(node::look_after(n.clone()));
-        tokio::spawn(joining::wait_for_keys(n.s.data.clone()));
+        tokio::spawn(joining::wait_for_keys(n.s.data.clone(), n.locked.clone()));
         tokio::spawn(node::look_at_disks(n.clone()));
         tokio::spawn(hardware::keep_looking(n.clone()));
+        tokio::spawn(updates::keep_looking(n.clone()));
         tokio::spawn(neighbours::serve(n.clone()));
         tokio::spawn(neighbours::ask_all(n.clone()));
+        tokio::spawn(moving::look_after(n.clone()));
         if n.s.joined.is_some() {
             let m = n.clone();
             tokio::spawn(async move {
@@ -138,10 +144,12 @@ fn agent() -> Result<(), String> {
         let mut end = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .map_err(|e| e.to_string())?;
         tokio::select! {
-            () = link::keep_connected(n) => {}
-            // Copies, addresses and rules stay as they are.
+            () = link::keep_connected(n.clone()) => {}
+            // Copies, their addresses and rules stay as they are.
             _ = end.recv() => log!("the agent ends, the copies go on"),
         }
+        // What moves between machines goes to another one at once, and not after seconds of silence.
+        sys::blocking(move || n.moves.leave()).await;
         Ok(())
     })
 }

@@ -84,9 +84,10 @@ pub async fn containment(c: &Arc<Core>) {
     // The old entrance for 32-bit programs has calls of its own, such as `socketcall`, which hides the address
     // family behind a pointer. So the filter cannot look at it, and no 32-bit program may run at all.
     if cfg!(target_arch = "x86_64") {
-        let escaped: String = SOCKETCALL.as_bytes().chunks(2).fold(String::new(), |s, b| {
-            s + "\\x" + std::str::from_utf8(b).unwrap()
-        });
+        let escaped: String = SOCKETCALL
+            .as_bytes()
+            .chunks(2)
+            .fold(String::new(), |s, b| s + "\\x" + std::str::from_utf8(b).unwrap());
         let line = format!("printf '{escaped}' > /tmp/old; chmod +x /tmp/old; /tmp/old");
         let (out, code) = run(&line).await;
         println!("a 32-bit program that asks for the crypto code of the kernel: {code:?} {out}");

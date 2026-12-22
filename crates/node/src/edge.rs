@@ -87,6 +87,8 @@ pub struct EdgeProxy {
     coming: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Of the accepted configuration, readable while the next one is tried.
     revision: AtomicU64,
+    /// Ports of the machine lead to it.
+    open: AtomicBool,
     /// Something here needs the proxy, so it has to run.
     needed: AtomicBool,
     /// Calls of `follow`, and how many of them the last round has covered, with its result.
@@ -192,6 +194,7 @@ impl EdgeProxy {
             turned_away: AtomicU64::new(0),
             coming: Mutex::default(),
             revision: AtomicU64::new(0),
+            open: AtomicBool::new(false),
             needed: AtomicBool::new(false),
             asked: AtomicU64::new(0),
             answered: Mutex::new((0, Ok(()))),
@@ -219,10 +222,11 @@ impl EdgeProxy {
                 st.damaged = true;
                 self.needed.store(true, Ordering::Relaxed);
                 let ports = read_json::<EdgePorts>(&self.keep.join("outside")).ok().flatten();
-                if let Some(p) = ports
-                    && let Err(e) = give_ports(&n.traffic, Some(p)).await
-                {
-                    log!("edge proxy: {e}");
+                if let Some(p) = ports {
+                    match give_ports(&n.traffic, Some(p)).await {
+                        Ok(()) => self.open.store(true, Ordering::Relaxed),
+                        Err(e) => log!("edge proxy: {e}"),
+                    }
                 }
                 return;
             }
@@ -347,7 +351,9 @@ impl EdgeProxy {
             https: e.https_port,
         });
         write_json(&self.keep.join("outside"), &ports, 0o600).map_err(|e| e.to_string())?;
-        give_ports(traffic, ports).await
+        give_ports(traffic, ports).await?;
+        self.open.store(ports.is_some(), Ordering::Relaxed);
+        Ok(())
     }
     /// Takes over changed services and copies, and returns when Envoy uses them. Fine as well when
     /// the kernel serves instead. An error means that Envoy refused and goes on as before.
@@ -410,6 +416,13 @@ impl EdgeProxy {
     }
     pub fn state(&self) -> ProxyState {
         self.carries.lock().unwrap().clone()
+    }
+    /// Whether callers from outside get an answer here.
+    pub async fn serves_callers(&self) -> Result<(), String> {
+        if !self.open.load(Ordering::Relaxed) {
+            return Err("there is no route to serve".into());
+        }
+        self.admin("/ready").await.map(drop).map_err(|e| format!("the proxy does not answer: {e}"))
     }
     /// Looks at the proxy all the time. If it does not answer, the kernel takes over.
     pub async fn watch(&self, n: Arc<Node>) {
