@@ -51,6 +51,9 @@ pub type Trouble = (&'static str, String);
 pub enum Msg {
     Assign(Arc<Assignment>),
     Stop,
+    /// The machine is about to go down. It ends as with `Stop`, and nothing is written about it, so it starts again
+    /// with the machine.
+    Rest,
     /// The core still wants this copy here.
     Keep,
     /// Something changed that the copy may be waiting for.
@@ -117,6 +120,7 @@ pub struct Worker<H> {
     /// It was here before this agent. While the machine was off, somebody may have proven that, and
     /// another machine may have its number or its work.
     found: bool,
+    rests: bool,
 }
 enum Next {
     Stop(Option<Held>),
@@ -143,7 +147,7 @@ impl<H: Host> Worker<H> {
             last_output: String::new(),
             at: 0,
         };
-        Worker { h, a, earlier: k.restarts, k, inbox, said, found: false }
+        Worker { h, a, earlier: k.restarts, k, inbox, said, found: false, rests: false }
     }
     pub fn found(self) -> Worker<H> {
         Worker { found: true, ..self }
@@ -193,7 +197,8 @@ impl<H: Host> Worker<H> {
         }
     }
     async fn step(&mut self, s: Step) {
-        if s > self.k.step {
+        // Whoever only rests is not stopping.
+        if s > self.k.step && !(self.rests && s == Step::Stopping) {
             self.k.step = s;
             self.save().await;
         }
@@ -201,13 +206,20 @@ impl<H: Host> Worker<H> {
     async fn save(&self) {
         let _ = self.h.save(&self.a.copy, &self.k).await;
     }
-    /// Takes in everything that has arrived. True when the copy has to stop.
+    /// Takes in everything that has arrived. True when the copy has to stop, or to rest: see `rests`.
     fn told_to_stop(&mut self, m: Option<Msg>) -> bool {
         let mut next = m;
         loop {
             match next {
                 Some(Msg::Assign(a)) if a.revision > self.a.revision => self.a = a,
-                Some(Msg::Stop) => return true,
+                Some(Msg::Stop) => {
+                    self.rests = false;
+                    return true;
+                }
+                Some(Msg::Rest) if self.k.step < Step::Finished => {
+                    self.rests = true;
+                    return true;
+                }
                 _ => {}
             }
             match self.inbox.try_recv() {
@@ -237,6 +249,10 @@ impl<H: Host> Worker<H> {
             if self.k.step == Step::Finished {
                 return self.finished().await;
             }
+            if self.rests {
+                self.rest(held.take()).await;
+                continue;
+            }
             let h = match held.take() {
                 Some(h) => h,
                 None if self.k.step == Step::Running && self.a.restart != Restart::Always => {
@@ -256,11 +272,16 @@ impl<H: Host> Worker<H> {
                         continue;
                     }
                     Err((reason, text)) => {
-                        failures += 1;
                         self.say(Phase::Waiting, reason, &text);
-                        if self.pause(Duration::from_secs(1 << (failures - 1).min(6)).min(MINUTE), true).await
-                        {
+                        let (pause, begin) =
+                            (Duration::from_secs(1 << failures.min(6)).min(MINUTE), Instant::now());
+                        if self.pause(pause, true).await {
                             self.step(Step::Stopping).await;
+                        }
+                        // Only a wait that was not cut short makes the next one longer. After a start of the
+                        // machine news come many times a second, and they must not use up all the short ones.
+                        if begin.elapsed() >= pause {
+                            failures += 1;
                         }
                         continue;
                     }
@@ -294,7 +315,7 @@ impl<H: Host> Worker<H> {
                 () = sleep_until(until) => return self.told_to_stop(None),
                 m = self.inbox.recv() => {
                     let closed = m.is_none();
-                    let woken = wake && !matches!(m, Some(Msg::Stop));
+                    let woken = wake && !matches!(m, Some(Msg::Stop | Msg::Rest));
                     if self.told_to_stop(m) {
                         return true;
                     }
@@ -549,6 +570,33 @@ impl<H: Host> Worker<H> {
                 return;
             }
         }
+    }
+    /// Ends the programs and keeps everything else, until the machine starts again or the core says `Stop`.
+    async fn rest(&mut self, held: Option<Held>) {
+        let served = std::mem::take(&mut self.k.ready);
+        self.h.traffic(&self.a.copy.clone(), Some(false)).await;
+        if let Some(mut h) = held {
+            self.say(Phase::Leaving, "", "the UPS is nearly empty");
+            if served {
+                sleep(SETTLE).await;
+            }
+            let mut status = held_status(&mut h.status);
+            self.end(&h, &mut status).await;
+        }
+        self.say(
+            Phase::Waiting,
+            crate::ups::RESTS,
+            "it starts again with the machine, because the UPS is nearly empty",
+        );
+        while self.rests {
+            match self.inbox.recv().await {
+                Some(Msg::Assign(a)) if a.revision > self.a.revision => self.a = a,
+                Some(Msg::Stop) => self.rests = false,
+                Some(_) => {}
+                None => std::future::pending().await,
+            }
+        }
+        self.step(Step::Stopping).await;
     }
     /// Report, leave the service rules, signal, kill, and only then "gone".
     async fn stop(&mut self, held: Option<Held>) {

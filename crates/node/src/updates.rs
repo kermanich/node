@@ -205,6 +205,9 @@ fn plain(p: &Package) -> bool {
 
 /// An order of the core. It comes again until the facts say that it was done, so doing it twice must be nothing.
 pub fn order(n: &Arc<Node>, o: CareOrder) {
+    if let CareOrder::Down { step } = o {
+        return crate::ups::ordered(n, step);
+    }
     let n = n.clone();
     tokio::spawn(async move {
         let id = match &o {
@@ -212,6 +215,7 @@ pub fn order(n: &Arc<Node>, o: CareOrder) {
                 id.clone()
             }
             CareOrder::Reboot { id, .. } => id.clone(),
+            CareOrder::Down { .. } => return,
         };
         let desk = &n.desk;
         let Ok(_one) = desk.busy.try_lock() else { return };
@@ -263,6 +267,7 @@ fn act(o: &CareOrder) -> Result<(), String> {
             log!("the machine starts again, as the core has ordered");
             sys::run("systemctl", &["reboot"]).map(|_| ())
         }
+        CareOrder::Down { .. } => Ok(()),
     }
 }
 

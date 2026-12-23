@@ -6,7 +6,7 @@ use rustix::mount::MountAttrFlags as M;
 use std::{
     fs, io,
     os::fd::{AsRawFd, OwnedFd},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 const KEY_BYTES: &str = "64";
@@ -174,7 +174,7 @@ pub fn usable(code: Option<i32>) -> Result<(), String> {
     }
 }
 /// Repairs what a power failure left, and mounts it.
-pub fn mount(device: &str, filesystem: &str, at: &PathBuf) -> Result<(), String> {
+pub fn mount(device: &str, filesystem: &str, at: &Path) -> Result<(), String> {
     let (code, out, why) = sys::outcome(sys::LONG, "e2fsck", &["-p", device])?;
     usable(code).map_err(|e| format!("{e}: {} {}", out.trim(), why.trim()))?;
     sys::mount_new(filesystem, at, &[("source", device)], M::MOUNT_ATTR_NOSUID | M::MOUNT_ATTR_NODEV)

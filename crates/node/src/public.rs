@@ -97,7 +97,7 @@ mod tests {
             rules: vec![],
             certificates,
         };
-        Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![host], tracing: None }
+        Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![host], tracing: None, allow: None }
     }
     #[tokio::test]
     async fn the_old_one_stays_until_the_new_one_is_here() {

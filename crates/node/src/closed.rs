@@ -4,7 +4,9 @@
 //! Packets of a permitted direction are looked up one by one, so a permission that is taken back also
 //! ends open connections. Only answers rest on the connection.
 use crate::{
-    edge, net,
+    edge,
+    moving::Speakers,
+    net,
     traffic::{Picture, View, shares},
     tunnel,
 };
@@ -272,6 +274,7 @@ pub fn rules(p: &Picture) -> Rules {
 \t\tiifname {{ \"kc*\", \"{tunnel}\" }} ct direction reply ct state {{ established, related }} accept
 \t\tiifname {{ \"kc*\", \"{tunnel}\" }} ct state related accept
 \t\tiifname \"{tunnel}\" ip saddr @nodes ip daddr {me} tcp dport {} accept
+\t\tiifname \"{tunnel}\" ip saddr @nodes ip daddr {me} icmp type echo-request accept
 \t\tiifname {{ \"kc*\", \"{tunnel}\" }} jump permitted
 \t\t{stranger}
 \t\tiifname {{ \"kc*\", \"{tunnel}\" }} goto refuse
@@ -285,27 +288,35 @@ pub fn rules(p: &Picture) -> Rules {
     }
     Rules { sets: sets.concat(), allowed, host }
 }
-/// Machines that share addresses hear each other, and nobody else with this protocol. This stands before
-/// everything that lets answers in, because these messages belong to no connection.
-fn vrrp(speakers: &BTreeSet<IpAddr>) -> String {
+/// Machines that share addresses hear each other, and routers may say that they are there (BFD, RFC 5881). Nobody
+/// else is heard. This stands before everything that lets answers in, because these messages belong to no
+/// connection.
+fn vrrp(speakers: &Speakers) -> String {
     let mut t = String::new();
-    let list = |six: bool| {
-        let l: Vec<String> = speakers.iter().filter(|a| a.is_ipv6() == six).map(IpAddr::to_string).collect();
+    let list = |of: &BTreeSet<IpAddr>, six: bool| {
+        let l: Vec<String> = of.iter().filter(|a| a.is_ipv6() == six).map(IpAddr::to_string).collect();
         (!l.is_empty()).then(|| l.join(", "))
     };
     let n = crate::vrrp::PROTOCOL;
-    if let Some(l) = list(false) {
+    if let Some(l) = list(&speakers.machines, false) {
         let to = crate::vrrp::GROUP;
         let _ = writeln!(t, "\t\tip saddr {{ {l} }} ip daddr {to} ip protocol {n} ip ttl 255 accept");
     }
-    if let Some(l) = list(true) {
+    if let Some(l) = list(&speakers.machines, true) {
         let to = crate::vrrp::GROUP6;
         let _ = writeln!(t, "\t\tip6 saddr {{ {l} }} ip6 daddr {to} ip6 nexthdr {n} ip6 hoplimit 255 accept");
+    }
+    let port = crate::bgp::BFD;
+    if let Some(l) = list(&speakers.routers, false) {
+        let _ = writeln!(t, "\t\tip saddr {{ {l} }} udp dport {port} ip ttl 255 accept");
+    }
+    if let Some(l) = list(&speakers.routers, true) {
+        let _ = writeln!(t, "\t\tip6 saddr {{ {l} }} udp dport {port} ip6 hoplimit 255 accept");
     }
     t + &format!("\t\tmeta l4proto {n} counter name refused drop\n")
 }
 /// The machine itself: closed for everything that comes in, except what keeps it on the network.
-fn machine(open: &[HostPort], speakers: &BTreeSet<IpAddr>) -> String {
+fn machine(open: &[HostPort], speakers: &Speakers) -> String {
     let mut t = vrrp(speakers);
     let _ = write!(
         t,
@@ -369,7 +380,11 @@ mod tests {
         let (local, far) = (BTreeMap::<Id, Local>::new(), BTreeMap::<Id, Far>::new());
         let view = View { local: &local, far: &far, node: &id(1), known: None };
         let proxied = Proxied::new();
-        let speakers = &["10.0.0.2", "10.0.0.3", "fe80::2"].map(|a| a.parse().unwrap()).into();
+        let all = |l: &[&str]| l.iter().map(|a| a.parse().unwrap()).collect();
+        let speakers = &Speakers {
+            machines: all(&["10.0.0.2", "10.0.0.3", "fe80::2"]),
+            routers: all(&["10.0.0.254", "fd00::1"]),
+        };
         let p =
             Picture { services: &[], view, network: s, own: &own, edge: None, speakers, proxied: &proxied };
         ruleset(&p, "x")
@@ -385,6 +400,9 @@ mod tests {
         let nobody = at("meta l4proto 112 counter name refused drop");
         assert!(four < six && six < nobody && nobody < at("iifname \"lo\" accept"));
         assert_eq!(t.matches(" 112 ").count(), 3, "{t}");
+        let router = at("ip saddr { 10.0.0.254 } udp dport 3784 ip ttl 255 accept");
+        assert!(router.max(at("ip6 saddr { fd00::1 } udp dport 3784 ip6 hoplimit 255 accept")) < nobody);
+        assert_eq!(t.matches("3784").count(), 2, "{t}");
         let open = text(&NetworkState { host: None, ..state(vec![]) });
         assert!(!open.contains(" 112 "), "the machine's own firewall is left alone");
     }

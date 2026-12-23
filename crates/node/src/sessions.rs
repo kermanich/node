@@ -81,7 +81,8 @@ pub fn order(n: &Arc<Node>, session: Id, o: SessionOrder) {
             }
             return;
         }
-        if !matches!(o, SessionOrder::Logs { .. } | SessionOrder::Exec { .. }) {
+        if !matches!(o, SessionOrder::Logs { .. } | SessionOrder::Exec { .. } | SessionOrder::Connect { .. })
+        {
             return; // Too late: it ended already.
         }
         if all.len() >= MOST {
@@ -102,6 +103,7 @@ pub fn order(n: &Arc<Node>, session: Id, o: SessionOrder) {
                     let size = terminal.then(|| size.unwrap_or(Size { rows: 24, cols: 80 }));
                     exec(&n, &session, &copy, &container, &command, size, &room, from).await
                 }
+                SessionOrder::Connect { copy, port } => connect(&n, &session, &copy, port, &room, from).await,
                 _ => Err("this session does not exist".into()),
             }
         };
@@ -182,6 +184,43 @@ async fn show_logs(
     tokio::select! {
         r = show => r,
         () = left => Ok((None, "closed".into())),
+    }
+}
+
+/// From the network of the machine, like the checks of a copy.
+async fn connect(
+    n: &Arc<Node>,
+    session: &Id,
+    copy: &Id,
+    port: u16,
+    room: &Room,
+    mut from: mpsc::Receiver<SessionOrder>,
+) -> Result<Ended, String> {
+    let at =
+        n.out.copies.lock().unwrap().get(copy).filter(|s| s.phase == Phase::Running).and_then(|s| s.address);
+    let at = at.ok_or_else(|| format!("copy {copy} is not running"))?;
+    let s = timeout(Duration::from_secs(5), tokio::net::TcpStream::connect((at, port))).await;
+    let s = s.map_err(|_| format!("port {port} of the copy does not answer"))?;
+    let s = s.map_err(|e| format!("port {port} of the copy: {e}"))?;
+    let _ = s.set_nodelay(true);
+    let (r, mut w) = s.into_split();
+    let feed = async {
+        while let Some(o) = from.recv().await {
+            match o {
+                SessionOrder::Input(b) => {
+                    // A program that has closed still sends what it had to say.
+                    let _ = w.write_all(&b).await;
+                    n.out.send(event(session, SessionEvent::Taken(cost(b.len()))));
+                }
+                SessionOrder::EndOfInput => drop(w.shutdown().await),
+                _ => {}
+            }
+        }
+    };
+    tokio::select! {
+        () = pass(n, session, false, r, room) => Ok((Some(0), String::new())),
+        () = feed => Ok((None, "closed".into())),
+        () = sleep(LIMIT) => Err(OVER.into()),
     }
 }
 

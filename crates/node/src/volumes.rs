@@ -8,11 +8,14 @@
 //!
 //! Snapshots lie in the same pool and share their blocks with the volume, until one of both changes. They are
 //! no backup. When the pool fills up they go first, because a full pool stops every volume of the machine.
+//!
+//! An image of Ceph has a pool of its own, inside of its LUKS (`Lvm::inside`), with the same rules.
 use crate::{
     log,
     luks::{self, Content},
     settings::Settings,
     sys,
+    trim::{Early, Room, Step, Trim},
 };
 use kermanich_hold::plan::{read_json, write_json};
 use kermanich_model::Id;
@@ -22,14 +25,19 @@ use kermanich_proto::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
+    time::Duration,
 };
+
+// Used by the tests on real disks, and by captures as soon as they are here.
+#[allow(dead_code)]
+pub mod copies;
 
 const POOL: &str = "pool";
 /// Percent. From here on nothing new is promised, also where more was promised than there is.
@@ -93,7 +101,7 @@ pub trait Keys: Send + Sync {
 }
 
 /// The disk side, replaced in tests.
-pub trait Disks: Send + Sync {
+pub trait Disks: Trim {
     /// Usable and used room.
     fn pool(&self) -> Result<Pool, String>;
     /// Names and sizes of all volumes.
@@ -112,6 +120,18 @@ pub trait Disks: Send + Sync {
     fn mount(&self, name: &str, filesystem: &str, key: Option<&Hidden>) -> Result<PathBuf, String>;
     /// Unmounts and closes the device. The kernel refuses while anybody uses it.
     fn unmount(&self, name: &str) -> Result<(), String>;
+    /// Switches a snapshot on to be read, and says where it is. `let_be` switches it off again.
+    fn read(&self, snapshot: &str) -> Result<String, String>;
+    fn let_be(&self, snapshot: &str) -> Result<(), String>;
+    /// Creates `name` with everything that can be read from `source`, as complete as `create`. It stops when
+    /// `go_on` says so.
+    fn fill_from(
+        &self,
+        name: &str,
+        bytes: u64,
+        source: &str,
+        go_on: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String>;
 }
 
 /// Each volume has a lock of its own, because work on one may take hours or hang with its disk. Copies
@@ -126,11 +146,11 @@ pub struct Volumes<D> {
     /// Room for volumes that are being made or grow at the moment.
     coming: Mutex<BTreeMap<String, u64>>,
 }
-fn name(id: &Id) -> String {
+pub fn name(id: &Id) -> String {
     format!("vol-{id}")
 }
 
-fn snap(id: &Id, at: u64) -> String {
+pub fn snap(id: &Id, at: u64) -> String {
     format!("snap-{id}-{at}")
 }
 /// The volume and the time in the name of a snapshot.
@@ -138,7 +158,7 @@ fn read_snap(name: &str) -> Option<(Id, u64)> {
     let (id, at) = name.strip_prefix("snap-")?.rsplit_once('-')?;
     Some((Id::parse(id)?, at.parse().ok()?))
 }
-fn snapshots(there: &BTreeMap<String, u64>, id: &Id) -> Vec<u64> {
+pub fn snapshots(there: &BTreeMap<String, u64>, id: &Id) -> Vec<u64> {
     let mut l: Vec<u64> =
         there.keys().filter_map(|n| read_snap(n)).filter(|s| s.0 == *id).map(|s| s.1).collect();
     l.sort_unstable();
@@ -154,6 +174,79 @@ fn due(rule: Option<&SnapshotRule>, have: &[u64], now: u64) -> (Option<u64>, boo
     // One from the future is from a clock that was wrong, and must not stop the next ones.
     let last = have.iter().copied().rfind(|t| *t <= now);
     (over, rule.is_some_and(|r| last.is_none_or(|t| t.saturating_add(r.every) <= now)))
+}
+
+/// What a look at a pool found.
+pub struct Look {
+    pub there: BTreeMap<String, u64>,
+    /// In percent. 0 when nobody has to know.
+    pub used: u8,
+    oldest: Option<(Id, u64)>,
+}
+impl Look {
+    /// `ruled`: a volume in this pool has a rule for snapshots.
+    pub fn at(disks: &impl Disks, ruled: bool) -> Result<Look, String> {
+        let there = disks.list()?;
+        let oldest = there.keys().filter_map(|n| read_snap(n)).min_by_key(|s| s.1);
+        let used = if oldest.is_some() || ruled { disks.pool()?.used } else { 0 };
+        Ok(Look { there, used, oldest })
+    }
+    pub fn of(&self, id: &Id) -> Vec<u64> {
+        snapshots(&self.there, id)
+    }
+    /// How full it is, if snapshots can do something about it.
+    pub fn watched(&self) -> u8 {
+        if self.oldest.is_some() { self.used } else { 0 }
+    }
+    /// Lets the oldest snapshot go if the pool is nearly full. At most one: how much room it gave is known only
+    /// afterwards.
+    pub fn make_room(&self, disks: &impl Disks) -> Result<Option<Id>, String> {
+        let Some((id, at)) = self.oldest.as_ref().filter(|_| self.used >= TIGHT) else { return Ok(None) };
+        let used = self.used;
+        log!("ALERT the disk for volumes is {used} % full: the oldest snapshot goes, {at} of volume {id}");
+        disks.remove(&snap(id, *at))?;
+        Ok(Some(id.clone()))
+    }
+    /// Removes the snapshot of this volume that is over, and makes the one that is due. Did something change?
+    pub fn tend(&self, disks: &impl Disks, id: &Id, rule: Option<&SnapshotRule>, now: u64) -> bool {
+        let (over, next) = due(rule, &self.of(id), now);
+        let next = next && self.used < CROWDED && self.there.contains_key(&name(id));
+        let work = || {
+            over.map_or(Ok(()), |at| disks.remove(&snap(id, at)))?;
+            if next { disks.snapshot(&name(id), &snap(id, now)) } else { Ok(()) }
+        };
+        // One volume with a problem does not take the snapshots of the others.
+        if let Err(e) = work() {
+            log!("snapshots of volume {id}: {e}");
+        }
+        next || over.is_some()
+    }
+}
+/// A person asked for a snapshot. Gives what they have to hear, and nothing when it is there.
+pub fn take_one(disks: &impl Disks, id: &Id) -> Result<String, String> {
+    let used = disks.pool()?.used;
+    if used >= CROWDED {
+        return Ok(format!("no snapshot was made: the disk for volumes is {used} % full"));
+    }
+    let at = kermanich_hold::logs::now_ms() / 1000;
+    if disks.list()?.contains_key(&snap(id, at)) {
+        return Ok(String::new());
+    }
+    let r = disks.snapshot(&name(id), &snap(id, at));
+    Ok(r.err().map(|e| format!("no snapshot was made: {e}")).unwrap_or_default())
+}
+/// What a volume with a rule says about a pool that is so full.
+pub fn crowded(used: u8) -> Option<String> {
+    let text = "the disk for volumes is nearly full: no new snapshots, and old ones may go early";
+    (used >= CROWDED).then(|| text.into())
+}
+/// Nothing may hold a snapshot from here on, because it has to go.
+pub fn tight(used: u8) -> bool {
+    used >= TIGHT
+}
+/// Does somebody have to look every second?
+pub fn watched(used: u8) -> bool {
+    used >= WATCHED
 }
 
 impl<D: Disks> Volumes<D> {
@@ -216,24 +309,16 @@ impl<D: Disks> Volumes<D> {
     }
     /// Is it so full that somebody has to look every second?
     pub fn hurry(&self) -> bool {
-        self.used.load(Ordering::Relaxed) >= WATCHED
+        watched(self.used.load(Ordering::Relaxed))
     }
     /// Lets snapshots go that are over, and makes those that are due. Gives the volumes where that changed
-    /// something. At most one goes in a round: how much room it gave is known only afterwards.
+    /// something.
     pub fn round(&self, now: u64) -> Result<Vec<Id>, String> {
-        let there = self.disks.list()?;
-        let oldest = there.keys().filter_map(|n| read_snap(n)).min_by_key(|s| s.1);
-        let used = if oldest.is_some() || self.all().iter().any(|id| self.has_rule(id)) {
-            self.disks.pool()?.used
-        } else {
-            0
-        };
-        self.used.store(if oldest.is_some() { used } else { 0 }, Ordering::Relaxed);
-        if let Some((id, at)) = oldest.filter(|_| used >= TIGHT) {
-            log!(
-                "ALERT the disk for volumes is {used} % full: the oldest snapshot goes, {at} of volume {id}"
-            );
-            self.disks.remove(&snap(&id, at))?;
+        let look = Look::at(&self.disks, self.all().iter().any(|id| self.has_rule(id)))?;
+        self.used.store(look.watched(), Ordering::Relaxed);
+        // Room of deleted files comes back first. Nobody waits here: this is asked again with the next look.
+        let first = look.watched() >= TIGHT && self.disks.early().first(look.used);
+        if !first && let Some(id) = look.make_room(&self.disks)? {
             return Ok(vec![id]);
         }
         let mut changed = vec![];
@@ -245,21 +330,18 @@ impl<D: Disks> Volumes<D> {
             if !k.existed || k.trashed || !matches!(k.order.want, VolumeWant::Exists { .. }) {
                 continue;
             }
-            let (over, next) = due(k.rule(), &snapshots(&there, &id), now);
-            let next = next && used < CROWDED && there.contains_key(&name(&id));
-            let work = || {
-                over.map_or(Ok(()), |at| self.disks.remove(&snap(&id, at)))?;
-                if next { self.disks.snapshot(&name(&id), &snap(&id, now)) } else { Ok(()) }
-            };
-            // One volume with a problem does not take the snapshots of the others.
-            if let Err(e) = work() {
-                log!("snapshots of volume {id}: {e}");
-            }
-            if next || over.is_some() {
+            if look.tend(&self.disks, &id, k.rule(), now) {
                 changed.push(id.clone());
             }
         }
         Ok(changed)
+    }
+    /// Calls `f` with the disks while this volume cannot go away. `None`: no copy uses it, so it is not mounted.
+    pub fn while_used<R>(&self, id: &Id, f: impl FnOnce(&D) -> R) -> Option<R> {
+        let lock = self.lock(id);
+        let _one = lock.lock().unwrap();
+        let used = matches!(self.known(id), Ok(Some(k)) if k.held_by.is_some());
+        used.then(|| f(&self.disks))
     }
     fn has_rule(&self, id: &Id) -> bool {
         matches!(self.known(id), Ok(Some(k)) if k.rule().is_some())
@@ -272,17 +354,7 @@ impl<D: Disks> Volumes<D> {
         }
         k.taken = take;
         self.write(k)?;
-        let id = &k.order.volume;
-        let used = self.disks.pool()?.used;
-        if used >= CROWDED {
-            return Ok(format!("no snapshot was made: the disk for volumes is {used} % full"));
-        }
-        let at = kermanich_hold::logs::now_ms() / 1000;
-        if self.disks.list()?.contains_key(&snap(id, at)) {
-            return Ok(String::new());
-        }
-        let r = self.disks.snapshot(&name(id), &snap(id, at));
-        Ok(r.err().map(|e| format!("no snapshot was made: {e}")).unwrap_or_default())
+        take_one(&self.disks, &k.order.volume)
     }
     fn open(&self, k: &Known) -> Result<Option<Hidden>, String> {
         if !k.encrypted {
@@ -304,6 +376,7 @@ impl<D: Disks> Volumes<D> {
             text,
             encrypted: None,
             snapshots: None,
+            trim: None,
         };
         let mut k = match self.known(&o.volume) {
             Ok(Some(k)) if k.order.revision > o.revision => return self.state_now(&o.volume),
@@ -339,7 +412,7 @@ impl<D: Disks> Volumes<D> {
         };
         let (state, text) = r.unwrap_or_else(|e| (VolumeIs::Failed, e));
         let snapshots = self.disks.list().ok().map(|t| snapshots(&t, id));
-        VolumeState { volume: id.clone(), revision, state, text, encrypted, snapshots }
+        VolumeState { volume: id.clone(), revision, state, text, encrypted, snapshots, trim: None }
     }
     fn carry_out(&self, k: &mut Known) -> Result<(VolumeIs, String), String> {
         let id = k.order.volume.clone();
@@ -388,9 +461,8 @@ impl<D: Disks> Volumes<D> {
                     self.write(k)?;
                 }
                 let mut text = self.wish(k)?;
-                if text.is_empty() && k.rule().is_some() && self.used.load(Ordering::Relaxed) >= CROWDED {
-                    text = "the disk for volumes is nearly full: no new snapshots, and old ones may go early"
-                        .into();
+                if text.is_empty() && k.rule().is_some() {
+                    text = crowded(self.used.load(Ordering::Relaxed)).unwrap_or_default();
                 }
                 Ok((VolumeIs::Ready, text))
             }
@@ -518,8 +590,18 @@ impl<D: Disks> Volumes<D> {
 }
 
 /// LVM through its own programs, which hold the locks and write the metadata backups.
+///
+/// What every command is told, and why:
+/// - **What it does not see.** LVM reads every disk that it sees, also the open LUKS device on a volume, and an image of
+///   Ceph. If that volume is stopped, or the cluster does not answer, it waits there for ever, whatever it was asked
+///   about. So commands for local volumes do not see what is ours above them, nor images (`hides`). Commands for the
+///   pool in an image see only that one device (`--devices`).
+/// - `--auto-repair` for `thin_check`: after a power cut the pool can count blocks as used that belong to nobody. LVM then
+///   refuses the whole pool. This gives back such blocks, and nothing else: with any other error it changes nothing and
+///   refuses (thin-provisioning-tools 1.1.0, `src/pdata/space_map/checker.rs`).
 pub struct Lvm {
     group: Option<String>,
+    inside: Option<Inside>,
     data: PathBuf,
     /// Folder where volumes are mounted.
     mounts: PathBuf,
@@ -527,15 +609,144 @@ pub struct Lvm {
     promise: f64,
     /// Group and pool were checked since the start.
     checked: Mutex<bool>,
+    /// Shared by the commands that make or remove something in the pool. `heal` has it alone.
+    changes: RwLock<()>,
+    early: Early,
+    /// What the settings of LVM on this machine say, read once.
+    machine: OnceLock<OfMachine>,
+    /// LVM may still have a message for the pool written down that the pool has had. See `settle`.
+    stale: AtomicBool,
+    /// Devices of the pool that LVM does not know, as a person was told.
+    lost: Mutex<Vec<u64>>,
+}
+#[derive(Debug)]
+struct OfMachine {
+    /// The two lists of what LVM may see, if a person has set them: `filter` and `global_filter`.
+    filters: [Option<String>; 2],
+    /// Where LVM keeps its locks.
+    locks: PathBuf,
+}
+/// A pool for one volume, on the open device of its image.
+#[derive(Clone, Debug)]
+struct Inside {
+    device: String,
+    room: Shares,
+}
+/// How much of an image is for what. The pool has twice the size of the volume, so without snapshots it can never
+/// be full, and a full volume leaves as much again for what they hold. Ceph takes only what is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shares {
+    volume: u64,
+    pool: u64,
+    map: u64,
+}
+const EXTENT: u64 = 4 << 20;
+impl Shares {
+    pub fn of(bytes: u64) -> Shares {
+        let volume = bytes.max(1).next_multiple_of(EXTENT);
+        // 16 bytes for each block of 64 KiB would do for one volume. This is enough for sixteen that share nothing.
+        let map = (volume * 2 / 256).next_multiple_of(EXTENT).clamp(2 * EXTENT, 15 << 30);
+        Shares { volume, pool: volume * 2, map }
+    }
+    pub fn volume(&self) -> u64 {
+        self.volume
+    }
+    #[cfg(test)]
+    pub fn pool(&self) -> u64 {
+        self.pool
+    }
+    #[cfg(test)]
+    pub fn map(&self) -> u64 {
+        self.map
+    }
+    /// The whole image: LUKS, the label of LVM, the pool, its map, and the spare map that LVM repairs with.
+    pub fn image(&self) -> u64 {
+        LUKS_BYTES + self.pool + 2 * self.map + 4 * EXTENT
+    }
+}
+/// The groups in images belong to this system and not to the machine. So no other LVM command here changes them or
+/// switches them on, whether a person, udev or the start of the machine runs it (`man lvmsystemid`).
+const SYSTEM: &str = "kermanich-volume";
+/// In the data folder, while the file for volumes is taken away. Written after a look into it.
+const EMPTY: &str = "volumes.empty";
+/// `lvs -o lv_name,pool_lv`: what lies in our pool.
+fn in_pool(lvs: &str) -> Vec<String> {
+    let one = |l: &str| l.trim().split_once('|').filter(|(_, pool)| *pool == POOL).map(|(n, _)| n.to_owned());
+    lvs.lines().filter_map(one).collect()
 }
 impl Lvm {
+    /// The pool of the volume `name`, on `device`, which is open here and nowhere else.
+    pub fn inside(name: &str, device: String, bytes: u64, mounts: PathBuf) -> Lvm {
+        Lvm {
+            group: Some(format!("kermanich-{name}")),
+            inside: Some(Inside { device, room: Shares::of(bytes) }),
+            data: PathBuf::new(),
+            mounts,
+            promise: 1.0,
+            checked: Mutex::new(false),
+            changes: RwLock::default(),
+            early: Early::default(),
+            stale: AtomicBool::new(true),
+            lost: Mutex::default(),
+            machine: OnceLock::new(),
+        }
+    }
+    /// The one in a file.
+    #[cfg(test)]
+    pub fn for_tests(data: PathBuf) -> Lvm {
+        let mounts = data.join("volumes");
+        Lvm {
+            inside: None,
+            group: None,
+            data,
+            mounts,
+            promise: 1.0,
+            checked: Mutex::new(false),
+            changes: RwLock::default(),
+            early: Early::default(),
+            stale: AtomicBool::new(true),
+            lost: Mutex::default(),
+            machine: OnceLock::new(),
+        }
+    }
+    /// Is this the pool for a volume of that size?
+    pub fn is_for(&self, bytes: u64) -> bool {
+        self.inside.as_ref().is_some_and(|i| i.room == Shares::of(bytes))
+    }
+    /// Runs one of the programs of LVM.
+    pub fn lvm(&self, program: &str, args: &[&str]) -> Result<String, String> {
+        self.lvm_for(Duration::from_secs(120), program, args)
+    }
+    fn lvm_for(&self, limit: Duration, program: &str, args: &[&str]) -> Result<String, String> {
+        let check = r#"global{thin_check_options=["-q","--auto-repair"]}"#;
+        let Some(i) = &self.inside else {
+            let config = format!(
+                "{check} {}",
+                hides(&self.machine().filters, &images(Path::new("/sys/bus/rbd/devices")))
+            );
+            return sys::run_for(limit, program, &[&["--config", &config], args].concat());
+        };
+        let locks = self.locks();
+        fs::create_dir_all(&locks).map_err(|e| format!("{}: {e}", locks.display()))?;
+        let config = format!(
+            r#"{check} global{{locking_dir="{}" system_id_source="lvmlocal"}} local{{system_id="{SYSTEM}"}} activation{{monitoring=0}} backup{{backup=0 archive=0}}"#,
+            locks.display()
+        );
+        sys::run_for(limit, program, &[&["--devices", &i.device, "--config", &config], args].concat())
+    }
     pub fn new(s: &Settings) -> Lvm {
         Lvm {
+            inside: None,
             group: s.volume_group.clone(),
             data: s.data.clone(),
             mounts: s.run.join("volumes"),
             promise: s.volumes_promise,
             checked: Mutex::new(false),
+            changes: RwLock::default(),
+            early: Early::default(),
+            stale: AtomicBool::new(true),
+            lost: Mutex::default(),
+            machine: OnceLock::new(),
         }
     }
     fn group(&self) -> &str {
@@ -545,33 +756,365 @@ impl Lvm {
         // The name under which the kernel lists mounts. LVM compares exactly this one.
         format!("/dev/mapper/{}-{}", self.group().replace('-', "--"), name.replace('-', "--"))
     }
+    fn machine(&self) -> &OfMachine {
+        self.machine.get_or_init(|| {
+            // Reads only the settings, and no disk.
+            let set = |what: &str| {
+                let t = sys::run("lvmconfig", &[what]).ok()?;
+                Some(t.trim().split_once('=')?.1.trim().to_owned())
+            };
+            let dir = sys::run("lvmconfig", &["--type", "full", "global/locking_dir"]).ok();
+            let dir =
+                dir.as_ref().and_then(|t| t.trim().split_once('=')).map(|t| t.1.trim().trim_matches('"'));
+            OfMachine {
+                filters: [set("devices/filter"), set("devices/global_filter")],
+                locks: dir.filter(|d| d.starts_with('/')).unwrap_or("/run/lock/lvm").into(),
+            }
+        })
+    }
+    /// The lock that LVM itself takes while it works on this group (`lib/locking/file_locking.c`). Who has it knows that
+    /// no command is in the middle of something, ours or that of a person, and that one that was killed is really gone.
+    fn no_command_runs(&self) -> Result<fs::File, String> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = self.locks();
+        let at = dir.join(format!("V_{}", self.group()));
+        let failed = |e: io::Error| format!("{}: {e}", at.display());
+        fs::create_dir_all(&dir).map_err(failed)?;
+        for _ in 0..100 {
+            let f = fs::File::options().create(true).append(true).read(true).open(&at).map_err(failed)?;
+            // LVM deletes the file when it is done, so the lock counts only on the one that is there now.
+            if rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_ok()
+                && let (Ok(a), Ok(b)) = (f.metadata(), fs::metadata(&at))
+                && (a.dev(), a.ino()) == (b.dev(), b.ino())
+            {
+                return Ok(f);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err("an LVM command still works on this group".into())
+    }
+    /// Lets go on what a command that was killed has stopped. Until then the program on it hangs. Only with `dmsetup`,
+    /// which asks the kernel and reads no disk. Gives the names of those that LVM has to look at again.
+    ///
+    /// Going on is right whatever that command wanted: a stopped device has lost nothing, and all it does is to hold
+    /// writes back. If the command has loaded a new table and not switched to it, that one is thrown away. The one in
+    /// use is what everything on the disk was written with, and the new one may be of a change that LVM never wrote
+    /// down. If it did, LVM loads it again from its own record afterwards.
+    fn wake(&self) -> Result<BTreeSet<String>, String> {
+        let look = || {
+            let what = "name,uuid,attr";
+            let t = sys::run("dmsetup", &["info", "-c", "--noheadings", "--separator", "|", "-o", what])?;
+            Ok::<_, String>(stopped(&t, self.group()))
+        };
+        let mut again = BTreeSet::new();
+        let now = look()?;
+        if now.is_empty() {
+            return Ok(again);
+        }
+        let names = now.iter().map(|s| s.device.as_str()).collect::<Vec<_>>().join(", ");
+        let _lock = self.no_command_runs().map_err(|e| format!("{names} is stopped, and {e}"))?;
+        for s in look()? {
+            if s.loaded {
+                sys::run("dmsetup", &["clear", &s.device])?;
+                again.insert(s.volume);
+            }
+            sys::run("dmsetup", &["resume", "--noudevsync", &s.device])?;
+            log!("{}: a command that did not end had stopped it. It goes on", s.device);
+        }
+        Ok(again)
+    }
+    /// The same for a command that makes or changes something in the pool. One that was killed in the middle can
+    /// leave a volume stopped, and its program hangs. So after an error everything is put right again.
+    fn change(&self, program: &str, args: &[&str]) -> Result<String, String> {
+        self.prepare()?;
+        let r = {
+            let _shared = self.changes.read().unwrap();
+            self.lvm(program, args)
+        };
+        if r.is_err() {
+            *self.checked.lock().unwrap() = false;
+            self.prepare()?; // What it says is wrong with the whole group explains more.
+        }
+        r
+    }
+    /// After a cut the pool and LVM can differ by the last step. LVM finishes it with its next command, but not when
+    /// the pool still has a device with the number of the snapshot that LVM wants to make: from then on every command
+    /// fails, also the one that lets a snapshot go.
+    fn heal(&self) -> Result<(), String> {
+        let _alone = self.changes.write().unwrap();
+        let g = self.group();
+        let pool = format!("{}-tpool", self.device(POOL).trim_start_matches("/dev/mapper/"));
+        let table = || {
+            let what = "lv_name,thin_id,transaction_id,pool_lv";
+            // `-a`: a volume that a person has built something on can be hidden, and is known all the same.
+            let t = self.lvm("lvs", &["-a", "--noheadings", "--separator", "|", "-o", what, g])?;
+            read_devices(&t).ok_or_else(|| format!("lvs: cannot read `{t}`"))
+        };
+        if table()?.devices.is_empty() {
+            return Ok(()); // The kernel does not even have a new pool under this name.
+        }
+        let message = |m: &str| sys::run("dmsetup", &["message", &pool, "0", m]).map(drop);
+        // What the pool has is read before what LVM knows: LVM writes down a new one before the pool makes it.
+        let left = || -> Result<Left, String> {
+            let t = sys::run("dmsetup", &["status", &pool])?;
+            // Start, length, `thin-pool`, and the number of its last step.
+            let step = t.split_whitespace().nth(3).and_then(|n| n.parse().ok());
+            let step = step.ok_or_else(|| format!("dmsetup: cannot read `{t}`"))?;
+            // Read from a frozen copy of its map. One from an agent that was killed is still there.
+            let _ = message("release_metadata_snap");
+            message("reserve_metadata_snap")?;
+            let map = format!("{}_tmeta", self.device(POOL));
+            let l = sys::run("thin_ls", &["-m", "--no-headers", "-o", "DEV,TRANSACTION", &map]);
+            message("release_metadata_snap")?;
+            let l = l?;
+            let there = read_pool_devices(&l).ok_or_else(|| format!("thin_ls: cannot read `{l}`"))?;
+            Ok(left_over(&table()?, step, &there, self.inside.is_some()))
+        };
+        let now = left()?;
+        for (name, id) in &now.unfinished {
+            if let Some(id) = id {
+                message(&format!("delete {id}"))?;
+            }
+            self.lvm("lvremove", &["--yes", &format!("{g}/{name}")])?;
+            log!("{g}: {name} was not finished before a cut, and is dropped");
+        }
+        let now = left()?;
+        for id in now.forgotten {
+            message(&format!("delete {id}"))?;
+            log!("{g}: device {id} of the pool was not finished before a cut, and is dropped");
+        }
+        let mut told = self.lost.lock().unwrap();
+        if !now.lost.is_empty() && *told != now.lost {
+            let ids = now.lost.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            log!(
+                "ALERT {g}: the pool has volumes that LVM does not know: {ids}. Has somebody restored the group from a \
+                 backup? They can hold data, and nothing deletes them. Snapshots can fail until a person has looked"
+            );
+        }
+        *told = now.lost;
+        Ok(())
+    }
+    /// Has LVM a message for the pool written down?
+    fn has_message(&self) -> Result<bool, String> {
+        let dir = self.mounts.with_file_name("lvm");
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let file = dir.join(format!("{}.vg", self.group()));
+        self.lvm("vgcfgbackup", &["-f", &file.to_string_lossy(), self.group()])?;
+        let t = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        Ok(messages(&t))
+    }
+    /// LVM changes a pool in three steps: it writes down the change with a message for the pool, sends the message,
+    /// and writes the change down again without it. After a cut the last one can be missing. If the next command is
+    /// `lvremove`, LVM 2.03.31 puts its message behind the old one without a new step, sees that the pool already is
+    /// at this step, and sends neither (`lib/metadata/thin_manip.c`, `attach_thin_pool_message`;
+    /// `libdm/libdm-deptree.c`, `_thin_pool_node_send_messages`). The volume is gone from LVM, and the pool keeps it
+    /// and its room for ever. `lvcreate` clears old messages first, so one is made here, of the volume that goes
+    /// anyway: nobody uses it.
+    fn settle(&self, name: &str) -> Result<(), String> {
+        let _alone = self.changes.write().unwrap();
+        if !self.stale.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let (g, v) = (self.group(), format!("{}/{name}", self.group()));
+        self.lvm("lvcreate", &["--yes", "-s", "-k", "y", "-n", CLEARS, &v])?;
+        self.lvm("lvremove", &["--yes", &format!("{g}/{CLEARS}")])?;
+        self.stale.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+    fn locks(&self) -> PathBuf {
+        match self.inside {
+            // A lock of its own: a command that hangs with this image stops none for another one.
+            Some(_) => self.mounts.with_file_name("lvm").join(self.group()),
+            None => self.machine().locks.clone(),
+        }
+    }
     fn prepare(&self) -> Result<(), String> {
         let mut checked = self.checked.lock().unwrap();
         if *checked {
             return Ok(());
         }
         let g = self.group().to_owned();
+        let again = self.wake()?;
         if self.group.is_none() {
             self.loop_file(&g)?;
         }
-        sys::run("vgs", &[&g]).map_err(|e| format!("volume group `{g}`: {e}"))?;
-        if let Err(why) = sys::run("vgchange", &["-ay", &g]) {
+        self.lvm("vgs", &[&g]).map_err(|e| format!("volume group `{g}`: {e}"))?;
+        // Looked at before anything else: LVM refuses to change such a group, but the refused command can still
+        // switch the pool on, from whichever of the two disks LVM likes better. If this list cannot be read,
+        // `vgchange` below decides, which refuses and switches nothing on.
+        let what = "pv_name,pv_uuid,pv_duplicate,vg_name";
+        if let Ok(t) = self.lvm("pvs", &["-a", "--noheadings", "--separator", "|", "-o", what])
+            && let Some(why) = seen_twice(&t, &g)
+        {
+            return Err(why);
+        }
+        // Volumes can be used without it. Only snapshots cannot.
+        let heal = || {
+            if let Err(e) = self.heal() {
+                log!("ALERT {g}: what a cut left in the pool could not be put right: {e}");
+            }
+        };
+        // In a pool that is on, before LVM does anything: `vgchange` would finish a snapshot whose command was killed,
+        // now with the program writing, and its content would be of no single moment.
+        let was_on = Path::new(&format!("{}-tpool", self.device(POOL))).exists();
+        if was_on {
+            heal();
+        }
+        let pool = format!("{g}/{POOL}");
+        // An error here is not the same as no pool.
+        let all = self.lvm("lvs", &["--noheadings", "-o", "lv_name", &g])?;
+        let has_pool = all.split_whitespace().any(|n| n == POOL);
+        let switch = |program: &str, what: &str| {
+            self.lvm(program, &["-ay", what]).map_err(|e| match e.contains("Manual repair") {
+                true => format!(
+                    "the map of its pool is damaged. Only a person can repair it, because that can lose data: `man \
+                     lvmthin`, \"Metadata check and repair\". Nothing was changed: {e}"
+                ),
+                false => e,
+            })
+        };
+        // The pool alone comes first, so that `heal` sees it before its volumes. A volume that LVM has written down, and
+        // that the pool had not made when the power went, makes `vgchange` give up, and then none of the others is there.
+        let on = || {
+            if has_pool {
+                switch("lvchange", &pool)?;
+                if !was_on {
+                    heal();
+                }
+            }
+            switch("vgchange", &g)
+        };
+        if let Err(why) = on() {
+            if why.contains("on duplicate devices") {
+                return Err(why); // It names them.
+            }
             // Killed in the middle, it leaves the parts of the pool active without the pool, and refuses from
             // then on. LVM switches off only parts that nobody uses.
             let (meta, data) = (format!("{g}/{POOL}_tmeta"), format!("{g}/{POOL}_tdata"));
-            sys::run("lvchange", &["-an", &meta, &data]).map_err(|_| why)?;
+            self.lvm("lvchange", &["-an", &meta, &data]).map_err(|_| why)?;
             log!("{g}: the pool was only half active");
-            sys::run("vgchange", &["-ay", &g])?;
+            on()?;
         }
-        if sys::run("lvs", &[&format!("{g}/{POOL}")]).is_err() {
-            let free = sys::run("vgs", &["--noheadings", "--units", "b", "--nosuffix", "-o", "vg_free", &g])?;
+        if self.inside.is_none() && !has_pool {
+            let free =
+                self.lvm("vgs", &["--noheadings", "--units", "b", "--nosuffix", "-o", "vg_free", &g])?;
             let free: u64 = free.trim().parse().map_err(|_| "vgs gave no size".to_owned())?;
             // The rest stays free for the pool's metadata and its spare.
             let size = format!("{}b", free / 100 * 95 / (4 << 20) * (4 << 20));
-            sys::run("lvcreate", &["--yes", "--type", "thin-pool", "-L", &size, "-n", POOL, &g])?;
+            self.lvm("lvcreate", &["--yes", "--type", "thin-pool", "-L", &size, "-n", POOL, &g])?;
+        }
+        // One that `settle` had made when the cut came. Before it was made, everything older was cleared, so the only
+        // message that can be written down now is its own, and that one LVM clears before it removes it.
+        if self.lvm("lvs", &[&format!("{g}/{CLEARS}")]).is_ok() {
+            self.lvm("lvremove", &["--yes", &format!("{g}/{CLEARS}")])?;
+        }
+        let stale = self.has_message().unwrap_or_else(|e| {
+            log!(
+                "{g}: cannot see whether a change was finished, so the next removal takes the long way: {e}"
+            );
+            true
+        });
+        self.stale.store(stale, Ordering::Relaxed);
+        for v in again {
+            if let Err(e) = self.lvm("lvchange", &["--refresh", &format!("{g}/{v}")]) {
+                log!("{g}/{v} goes on as it was before a change that did not end: {e}");
+            }
         }
         *checked = true;
         Ok(())
+    }
+    /// Makes the group and the pool in an image that is new. Nothing is in it yet.
+    pub fn begin(&self) -> Result<(), String> {
+        let (Some(i), g) = (&self.inside, self.group()) else { return Err("only for an image".into()) };
+        self.lvm("vgcreate", &["--setautoactivation", "n", "--physicalextentsize", "4m", g, &i.device])?;
+        let (pool, map) = (format!("{}b", i.room.pool), format!("{}b", i.room.map));
+        let size = ["-L", &pool, "--poolmetadatasize", &map, "-n", POOL, g];
+        self.lvm("lvcreate", &[&["--yes", "--type", "thin-pool"], &size[..]].concat()).map(drop)
+    }
+    /// Brings the pool and the volume to the size that they should have. Each step looks at what is there, so it goes on
+    /// after a stop between any two of them. The device below has grown before.
+    pub fn grow_inside(&self) -> Result<(), String> {
+        let (Some(i), g) = (&self.inside, self.group()) else { return Err("only for an image".into()) };
+        self.prepare()?;
+        let all = ["--noheadings", "--units", "b", "--nosuffix", "-a", "-o", "lv_name,lv_size", g];
+        let out = self.lvm("lvs", &all)?;
+        let size = |name: &str| {
+            let of = |l: &str| l.trim().trim_start_matches('[').replace(']', "");
+            let mut l = out.lines().map(of).filter_map(|l| {
+                let (n, b) = l.split_once(char::is_whitespace)?;
+                (n == name).then(|| b.trim().parse::<u64>().ok())?
+            });
+            l.next().ok_or_else(|| format!("lvs: no {name} in `{out}`"))
+        };
+        let pool = format!("{g}/{POOL}");
+        let (data, map) = (size(POOL)? < i.room.pool, size(&format!("{POOL}_tmeta"))? < i.room.map);
+        if data || map {
+            self.lvm("pvresize", &[&i.device])?;
+        }
+        // The map first: it has to know the blocks that come.
+        if map {
+            self.lvm("lvextend", &["--poolmetadatasize", &format!("{}b", i.room.map), &pool])?;
+        }
+        if data {
+            self.lvm("lvextend", &["-L", &format!("{}b", i.room.pool), &pool])?;
+        }
+        for (name, bytes) in self.list()?.iter().filter(|v| v.0.starts_with("vol-")) {
+            if *bytes < i.room.volume {
+                self.grow(name, i.room.volume, None)?;
+                log!("{g}: the volume is now {} bytes", i.room.volume);
+            }
+        }
+        Ok(())
+    }
+    /// Names of all volumes and snapshots in our pool, also of those that nobody knows any more. An error when it cannot be
+    /// read: that is not the same as none.
+    pub fn everything(&self) -> Result<Vec<String>, String> {
+        let (g, file) = (self.group(), self.data.join("volumes.img"));
+        if self.group.is_none() && (!file.exists() || self.data.join(EMPTY).exists()) {
+            return Ok(vec![]);
+        }
+        let groups = self.lvm("vgs", &["--noheadings", "-o", "vg_name"])?;
+        if !groups.split_whitespace().any(|x| x == g) {
+            return Err(match self.group {
+                Some(_) => format!("the volume group `{g}` from node.yaml is not there. Is a disk missing?"),
+                None => format!(
+                    "{} is there and not in use, so nobody can see what is in it: systemctl start kermanich-node",
+                    file.display()
+                ),
+            });
+        }
+        let what = "lv_name,pool_lv";
+        Ok(in_pool(&self.lvm("lvs", &["--noheadings", "--separator", "|", "-o", what, g])?))
+    }
+    /// Removes the file that was used as a disk. A group that a person has made stays, with our empty pool. `volumes`:
+    /// an approver has signed that they go too.
+    pub fn take_down(&self, volumes: bool) -> Result<(), String> {
+        let all = self.everything()?;
+        if !all.is_empty() && !volumes {
+            return Err(format!("there are still volumes: {}", all.join(", ")));
+        }
+        for v in &all {
+            luks::lock(v)?;
+            self.lvm("lvremove", &["--yes", &format!("{}/{v}", self.group())])?;
+            log!("{}: the volume {v} is removed", self.group());
+        }
+        let (g, file, empty) = (self.group(), self.data.join("volumes.img"), self.data.join(EMPTY));
+        if self.group.is_some() {
+            log!("the volume group `{g}` stays. An empty pool of ours may be in it: lvremove {g}/{POOL}");
+            return Ok(());
+        }
+        if !file.exists() {
+            return Ok(());
+        }
+        // From here on nobody can look into it any more, and whoever goes on after a cut has to know.
+        fs::write(&empty, "").map_err(|e| format!("{}: {e}", empty.display()))?;
+        if self.lvm("vgs", &["--noheadings", "-o", "vg_name"])?.split_whitespace().any(|x| x == g) {
+            self.lvm("vgchange", &["-an", g])?;
+        }
+        sys::release(&file)?;
+        fs::remove_file(&file)
+            .and_then(|()| fs::remove_file(&empty))
+            .map_err(|e| format!("{}: {e}", file.display()))
     }
     fn loop_file(&self, g: &str) -> Result<(), String> {
         let file = self.data.join("volumes.img");
@@ -584,18 +1127,14 @@ impl Lvm {
             let f = fs::File::create(&file).map_err(|e| format!("{path}: {e}"))?;
             f.set_len(bytes).and_then(|()| f.sync_all()).map_err(|e| format!("{path}: {e}"))?;
         }
-        let used = sys::run("losetup", &["--associated", &path, "--noheadings", "--output", "NAME"])?;
-        let device = match used.split_whitespace().next() {
-            Some(d) => d.to_owned(),
-            None => sys::run("losetup", &["--find", "--show", &path])?.trim().to_owned(),
-        };
+        let device = sys::loop_device(&file)?;
         // Only a file that has just been made, or that never got a group, is formatted.
-        if sys::run("pvs", &[&device]).is_err() {
+        if self.lvm("pvs", &[&device]).is_err() {
             let empty = sys::run("blkid", &["-p", &device]).is_err();
             if !empty {
                 return Err(format!("{path} holds something that is not ours"));
             }
-            sys::run("vgcreate", &[g, &device])?;
+            self.lvm("vgcreate", &[g, &device])?;
         }
         Ok(())
     }
@@ -609,7 +1148,9 @@ impl Lvm {
     }
     /// The device with the file system: the open one, or the volume itself.
     fn inner(&self, name: &str) -> String {
-        luks::open_device(name).unwrap_or_else(|| self.device(name))
+        // The open device with the name of an image is what the pool lies on, and not what is in the volume.
+        let open = if self.inside.is_some() { None } else { luks::open_device(name) };
+        open.unwrap_or_else(|| self.device(name))
     }
     fn unlock(&self, name: &str, key: &Hidden) -> Result<(), String> {
         luks::unlock(&self.device(name), name, key)
@@ -618,8 +1159,10 @@ impl Lvm {
     fn part(&self, name: &str) -> Result<String, String> {
         let part = format!("part-{name}");
         if self.list()?.contains_key(&part) {
-            luks::lock(&part)?;
-            sys::run("lvremove", &["--yes", &format!("{}/{part}", self.group())])?;
+            if self.inside.is_none() {
+                luks::lock(&part)?;
+            }
+            self.change("lvremove", &["--yes", &format!("{}/{part}", self.group())])?;
         }
         Ok(part)
     }
@@ -635,15 +1178,13 @@ impl Disks for Lvm {
         self.prepare()?;
         let what = "lv_name,lv_size,data_percent,metadata_percent,pool_lv";
         let g = self.group();
-        let t = sys::run(
-            "lvs",
-            &["--noheadings", "--units", "b", "--nosuffix", "--separator", "|", "-o", what, g],
-        )?;
+        let t = self
+            .lvm("lvs", &["--noheadings", "--units", "b", "--nosuffix", "--separator", "|", "-o", what, g])?;
         read_pool(&t, self.promise).ok_or_else(|| format!("lvs: cannot read `{t}`"))
     }
     fn list(&self) -> Result<BTreeMap<String, u64>, String> {
         self.prepare()?;
-        let out = sys::run(
+        let out = self.lvm(
             "lvs",
             &["--noheadings", "--units", "b", "--nosuffix", "-o", "lv_name,lv_size", self.group()],
         )?;
@@ -657,7 +1198,7 @@ impl Disks for Lvm {
         let g = self.group().to_owned();
         let part = self.part(name)?;
         let pool = format!("{g}/{POOL}");
-        sys::run("lvcreate", &["--yes", "-V", &format!("{bytes}b"), "--thinpool", &pool, "-n", &part])?;
+        self.change("lvcreate", &["--yes", "-V", &format!("{bytes}b"), "--thinpool", &pool, "-n", &part])?;
         if let Some(k) = key {
             luks::format(&self.device(&part), name, k)?;
             self.unlock(&part, k)?;
@@ -668,12 +1209,12 @@ impl Disks for Lvm {
     }
     fn grow(&self, name: &str, bytes: u64, key: Option<&Hidden>) -> Result<(), String> {
         let (size, v) = (format!("{bytes}b"), format!("{}/{name}", self.group()));
-        sys::run("lvextend", &["-L", &size, &v])?;
+        self.change("lvextend", &["-L", &size, &v])?;
         self.widen(name, key)?;
         self.fill(name)
     }
     fn rename(&self, from: &str, to: &str) -> Result<(), String> {
-        sys::run("lvrename", &[self.group(), from, to]).map(drop)
+        self.change("lvrename", &[self.group(), from, to]).map(drop)
     }
     /// LVM stops the volume below for the moment. The file system on LUKS does not know of that, so everything
     /// that programs have written goes to the disk first, and the rest is as after a power cut: ext4 repairs
@@ -686,13 +1227,33 @@ impl Disks for Lvm {
         }
         // Not switched on, now or when the machine starts, before somebody needs it.
         let v = format!("{}/{name}", self.group());
-        sys::run("lvcreate", &["--yes", "-s", "-k", "y", "-n", snapshot, &v]).map(drop)
+        self.change("lvcreate", &["--yes", "-s", "-k", "y", "-n", snapshot, &v]).map(drop)
+    }
+    fn read(&self, snapshot: &str) -> Result<String, String> {
+        self.lvm("lvchange", &["-ay", "-K", &format!("{}/{snapshot}", self.group())])?;
+        Ok(self.device(snapshot))
+    }
+    fn let_be(&self, snapshot: &str) -> Result<(), String> {
+        self.lvm("lvchange", &["-an", &format!("{}/{snapshot}", self.group())]).map(drop)
+    }
+    fn fill_from(
+        &self,
+        name: &str,
+        bytes: u64,
+        source: &str,
+        go_on: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (g, part) = (self.group(), self.part(name)?);
+        let pool = format!("{g}/{POOL}");
+        self.change("lvcreate", &["--yes", "-V", &format!("{bytes}b"), "--thinpool", &pool, "-n", &part])?;
+        copy(source, &self.device(&part), go_on)?;
+        self.rename(&part, name)
     }
     fn restore(&self, snapshot: &str, name: &str, keys: Option<(&Hidden, &Hidden)>) -> Result<(), String> {
         let part = self.part(name)?;
         let v = format!("{}/{snapshot}", self.group());
-        sys::run("lvcreate", &["--yes", "-s", "-k", "n", "-n", &part, &v])?;
-        sys::run("lvchange", &["-ay", "-K", &format!("{}/{part}", self.group())])?;
+        self.change("lvcreate", &["--yes", "-s", "-k", "n", "-n", &part, &v])?;
+        self.lvm("lvchange", &["-ay", "-K", &format!("{}/{part}", self.group())])?;
         match (keys, luks::content(&self.device(&part))?) {
             (Some((old, new)), Content::Luks) => luks::change_key(&self.device(&part), name, old, new)?,
             (None, Content::FileSystem(_)) => {}
@@ -701,14 +1262,21 @@ impl Disks for Lvm {
         self.rename(&part, name)
     }
     fn remove(&self, name: &str) -> Result<(), String> {
-        sys::run("lvremove", &["--yes", &format!("{}/{name}", self.group())]).map(drop)
+        self.prepare()?;
+        if self.stale.load(Ordering::Relaxed)
+            && let Err(e) = self.settle(name)
+        {
+            *self.checked.lock().unwrap() = false;
+            return Err(e);
+        }
+        self.change("lvremove", &["--yes", &format!("{}/{name}", self.group())]).map(drop)
     }
     fn mount(&self, name: &str, filesystem: &str, key: Option<&Hidden>) -> Result<PathBuf, String> {
         let at = self.at(name);
         fs::create_dir_all(&at).map_err(|e| e.to_string())?;
         if sys::mounts_below(&at).map_err(|e| e.to_string())?.is_empty() {
             // `-K`: thin volumes are otherwise left out when the group is switched on.
-            sys::run("lvchange", &["-ay", "-K", &format!("{}/{name}", self.group())])?;
+            self.lvm("lvchange", &["-ay", "-K", &format!("{}/{name}", self.group())])?;
             match (key, luks::content(&self.device(name))?) {
                 (Some(k), Content::Luks) => {
                     self.unlock(name, k)?;
@@ -733,16 +1301,291 @@ impl Disks for Lvm {
         let at = self.at(name);
         sys::unmount_below(&at).map_err(|e| e.to_string())?;
         let _ = fs::remove_dir(&at);
+        if self.inside.is_some() {
+            return Ok(()); // The rest goes with the image.
+        }
         luks::lock(name)?;
         if Path::new(&self.device(name)).exists() {
-            sys::run("lvchange", &["-an", &format!("{}/{name}", self.group())])?;
+            self.lvm("lvchange", &["-an", &format!("{}/{name}", self.group())])?;
         }
         Ok(())
     }
 }
+impl Trim for Lvm {
+    /// A child does it, because the kernel ends a trim only when its program is killed. It gets what is left of disk
+    /// and CPU.
+    fn trim(&self, name: &str, from: u64, bytes: u64) -> Result<Step, String> {
+        use std::os::unix::fs::MetadataExt;
+        let at = self.at(name);
+        // `fstrim` would take whatever lies below the folder, here the disk of the machine.
+        if sys::mounts_below(&at).map_err(|e| e.to_string())?.is_empty() {
+            return Err("it is not mounted".into());
+        }
+        if self.changes.try_write().is_err() {
+            return Ok(Step::Busy); // A command makes or removes something in the pool.
+        }
+        // On a device that is stopped it would hang, and could not even be killed.
+        let what = "name,uuid,attr";
+        let t = sys::run("dmsetup", &["info", "-c", "--noheadings", "--separator", "|", "-o", what])?;
+        if stopped(&t, self.group()).iter().any(|s| s.volume == name || s.volume == POOL) {
+            return Ok(Step::Busy);
+        }
+        let m = fs::metadata(&at).map_err(|e| e.to_string())?;
+        let (major, minor) = (rustix::fs::major(m.dev()), rustix::fs::minor(m.dev()));
+        let size = format!("/sys/dev/block/{major}:{minor}/size");
+        let size: u64 = fs::read_to_string(&size)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .ok_or_else(|| format!("{size} cannot be read"))?;
+        if from >= size * 512 {
+            return Ok(Step::End);
+        }
+        let (from, bytes, at) = (from.to_string(), bytes.to_string(), at.to_string_lossy().into_owned());
+        let gently = ["-c", "3", "nice", "-n", "19", "fstrim"];
+        sys::run_for(
+            crate::trim::HANGS,
+            "ionice",
+            &[&gently[..], &["--offset", &from, "--length", &bytes, &at]].concat(),
+        )
+        .map(|_| Step::More)
+        .map_err(|e| match e.contains("not supported") {
+            true => "what lies below takes no word about free blocks (`lvs -o discards`)".into(),
+            false => e,
+        })
+    }
+    fn taken(&self, name: &str) -> Result<Room, String> {
+        let of = |n: &str| self.device(n).trim_start_matches("/dev/mapper/").to_owned();
+        let (volume, pool) = (of(name), format!("{}-tpool", of(POOL)));
+        let ask = |what: &str, n: &str| sys::run("dmsetup", &[what, n]);
+        read_room(&ask("status", &volume)?, &ask("status", &pool)?, &ask("table", &pool)?)
+            .ok_or_else(|| format!("dmsetup: cannot read what {volume} takes"))
+    }
+    fn early(&self) -> &Early {
+        &self.early
+    }
+}
+/// `dmsetup status` of a thin volume and of its pool, and `dmsetup table` of the pool
+/// (`Documentation/admin-guide/device-mapper/thin-provisioning.rst`).
+fn read_room(volume: &str, pool: &str, table: &str) -> Option<Room> {
+    let word = |t: &str, kind: &str, n: usize| {
+        let w: Vec<&str> = t.split_whitespace().collect();
+        (w.get(2) == Some(&kind)).then(|| w.get(n).map(|w| (*w).to_owned()))?
+    };
+    // Mapped sectors. Blocks in use of all blocks, and sectors in one of them.
+    let mapped: u64 = word(volume, "thin", 3)?.parse().ok()?;
+    let used: u64 = word(pool, "thin-pool", 5)?.split_once('/')?.0.parse().ok()?;
+    let block: u64 = word(table, "thin-pool", 5)?.parse().ok()?;
+    Some(Room { volume: mapped * 512, pool: used * block * 512 })
+}
 
+/// The devices of our images of Ceph that are mapped here. An image of a person can be a disk of LVM.
+fn images(mapped: &Path) -> Vec<String> {
+    let all = fs::read_dir(mapped).into_iter().flatten().flatten();
+    let ours = all.filter(|e| {
+        let name = fs::read_to_string(e.path().join("name")).unwrap_or_default();
+        name.trim().strip_prefix("vol-").is_some_and(|id| Id::parse(id).is_some())
+    });
+    let mut out: Vec<_> = ours.map(|e| format!("/dev/rbd{}", e.file_name().to_string_lossy())).collect();
+    out.sort();
+    out
+}
+/// Copies a device. Parts with nothing in them are left out, because the target is new and reads as zeros there.
+fn copy(from: &str, to: &str, go_on: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
+    use io::{Read, Write};
+    let cannot = |what: &str, e: io::Error| format!("{what}: {e}");
+    let mut from_ = fs::File::open(from).map_err(|e| cannot(from, e))?;
+    let mut to_ = fs::OpenOptions::new().write(true).open(to).map_err(|e| cannot(to, e))?;
+    let (mut b, mut at, mut asked) = (vec![0; 1 << 20], 0u64, std::time::Instant::now());
+    loop {
+        let mut n = 0;
+        while n < b.len() {
+            match from_.read(&mut b[n..]).map_err(|e| cannot(from, e))? {
+                0 => break,
+                more => n += more,
+            }
+        }
+        if n == 0 {
+            return to_.sync_all().map_err(|e| cannot(to, e));
+        }
+        if b[..n].iter().any(|x| *x != 0) {
+            io::Seek::seek(&mut to_, io::SeekFrom::Start(at)).map_err(|e| cannot(to, e))?;
+            to_.write_all(&b[..n]).map_err(|e| cannot(to, e))?;
+        }
+        at += n as u64;
+        if asked.elapsed() > Duration::from_secs(1) {
+            go_on()?;
+            asked = std::time::Instant::now();
+        }
+    }
+}
+/// Something of ours that holds back all writes.
+#[derive(Debug, PartialEq, Eq)]
+struct Stopped {
+    device: String,
+    /// Its name in LVM.
+    volume: String,
+    /// It has a new table that is not in use.
+    loaded: bool,
+}
+/// Reads name, ID and state of all devices from `dmsetup`. The pool comes first, because the volumes lie on it.
+///
+/// Only what we make in the group: it can belong to a person as well, who may have stopped something on purpose. A
+/// device that never had a table in use is a new one, and nothing hangs on it.
+fn stopped(info: &str, group: &str) -> Vec<Stopped> {
+    let group = format!("{}-", group.replace('-', "--"));
+    let mut out = vec![];
+    for l in info.lines() {
+        let w: Vec<&str> = l.split('|').map(str::trim).collect();
+        let [device, id, state] = w[..] else { continue };
+        let Some(name) = device.strip_prefix(&group).filter(|_| id.starts_with("LVM-")) else { continue };
+        let at = match name {
+            "pool_tmeta" | "pool_tdata" => 0,
+            "pool-tpool" => 1,
+            "pool" => 2,
+            n if ["vol--", "part--", "snap--", "trash--"].iter().any(|p| n.starts_with(p)) => 3,
+            _ => continue,
+        };
+        if state.starts_with('L') && state.contains('s') {
+            let volume = if at < 3 { POOL.into() } else { name.replace("--", "-") };
+            out.push((at, Stopped { device: device.into(), volume, loaded: state.contains('I') }));
+        }
+    }
+    out.sort_by_key(|s| s.0);
+    out.into_iter().map(|s| s.1).collect()
+}
+/// A setting that hides from LVM the open LUKS devices of our volumes, by exactly the names that we give, our images, and
+/// what lies in them. A group of a
+/// person that lies on LUKS has another name and is found as before.
+///
+/// LVM has two lists, and a disk has to pass both. What a person has set stays, so ours takes the place of the one that is
+/// not in use. It only refuses: with nothing that accepts, LVM leaves out a disk if any of its names is refused
+/// (`lib/filters/filter-regex.c`). If both are in use, ours comes first in one of them, and then a rule of the person that
+/// accepts the disk under another name still wins. (`--devices` is no way: it switches both lists off.)
+fn hides(theirs: &[Option<String>; 2], images: &[String]) -> String {
+    let mut ours =
+        r#""r!^/dev/mapper/kermanich-(part-)?vol-[0-9a-z]+$!","r!^/dev/mapper/kermanich--vol--!""#.to_owned();
+    for i in images {
+        ours += &format!(r#","r!^{i}$!""#);
+    }
+    match (&theirs[0], &theirs[1]) {
+        (None, _) => format!("devices{{filter=[{ours}]}}"),
+        (Some(_), None) => format!("devices{{global_filter=[{ours}]}}"),
+        (Some(f), Some(_)) => {
+            let theirs = f.trim_start_matches('[').trim_end_matches(']').to_owned();
+            format!("devices{{filter=[{ours},{theirs}]}}")
+        }
+    }
+}
+/// The same LVM label on two disks: two ways to one disk, or a copy of it. Which one is right, only a person knows.
+fn seen_twice(pvs: &str, group: &str) -> Option<String> {
+    let mut seen: BTreeMap<&str, (Vec<&str>, bool)> = BTreeMap::new();
+    for l in pvs.lines() {
+        let w: Vec<&str> = l.split('|').map(str::trim).collect();
+        let [device, label, _, of] = w[..] else { continue };
+        if !label.is_empty() {
+            let s = seen.entry(label).or_default();
+            s.0.push(device);
+            s.1 |= of == group;
+        }
+    }
+    let (label, (devices, _)) = seen.into_iter().find(|(_, (d, ours))| *ours && d.len() > 1)?;
+    Some(format!(
+        "volume group `{group}`: {} are the same disk for LVM (label {label}). Either they are two ways to one disk, \
+         or one is a copy of the other, and with the wrong one data would be lost. Nothing was changed or switched on. \
+         Take the wrong one away, or hide it from LVM with `global_filter` in /etc/lvm/lvm.conf",
+        devices.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(" and ")
+    ))
+}
+/// A volume or a snapshot in the pool, as LVM knows it.
+#[derive(Debug)]
+struct Device {
+    name: String,
+    /// Its number in the pool.
+    id: u64,
+    /// The step of the pool that makes it.
+    step: u64,
+}
+#[derive(Debug, Default)]
+struct Devices {
+    /// The step that the pool should have.
+    step: u64,
+    devices: Vec<Device>,
+}
+fn read_devices(lvs: &str) -> Option<Devices> {
+    let mut out = Devices::default();
+    let mut found = false;
+    for l in lvs.lines() {
+        let w: Vec<&str> = l.split('|').map(str::trim).collect();
+        let [name, id, step, pool] = w[..] else { return None };
+        if name == POOL {
+            (out.step, found) = (step.parse().ok()?, true);
+        } else if pool == POOL {
+            out.devices.push(Device { name: name.into(), id: id.parse().ok()?, step: step.parse().ok()? });
+        }
+    }
+    found.then_some(out)
+}
+/// Makes LVM clear what it had written down for the pool. Never a volume of somebody.
+const CLEARS: &str = "snap-clears";
+/// `group`: as LVM writes it down (`lib/thin/thin.c`, `_thin_pool_text_export`).
+fn messages(group: &str) -> bool {
+    let begins = |l: &str| l.strip_prefix("message").and_then(|l| l.strip_suffix(" {")).map(str::to_owned);
+    group.lines().filter_map(|l| begins(l.trim())).any(|n| n.parse::<u32>().is_ok())
+}
+/// What a cut has left.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Left {
+    /// LVM still has to make these. With the number of a device that has to go first, because it is in the way.
+    unfinished: Vec<(String, Option<u64>)>,
+    /// Devices of the pool that LVM does not know, and that no command has finished.
+    forgotten: Vec<u64>,
+    /// Finished ones that LVM does not know. Nobody can say from here what is in them.
+    lost: Vec<u64>,
+}
+/// A device in the pool: its number, and the step of the pool in which it was made.
+type Made = (u64, u64);
+fn read_pool_devices(thin_ls: &str) -> Option<Vec<Made>> {
+    let row = |l: &str| {
+        let mut w = l.split_whitespace().map(|n| n.parse().ok());
+        Some((w.next()??, w.next()??))
+    };
+    thin_ls.lines().filter(|l| !l.trim().is_empty()).map(row).collect()
+}
+/// LVM and the pool count their steps. LVM makes a device and then moves the pool to the next step, so a device of the
+/// step in which the pool still is was never finished, and was never anybody's volume (`lib/metadata/lv_manip.c`,
+/// `_lv_create_an_lv`; the kernel writes the step into each device, `drivers/md/dm-thin-metadata.c`). Only such a one is
+/// dropped. An older one that LVM does not know was once a volume. A cut in a removal does not leave one, see `settle`, so
+/// somebody has restored the group from a backup and made the steps agree by hand, as the guides for repairs say. Or
+/// somebody has run `lvremove` by hand right after a cut. It stays, whatever it costs.
+///
+/// If the steps differ by more than LVM being one ahead, nothing is touched.
+///
+/// `all`: in an image nobody else has anything, so there a lower number goes as well, because it would keep its room.
+fn left_over(lvm: &Devices, pool_step: u64, pool: &[Made], all: bool) -> Left {
+    let mut out = Left::default();
+    if lvm.step == pool_step + 1 {
+        // A volume has another name only after it was complete.
+        let begun = |n: &str| n.starts_with("snap-") || n.starts_with("part-");
+        for d in lvm.devices.iter().filter(|d| d.step == pool_step && begun(&d.name)) {
+            // With an older step it is another device that has the same number by accident.
+            out.unfinished.push((d.name.clone(), Some(d.id).filter(|id| pool.contains(&(*id, pool_step)))));
+        }
+    } else if lvm.step == pool_step
+        && let Some(last) = lvm.devices.iter().map(|d| d.id).max()
+    {
+        let known = |id: &u64| lvm.devices.iter().any(|d| d.id == *id);
+        let all = all && lvm.devices.iter().any(|d| d.name.starts_with("vol-"));
+        let strange = pool.iter().filter(|(id, _)| *id > last || all && !known(id));
+        let (new, old): (Vec<Made>, Vec<Made>) = strange.partition(|(_, made)| *made == pool_step);
+        out.forgotten = new.into_iter().map(|d| d.0).collect();
+        out.lost = old.into_iter().map(|d| d.0).collect();
+    }
+    out
+}
 fn read_pool(lvs: &str, promise: f64) -> Option<Pool> {
     let mut p = Pool::default();
+    // Bytes in the pool, and in all volumes together. `None`: LVM does not say it of one that is switched off.
+    let (mut whole, mut own, mut snapshots) = (0.0, Some(0.0), false);
     for l in lvs.lines() {
         let w: Vec<&str> = l.split('|').map(str::trim).collect();
         let [name, size, data, meta, pool] = w[..] else { return None };
@@ -750,33 +1593,78 @@ fn read_pool(lvs: &str, promise: f64) -> Option<Pool> {
         if name == POOL {
             p.bytes = (size as f64 * promise) as u64;
             p.used = data.parse::<f64>().ok()?.max(meta.parse().ok()?).ceil() as u8;
+            whole = data.parse::<f64>().ok()? / 100.0 * size as f64;
         } else if pool == POOL && !name.starts_with("snap-") {
             // Snapshots are left out: they go when the room is needed.
             p.promised += size;
+            own = own.zip(data.parse::<f64>().ok()).map(|(all, part)| all + part / 100.0 * size as f64);
+        } else if pool == POOL {
+            snapshots = true;
         }
     }
+    p.held = own.filter(|_| snapshots).map(|o| (whole - o).max(0.0) as u64);
     (p.bytes > 0).then_some(p)
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::luks::usable;
 
+    /// Makes the state after a cut in which LVM has written down a new `part`, and the pool has not made it. For tests
+    /// with a real LVM. The group has to be switched off afterwards.
+    pub fn half_made(d: &Lvm, part: &str, from: Option<&str>) {
+        let (g, pool) = (d.group(), format!("{}-tpool", d.device(POOL)));
+        let step = || {
+            let t = sys::run("dmsetup", &["status", &pool]).unwrap();
+            t.split_whitespace().nth(3).and_then(|n| n.parse::<u64>().ok()).unwrap()
+        };
+        let (v, p) = (format!("{g}/{}", from.unwrap_or_default()), format!("{g}/{POOL}"));
+        let what = match from {
+            Some(_) => ["-s", "-k", "n", &v],
+            None => ["-V", "134217728b", "--thinpool", &p],
+        };
+        // Made and taken back, so that only the notes of LVM say that it is there.
+        d.lvm("lvcreate", &[&["--yes", "-n", part], &what[..]].concat()).unwrap();
+        let file = std::env::temp_dir().join(format!("half-{g}.vg"));
+        let at = file.to_string_lossy().into_owned();
+        let _ = fs::remove_file(&file);
+        d.lvm("vgcfgbackup", &["-f", &at, g]).unwrap();
+        let then = step();
+        d.lvm("lvremove", &["--yes", &format!("{g}/{part}")]).unwrap();
+        let now = step();
+        let at_step = |n: u64| format!("transaction_id = {n}\n");
+        let t = fs::read_to_string(&file).unwrap();
+        let t = t.replace(&at_step(then), &at_step(now + 1)).replace(&at_step(then - 1), &at_step(now));
+        let discards = "discards = \"passdown\"\n";
+        let t = t.replacen(discards, &format!("{discards}message1 {{\ncreate = \"{part}\"\n}}\n"), 1);
+        assert!(messages(&t), "(control) {t}");
+        fs::write(&file, t).unwrap();
+        d.lvm("vgcfgrestore", &["--force", "-y", "-f", &at, g]).unwrap();
+        fs::remove_file(&file).unwrap();
+    }
+
     #[derive(Default)]
-    struct Fake {
+    pub struct Fake {
         all: Mutex<BTreeMap<String, u64>>,
         locked: Mutex<BTreeMap<String, Vec<u8>>>,
         pool: Option<u64>,
-        used: Mutex<u8>,
+        pub used: Mutex<u8>,
+        early: Early,
         /// Creating this one waits until the other side of the channel goes.
         hangs: Option<(String, Mutex<std::sync::mpsc::Receiver<()>>)>,
+    }
+    impl Fake {
+        pub fn that_hangs(at: String, until: std::sync::mpsc::Receiver<()>) -> Fake {
+            Fake { hangs: Some((at, Mutex::new(until))), ..Fake::default() }
+        }
     }
     impl Disks for Fake {
         fn pool(&self) -> Result<Pool, String> {
             let all = self.all.lock().unwrap();
             let promised = all.iter().filter(|(n, _)| !n.starts_with("snap-")).map(|(_, b)| b).sum();
-            Ok(Pool { bytes: self.pool.unwrap_or(100), promised, used: *self.used.lock().unwrap() })
+            let used = *self.used.lock().unwrap();
+            Ok(Pool { bytes: self.pool.unwrap_or(100), promised, used, held: None })
         }
         fn list(&self) -> Result<BTreeMap<String, u64>, String> {
             Ok(self.all.lock().unwrap().clone())
@@ -831,6 +1719,39 @@ mod tests {
         fn unmount(&self, _: &str) -> Result<(), String> {
             Ok(())
         }
+        fn read(&self, snapshot: &str) -> Result<String, String> {
+            Ok(snapshot.into())
+        }
+        fn let_be(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn fill_from(
+            &self,
+            name: &str,
+            bytes: u64,
+            _: &str,
+            go_on: &dyn Fn() -> Result<(), String>,
+        ) -> Result<(), String> {
+            go_on()?;
+            self.create(name, bytes, "ext4", None)
+        }
+    }
+    impl Trim for Fake {
+        fn trim(&self, _: &str, _: u64, _: u64) -> Result<Step, String> {
+            Ok(Step::End)
+        }
+        fn taken(&self, _: &str) -> Result<Room, String> {
+            Err("nobody has asked".into())
+        }
+        fn early(&self) -> &Early {
+            &self.early
+        }
+    }
+    #[test]
+    fn volumes_of_others_in_the_same_group_are_not_ours() {
+        let t = "  pool|\n  vol-01k9|pool\n  root|\n  part-vol-2|pool\n  swap|other\n";
+        assert_eq!(in_pool(t), ["vol-01k9", "part-vol-2"]);
+        assert!(in_pool("").is_empty());
     }
     #[test]
     fn when_snapshots_come_and_go() {
@@ -881,7 +1802,17 @@ mod tests {
         assert!(v.hurry() && v.state(&id(1)).text.contains("nearly full"));
         assert!(order(1, 2, 7).text.contains("no snapshot was made"));
         full(TIGHT);
-        for left in (0..4).rev() {
+        assert_eq!(
+            v.round(1200).unwrap(),
+            [],
+            "deleted files go first, and nobody waits for that with a lock"
+        );
+        assert!(v.disks.early().wanted());
+        full(FULL);
+        assert_eq!(v.round(1200).unwrap().len(), 1, "from here on there is no time for that");
+        full(TIGHT);
+        v.disks.early().done();
+        for left in (0..3).rev() {
             assert_eq!(v.round(1200).unwrap().len(), 1);
             assert_eq!(have(1).len() + have(2).len(), left, "one in each round, the oldest first");
         }
@@ -1132,9 +2063,1165 @@ mod tests {
     #[test]
     fn reads_what_lvs_says() {
         let t = "  pool|1000|12.50|3.10|\n  vol-a|600|5.00||pool\n  trash-b-1|100|||pool\n  other|50|||\n";
-        assert_eq!(read_pool(t, 1.0), Some(Pool { bytes: 1000, promised: 700, used: 13 }));
+        assert_eq!(read_pool(t, 1.0), Some(Pool { bytes: 1000, promised: 700, used: 13, held: None }));
         assert_eq!(read_pool(t, 2.0).unwrap().bytes, 2000);
         assert_eq!(read_pool("", 1.0), None);
+        let t = "pool|1000|50.00|3.10|\nvol-a|600|50.00||pool\nsnap-a-1|600|||pool\n";
+        assert_eq!(
+            read_pool(t, 1.0).unwrap().held,
+            Some(200),
+            "500 in the pool, and 300 of them in the volume"
+        );
+        let off = t.replace("600|50.00||pool\nsnap", "600|||pool\nsnap");
+        assert_eq!(read_pool(&off, 1.0).unwrap().held, None, "nobody can say");
+        let (thin, pool) =
+            ("0 2097152 thin 4096 2097151\n", "0 8388608 thin-pool 7 200/2048 70/65536 - rw x\n");
+        let table = "0 8388608 thin-pool 252:1 252:2 128 0 0\n";
+        assert_eq!(read_room(thin, pool, table), Some(Room { volume: 2 << 20, pool: 70 << 16 }));
+        assert_eq!(read_room("0 2097152 thin Fail\n", pool, table), None);
         assert_eq!(read_pool("  pool|1000|||\n", 1.0), None, "unknown is not empty");
+    }
+    #[test]
+    fn only_what_is_ours_and_in_use_goes_on_and_the_pool_first() {
+        let info = "a-vol--x|LVM-1|L-sw\n a-pool-tpool|LVM-2-tpool|LIsw\na-pool_tmeta|LVM-3-tmeta|L-sw\n\
+                    a-vol--run|LVM-4|L--w\na-vol--new|LVM-5|-Isw\na-root|LVM-6|L-sw\na--b-vol--x|LVM-7|L-sw\n\
+                    a-vol--y|CRYPT-LUKS2-1|L-sw\nNo devices found\n";
+        let l = stopped(info, "a");
+        let l: Vec<_> = l.iter().map(|s| (&s.device[..], &s.volume[..], s.loaded)).collect();
+        let want =
+            [("a-pool_tmeta", "pool", false), ("a-pool-tpool", "pool", true), ("a-vol--x", "vol-x", false)];
+        assert_eq!(l, want);
+        assert_eq!(stopped(info, "a-b").len(), 1);
+    }
+    #[test]
+    fn what_a_person_hides_from_lvm_stays_hidden() {
+        let ours = r#""r!^/dev/mapper/kermanich-(part-)?vol-[0-9a-z]+$!","r!^/dev/mapper/kermanich--vol--!""#;
+        let (a, b) =
+            (|| Some(r#"["a|/dev/sda|","r|.*|"]"#.to_owned()), || Some(r#""r|/dev/sdb|""#.to_owned()));
+        assert_eq!(hides(&[None, None], &[]), format!("devices{{filter=[{ours}]}}"));
+        assert_eq!(hides(&[None, a()], &[]), format!("devices{{filter=[{ours}]}}"));
+        assert_eq!(hides(&[a(), None], &[]), format!("devices{{global_filter=[{ours}]}}"));
+        assert_eq!(hides(&[a(), b()], &[]), format!(r#"devices{{filter=[{ours},"a|/dev/sda|","r|.*|"]}}"#));
+        assert_eq!(hides(&[b(), a()], &[]), format!(r#"devices{{filter=[{ours},"r|/dev/sdb|"]}}"#));
+        let with = hides(&[None, None], &["/dev/rbd0".into(), "/dev/rbd12".into()]);
+        assert_eq!(with, format!(r#"devices{{filter=[{ours},"r!^/dev/rbd0$!","r!^/dev/rbd12$!"]}}"#));
+        // Only images of ours, and none where there is no Ceph.
+        let dir = std::env::temp_dir().join(format!("kermanich-images-{}", std::process::id()));
+        for (n, name) in [("0", "vol-00000000030000000000000001"), ("1", "vol-data"), ("2", "backup")] {
+            fs::create_dir_all(dir.join(n)).unwrap();
+            fs::write(dir.join(n).join("name"), format!("{name}\n")).unwrap();
+        }
+        assert_eq!(images(&dir), ["/dev/rbd0"]);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(images(&dir).is_empty());
+    }
+    #[test]
+    fn a_disk_that_is_there_twice_is_named_with_both_names() {
+        // As LVM 2.03.31 prints it.
+        let two = "  /dev/loop0|MoOfq8-xNhn||g\n  /dev/loop1|MoOfq8-xNhn|duplicate|g\n  /dev/vdb|||\n  /dev/vda15|||\n";
+        let why = seen_twice(two, "g").unwrap();
+        assert!(
+            why.contains("`/dev/loop0` and `/dev/loop1`") && why.contains("Nothing was changed"),
+            "{why}"
+        );
+        // Another group is none of our business, and two disks of one group are no copy.
+        assert_eq!(seen_twice(two, "other"), None);
+        assert_eq!(seen_twice("  /dev/a|A||g\n  /dev/b|B||g\n  /dev/c|||\n  /dev/d|||\n", "g"), None);
+        assert_eq!(seen_twice("", "g"), None);
+    }
+    #[test]
+    fn what_a_cut_left_is_found_and_nothing_else() {
+        let lvs =
+            "  pool||119|\n  vol-a|1|0|pool\n  snap-a-5|3|117|pool\n  snap-a-6|4|118|pool\n  other|||\n";
+        let lvm = read_devices(lvs).unwrap();
+        assert_eq!((lvm.step, lvm.devices.len()), (119, 3));
+        assert!(read_devices("  vol-a|1|0|pool\n").is_none(), "without a pool nothing is known");
+        // As `thin_ls` says it. All were made in the step in which the pool still is.
+        let now = |step: u64, ids: &[u64]| ids.iter().map(|i| (*i, step)).collect::<Vec<_>>();
+        let left = |step, pool: &[u64]| {
+            let l = left_over(&lvm, step, &now(step, pool), false);
+            assert_eq!(l.lost, [0; 0]);
+            (l.unfinished, l.forgotten)
+        };
+        let six = || "snap-a-6".to_owned();
+        // LVM is one ahead: only what it still has to make goes, with the device that is in its way.
+        assert_eq!(left(118, &[1, 2, 3, 4]), (vec![(six(), Some(4))], vec![]));
+        assert_eq!(left(118, &[1, 3]), (vec![(six(), None)], vec![]));
+        // Both agree: only numbers after the last one, because LVM gives those away next.
+        assert_eq!(left(119, &[1, 2, 3, 4, 5, 9]), (vec![], vec![5, 9]));
+        assert_eq!(left(119, &[1, 3, 4]), (vec![], vec![]));
+        // Another history: a person has restored something.
+        for step in [0, 117, 120, 200] {
+            assert_eq!(left(step, &[1, 2, 3, 4, 5]), (vec![], vec![]), "{step}");
+        }
+        // A volume is never dropped, also when it seems unfinished.
+        let odd = read_devices("  pool||8|\n  vol-a|1|7|pool\n").unwrap();
+        assert_eq!(left_over(&odd, 7, &now(7, &[1]), true), Left::default());
+        let empty = read_devices("  pool||8|\n").unwrap();
+        assert_eq!(left_over(&empty, 8, &now(8, &[1, 2]), true), Left::default());
+        // In an image, whatever LVM does not know. A volume that is known stays.
+        assert_eq!(left_over(&lvm, 119, &now(119, &[1, 2, 3, 5]), true).forgotten, [2, 5]);
+        assert_eq!(left_over(&lvm, 117, &now(117, &[1, 2, 3, 5]), true), Left::default());
+        // A finished one that LVM does not know can be somebody's volume. It is named, and stays.
+        let old = read_pool_devices("  1   0\n  2 90\n  3 117\n  4 118\n  5 118\n  6 119\n").unwrap();
+        let l = left_over(&lvm, 119, &old, true);
+        assert_eq!((l.forgotten, l.lost), (vec![6], vec![2, 5]));
+        let l = left_over(&lvm, 119, &old, false);
+        assert_eq!((l.forgotten, l.lost), (vec![6], vec![5]));
+        // LVM still has to make number 4, and the pool has another 4 from long ago.
+        assert_eq!(left_over(&lvm, 118, &[(1, 0), (4, 60)], true).unfinished, [(six(), None)]);
+        assert!(read_pool_devices("1 0\n2\n").is_none() && read_pool_devices("1 x\n").is_none());
+        // What LVM hides is known to it.
+        let hidden = "  pool||9|\n  [pool_tdata]|||\n  [data_vdata]|7|3|pool\n  vol-a|1|0|pool\n";
+        let hidden = read_devices(hidden).unwrap();
+        assert_eq!(left_over(&hidden, 9, &[(1, 0), (7, 3)], true), Left::default());
+    }
+}
+
+/// With LVM, LUKS and device mapper as they are: `tests/real-disks.sh`. As root, on a machine for tests only.
+#[cfg(test)]
+mod real_disks {
+    use super::copies::{
+        base, capture, copy,
+        tests::{id, mark, refused},
+    };
+    use super::tests::half_made;
+    use super::*;
+    use kermanich_proto::disk::Mark;
+    use std::{
+        process::{Child, Command},
+        sync::atomic::AtomicBool,
+    };
+
+    fn sh(c: &str) -> String {
+        let (code, out, why) = sys::outcome(sys::LONG, "sh", &["-c", c]).unwrap();
+        assert_eq!(code, Some(0), "{c}: {out} {why}");
+        out.trim().to_owned()
+    }
+    /// A disk as a file, below a layer of device mapper that can stop everything at one moment.
+    struct Bed {
+        dir: PathBuf,
+        group: String,
+    }
+    impl Bed {
+        fn new(n: &str) -> Bed {
+            let b =
+                Bed { dir: std::env::temp_dir().join(format!("real-{n}")), group: format!("kermtest{n}") };
+            b.clean();
+            fs::create_dir_all(&b.dir).unwrap();
+            sh(&format!("truncate -s 4G {}", b.file()));
+            b.plug();
+            sh(&format!("vgcreate {} {}", b.group, b.base()));
+            b
+        }
+        fn file(&self) -> String {
+            format!("{}/disk", self.dir.display())
+        }
+        fn base(&self) -> String {
+            format!("/dev/mapper/{}base", self.group)
+        }
+        /// The layer begins 1 MiB into the file. Otherwise LVM finds its label on the loop device as well, and
+        /// refuses a disk that is there twice.
+        fn plug(&self) {
+            sh(&format!(
+                "l=$(losetup --find --show {}) && \
+                 echo 0 $(($(blockdev --getsz $l) - 2048)) linear $l 2048 | dmsetup create {}base",
+                self.file(),
+                self.group
+            ));
+        }
+        /// Everything off, whatever state it is in. `false`: something is left.
+        fn off(&self) -> bool {
+            let all =
+                format!("dmsetup ls | cut -f1 | grep -E '^(kermanich-(part-)?vol-real|{}-)'", self.group);
+            for _ in 0..10 {
+                let _ = sys::run(
+                    "sh",
+                    &["-c", &format!("for x in $({all}); do dmsetup resume $x; dmsetup remove $x; done")],
+                );
+            }
+            for layer in ["twin", "luks", "base"] {
+                let _ = sys::run("dmsetup", &["remove", "--retry", &format!("{}{layer}", self.group)]);
+            }
+            let loops = format!("for l in $(losetup -n -O NAME -j {}); do losetup -d $l; done", self.file());
+            let _ = sys::run("sh", &["-c", &loops]);
+            sys::run("sh", &["-c", &format!("{all}; dmsetup ls | grep '^{}'", self.group)]).is_err()
+        }
+        fn clean(&self) {
+            // Nothing here may wait for a stopped device, also when a test has failed.
+            let all = format!(
+                "dmsetup resume --noudevsync {0}base; for x in $(dmsetup ls | cut -f1 | grep '^{0}-'); do \
+                 dmsetup resume --noudevsync $x; done",
+                self.group
+            );
+            let _ = sys::run("sh", &["-c", &all]);
+            // A program that was ended just now may still hold it for a moment.
+            for _ in 0..50 {
+                if sys::unmount_below(&self.dir.join("volumes")).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            self.off();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+        fn lvm(&self) -> Lvm {
+            Lvm {
+                group: Some(self.group.clone()),
+                inside: None,
+                data: self.dir.clone(),
+                mounts: self.dir.join("volumes"),
+                promise: 1.0,
+                checked: Mutex::new(false),
+                changes: RwLock::default(),
+                early: Early::default(),
+                stale: AtomicBool::new(true),
+                lost: Mutex::default(),
+                machine: OnceLock::new(),
+            }
+        }
+        /// The power goes some time from now. Gives the last number that was acknowledged before.
+        fn cut(&self, round: u64, w: &Writer, end: &AtomicBool) -> u64 {
+            std::thread::sleep(Duration::from_millis(1000 + round * 370 % 900));
+            sh(&format!("dmsetup suspend --nolockfs --noflush {}base", self.group));
+            let acked = number(&self.dir.join("acked"));
+            sh(&format!("cp --sparse=always {} {}/after", self.file(), self.dir.display()));
+            // What happens from here on is not in the copy.
+            end.store(true, Ordering::Relaxed);
+            sh(&format!("kill -9 -{}; dmsetup resume {}base", w.0.id(), self.group));
+            acked
+        }
+        fn power_on(&self, round: u64, at: &Path, mut w: Writer) {
+            w.end();
+            for _ in 0..50 {
+                if sys::unmount_below(at).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(self.off(), "round {round}: something is left of it");
+            sh(&format!("mv {}/after {}", self.dir.display(), self.file()));
+            self.plug();
+        }
+        fn mapped(&self, name: &str) -> String {
+            format!("{}-{}", self.group, name.replace('-', "--"))
+        }
+    }
+    impl Drop for Bed {
+        fn drop(&mut self) {
+            self.clean();
+        }
+    }
+    const VOL: &str = "vol-real";
+    fn key() -> Hidden {
+        Hidden::new(vec![7; 64])
+    }
+    /// Devices for which an `ALERT` asked a person.
+    fn told(d: &Lvm) -> Vec<u64> {
+        d.lost.lock().unwrap().clone()
+    }
+    fn snaps(d: &Lvm) -> Vec<String> {
+        d.list().unwrap().into_keys().filter(|n| n.starts_with("snap-")).collect()
+    }
+    /// A program that writes a number, waits until the disk has it, says so outside, and makes the pool work.
+    /// It adds the number to `all`, and writes it over the last one in `n`. Only `all` can be held to it: a cut after
+    /// `n` was emptied and before it is written leaves `n` empty, on every disk.
+    struct Writer(Child);
+    impl Writer {
+        fn new(at: &Path, dir: &Path) -> Writer {
+            use std::os::unix::process::CommandExt;
+            let c = format!(
+                "cd {} && i=$(tail -n 1 all 2>/dev/null || echo 0); while i=$((i+1)); echo $i > n && sync n && \
+                 echo $i >> all && sync all && echo $i > {}/acked; do dd if=/dev/urandom of=f$((i%5)) bs=1M count=8 2>/dev/null; done",
+                at.display(),
+                dir.display()
+            );
+            Writer(Command::new("sh").args(["-c", &c]).process_group(0).spawn().unwrap())
+        }
+        fn end(&mut self) {
+            let _ = sys::run("sh", &["-c", &format!("kill -9 -{}", self.0.id())]);
+            let _ = self.0.wait();
+            // What the shell had started ends a moment later, and until then the volume is in use.
+            let gone = format!("kill -0 -{} 2>/dev/null", self.0.id());
+            for _ in 0..300 {
+                if sys::run("sh", &["-c", &gone]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("the writer does not end");
+        }
+    }
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            // Not `wait`: one that hangs with its disk ends only after the bed has let it go on.
+            let _ = sys::run("sh", &["-c", &format!("kill -9 -{}", self.0.id())]);
+        }
+    }
+    /// The group as LVM writes it down in the middle of `lvremove`.
+    fn half_removed(group: &str, gone: &str, id: u64, step: u64) -> String {
+        let (mut out, mut pool, mut depth) = (String::new(), false, 0);
+        for l in group.lines() {
+            let t = l.trim();
+            if depth > 0 || (!gone.is_empty() && t == format!("{gone} {{")) {
+                depth += t.ends_with('{') as i32 - (t == "}") as i32;
+                continue;
+            }
+            pool |= t == r#"type = "thin-pool""#;
+            if pool && t.starts_with("transaction_id = ") {
+                out += &format!("transaction_id = {step}\n");
+                continue;
+            }
+            out += &format!("{l}\n");
+            if pool && t.starts_with("discards = ") {
+                out += &format!("message1 {{\ndelete = {id}\n}}\n");
+                pool = false;
+            }
+        }
+        out
+    }
+    #[test]
+    fn a_message_that_lvm_has_written_down_is_seen() {
+        let group = "g {\n\tlogical_volumes {\n\t\tpool {\n\t\t\tsegment1 {\n\t\t\t\ttype = \"thin-pool\"\n\
+                     \t\t\t\ttransaction_id = 5\n\t\t\t\tdiscards = \"passdown\"\n\t\t\t}\n\t\t}\n\
+                     \t\tsnap-a {\n\t\t\tsegment1 {\n\t\t\t\ttransaction_id = 4\n\t\t\t}\n\t\t}\n\t}\n}\n";
+        assert!(!messages(group) && !messages("message {\n") && !messages("# message1 {\n"));
+        let half = half_removed(group, "snap-a", 7, 6);
+        assert!(messages(&half) && half.contains("transaction_id = 6\n") && half.contains("delete = 7\n"));
+        assert!(!half.contains("snap-a") && half.matches('{').count() == half.matches('}').count(), "{half}");
+        assert!(half_removed(group, "", 7, 5).contains("transaction_id = 4\n"));
+    }
+    fn number(p: &Path) -> u64 {
+        fs::read_to_string(p).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+    }
+
+    /// After a cut everything that was acknowledged is there. `n` itself may be empty, or have zero bytes in place of the
+    /// next number: the cut came while it was written anew. ext4 notes the length and the room of a file before the
+    /// data is there, and room without data reads as zeros. Blocks that the pool had lost would not: below LUKS they
+    /// become noise. In both cases `all` has the number.
+    fn nothing_lost(d: &Lvm, at: &Path, round: u64, acked: u64) {
+        assert_eq!(told(d), [0; 0], "round {round}: a cut leaves nothing that a person has to look at");
+        let all = fs::read_to_string(at.join("all")).unwrap_or_default();
+        let was = all.lines().filter_map(|l| l.parse().ok()).max().unwrap_or(0u64);
+        let n = fs::read_to_string(at.join("n")).unwrap_or_else(|e| e.to_string());
+        let unfinished = n.bytes().all(|b| b == 0);
+        if was < acked || (number(&at.join("n")) < acked && !unfinished) {
+            sh(&format!("ls -la --full-time {0} >&2; tail -n 3 {0}/all >&2", at.display()));
+            panic!("round {round}: {was} is there, {n:?} in `n`, and {acked} was acknowledged");
+        }
+        if round > 1 && unfinished {
+            println!("round {round}: the cut came while `n` was written anew. {was} is there");
+        }
+    }
+
+    /// The power goes while a program writes and snapshots come and go. `ROUNDS`: how often, 60 without it.
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_power_cut_costs_nothing_that_was_acknowledged() {
+        let rounds = std::env::var("ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(60u64);
+        let (b, k) = (Bed::new("cut"), key());
+        b.lvm().create(VOL, (1 << 30) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        let mut acked = 0;
+        for round in 1..=rounds {
+            let d = b.lvm();
+            // The first command after the start, as in the agent.
+            let left = snaps(&d);
+            for n in &left {
+                d.remove(n).unwrap_or_else(|e| panic!("round {round}: {e}"));
+            }
+            // Twice, because one that fails is followed by a repair, and must not be needed here.
+            for n in ["snap-probe-1", "snap-probe-2"] {
+                d.snapshot(VOL, n).unwrap_or_else(|e| panic!("round {round}, no snapshot is possible: {e}"));
+                d.remove(n).unwrap();
+            }
+            let at = d.mount(VOL, "ext4", Some(&k)).unwrap_or_else(|e| panic!("round {round}: {e}"));
+            nothing_lost(&d, &at, round, acked);
+            let (end, w) = (AtomicBool::new(false), Writer::new(&at, &b.dir));
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let name = |n: u64| format!("snap-r{round}-{n}");
+                    for n in 1.. {
+                        if end.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let _ = d.snapshot(VOL, &name(n));
+                        if n > 2 {
+                            let _ = d.remove(&name(n - 2));
+                        }
+                    }
+                });
+                acked = b.cut(round, &w, &end);
+            });
+            b.power_on(round, &at, w);
+            println!("round {round}: {acked} acknowledged, {} snapshots were there", left.len());
+        }
+    }
+    /// Name, origin and mark of everything in the group.
+    fn marks(d: &Lvm) -> BTreeMap<String, (String, String)> {
+        d.said().unwrap().into_iter().map(|s| (s.name, (s.origin, s.tags.join(",")))).collect()
+    }
+    /// What LVM, the pool and the kernel know, for a test that fails. It changes nothing.
+    fn picture(d: &Lvm) -> String {
+        let (g, pool) = (d.group(), format!("{}-tpool", d.device(POOL)));
+        let say = |r: Result<String, String>| r.unwrap_or_else(|e| format!("({e})"));
+        let what = "lv_name,origin,thin_id,transaction_id,lv_active,lv_tags";
+        let file = d.data.join("picture.vg");
+        let written = d.lvm("vgcfgbackup", &["-f", &file.to_string_lossy(), g]);
+        let written = written.and_then(|_| fs::read_to_string(&file).map_err(|e| e.to_string()));
+        let map = "dmsetup message \"$0\" 0 reserve_metadata_snap; thin_ls -m -o DEV,TRANSACTION,CREATE_TIME \
+                   \"$1\"; dmsetup message \"$0\" 0 release_metadata_snap";
+        [
+            say(d.lvm("lvs", &["-a", "-o", what, g])),
+            say(sys::run("dmsetup", &["status"])),
+            say(sys::run("dmsetup", &["table"])),
+            say(sys::run("sh", &["-c", map, &pool, &format!("{}_tmeta", d.device(POOL))])),
+            say(sys::run("sh", &["-c", "dmesg | tail -n 15"])),
+            say(written),
+        ]
+        .join("\n---\n")
+    }
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn lvm_keeps_the_mark_and_the_origin_of_a_copy() {
+        let (b, k, other) = (Bed::new("mark"), key(), Hidden::new(vec![9; 64]));
+        let d = b.lvm();
+        let (cap, one, two) = (capture(&id(9)), copy(&mark(1)), copy(&mark(2)));
+        let bytes = (1 << 28) + LUKS_BYTES;
+        d.create(VOL, bytes, "ext4", Some(&k)).unwrap();
+        let at = d.mount(VOL, "ext4", Some(&k)).unwrap();
+        sh(&format!("echo first > {0}/said && sync {0}/said", at.display()));
+        d.unmount(VOL).unwrap();
+
+        // The original: a key of its own, then closed for writing.
+        d.snapshot(VOL, "snap-real-1").unwrap();
+        d.restore("snap-real-1", &cap, Some((&k, &other))).unwrap();
+        d.change("lvchange", &["-pr", &format!("{}/{cap}", b.group)]).unwrap();
+        d.lvm("lvchange", &["-an", &format!("{}/{cap}", b.group)]).unwrap();
+        d.lvm("lvchange", &["-ay", "-K", &format!("{}/{cap}", b.group)]).unwrap();
+        let write = format!("dd if=/dev/zero of={} bs=4096 count=1 oflag=direct", d.device(&cap));
+        assert!(sys::run("sh", &["-c", &write]).is_err(), "nothing writes to the original");
+        // It needs neither the snapshot nor the volume that it came from.
+        d.remove("snap-real-1").unwrap();
+        d.remove(VOL).unwrap();
+
+        // Copies of it can be written to. The mark is there at once, and stays with another name.
+        for (n, name) in [(1, &one), (2, &two)] {
+            let part = d.copy_of(&cap, &mark(n)).unwrap();
+            assert_eq!(marks(&d)[&part], (cap.clone(), mark(n).tag()), "in the command that makes it");
+            d.rename(&part, name).unwrap();
+            assert_eq!(marks(&d)[name], (cap.clone(), mark(n).tag()));
+        }
+        assert_eq!(marks(&d)[&cap].1, "", "the original has none");
+        let at = d.mount(&one, "ext4", Some(&other)).unwrap();
+        sh(&format!("grep -q first {0}/said && echo second > {0}/said && sync {0}/said", at.display()));
+        // A snapshot of a copy, also the one that `settle` makes, must not look like a copy.
+        d.snapshot(&one, "snap-real-2").unwrap();
+        assert_eq!(marks(&d)["snap-real-2"], (one.clone(), String::new()));
+        d.remove("snap-real-2").unwrap();
+        d.unmount(&one).unwrap();
+
+        // After a start of the machine all of it still says the same.
+        let before = marks(&d);
+        assert!(b.off());
+        b.plug();
+        let d = b.lvm();
+        d.list().unwrap();
+        assert_eq!(marks(&d), before);
+
+        // To LVM an empty condition is one that fits what has no mark. It took the original in the first run.
+        d.snapshot(&one, "snap-real-3").unwrap();
+        let before = marks(&d);
+        for (name, mark, origin) in refused(&cap) {
+            assert!(d.remove_marked(&name, &mark, &origin).is_err(), "{name} with {mark:?} of {origin:?}");
+            assert_eq!(marks(&d), before, "{name} with {mark:?} of {origin:?}");
+        }
+        // And whole ones that do not fit this disk, so that LVM itself has to say no.
+        let elsewhere = Mark { pool: id(8), ..mark(1) }.tag();
+        for (mark, origin) in [(elsewhere, cap.clone()), (mark(1).tag(), capture(&id(8)))] {
+            let e = d.remove_marked(&one, &mark, &origin).unwrap_err();
+            assert!(e.contains("LVM says another"), "{e}");
+            assert_eq!(marks(&d), before);
+        }
+        d.remove_marked(&one, &mark(1).tag(), &cap).unwrap();
+        assert!(!marks(&d).contains_key(&one));
+
+        // Kept by a person: without the mark nothing takes it.
+        d.change("lvchange", &["--deltag", &mark(2).tag(), &format!("{}/{two}", b.group)]).unwrap();
+        d.remove_marked(&two, &mark(2).tag(), &cap).unwrap_err();
+        assert_eq!(marks(&d)[&two], (cap.clone(), String::new()));
+
+        // The other copies have shown nothing of what one of them wrote.
+        let at = d.mount(&two, "ext4", Some(&other)).unwrap();
+        sh(&format!("grep -q first {}/said", at.display()));
+        // LVM lets an original go under its copies. They stay whole, and say no origin any more. So we have to refuse.
+        d.remove(&cap).unwrap();
+        assert_eq!(marks(&d)[&two].0, "");
+        sh(&format!("cat {}/said", at.display()));
+        d.unmount(&two).unwrap();
+        assert_eq!(told(&d), [0; 0]);
+    }
+    /// The power goes while copies come and go. Whatever is there afterwards has its mark, or is an original.
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn no_power_cut_leaves_a_copy_without_a_mark() {
+        let rounds = std::env::var("ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(60u64);
+        let (b, k, from) = (Bed::new("markcut"), key(), base(&id(3)));
+        b.lvm().create(VOL, (1 << 30) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        b.lvm().snapshot(VOL, &from).unwrap();
+        let (mut acked, mut n, mut seen, mut parts) = (0, 1, 0, 0);
+        for round in 1..=rounds {
+            let d = b.lvm();
+            d.list().unwrap_or_else(|e| panic!("round {round}: {e}\n{}", picture(&d)));
+            for s in d.said().unwrap() {
+                let whole = s.name.trim_start_matches("part-");
+                if !whole.starts_with("copy-") {
+                    continue;
+                }
+                let m = s.mark().unwrap_or_else(|| panic!("round {round}: {s:?} has no mark"));
+                assert_eq!((whole, &s.origin), (copy(&m).as_str(), &from), "round {round}");
+                if whole == s.name {
+                    d.remove_marked(&s.name, &m.tag(), &from).unwrap();
+                } else {
+                    d.part(whole).unwrap();
+                    parts += 1;
+                }
+                seen += 1;
+                assert!(!marks(&d).contains_key(&s.name), "round {round}: {}", s.name);
+            }
+            assert_eq!(marks(&d)[&from], (VOL.into(), String::new()), "round {round}");
+            let at = d.mount(VOL, "ext4", Some(&k)).unwrap_or_else(|e| panic!("round {round}: {e}"));
+            nothing_lost(&d, &at, round, acked);
+            let (end, w) = (AtomicBool::new(false), Writer::new(&at, &b.dir));
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !end.load(Ordering::Relaxed) {
+                        n += 1;
+                        let _ = d.copy_of(&from, &mark(n)).and_then(|part| d.rename(&part, &copy(&mark(n))));
+                        if n > 3 {
+                            let old = mark(n - 2);
+                            let _ = d.remove_marked(&copy(&old), &old.tag(), &from);
+                        }
+                    }
+                });
+                acked = b.cut(round, &w, &end);
+            });
+            b.power_on(round, &at, w);
+        }
+        println!("{n} copies were made, {seen} were there after a cut, {parts} of them unfinished");
+        assert!(seen > rounds / 2, "(control) the cuts came while copies were there");
+    }
+    /// One pass, as the agent does it.
+    fn trim(d: &Lvm) -> Result<(), String> {
+        let mut from = 0;
+        loop {
+            match d.trim(VOL, from, 1 << 30)? {
+                Step::More => from += 1 << 30,
+                Step::End => return Ok(()),
+                Step::Busy => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+    const MIB: u64 = 1 << 20;
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_trim_gives_back_the_room_of_deleted_files() {
+        let (b, k) = (Bed::new("trim"), key());
+        let d = b.lvm();
+        d.create(VOL, (2 << 30) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        let at = d.mount(VOL, "ext4", Some(&k)).unwrap();
+        let fill =
+            || sh(&format!("cd {} && dd if=/dev/urandom of=big bs=1M count=900 && sync", at.display()));
+        let delete = || sh(&format!("cd {} && rm big && sync", at.display()));
+        // After the first mount ext4 writes its tables of inodes in the background, here 32 MiB. They are no file.
+        let (mut was, mut calm) = (d.taken(VOL).unwrap(), 0);
+        for _ in 0..120 {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = d.taken(VOL).unwrap();
+            calm = if now.volume == was.volume { calm + 1 } else { 0 };
+            was = now;
+            if calm == 10 {
+                break;
+            }
+        }
+        assert_eq!(calm, 10, "(control) an empty file system comes to rest");
+        let empty = d.pool().unwrap().used;
+        fill();
+        let full = d.taken(VOL).unwrap();
+        // `used` is the higher one of data and metadata, and an empty pool begins with 12 % of its metadata.
+        assert!(full.pool > was.pool + 890 * MIB && d.pool().unwrap().used > empty + 10);
+        delete();
+        std::thread::sleep(Duration::from_secs(6));
+        assert!(d.taken(VOL).unwrap().pool + 10 * MIB > full.pool, "without a trim nothing comes back");
+        trim(&d).unwrap();
+        let after = d.taken(VOL).unwrap();
+        println!("{} MiB before, {} full, {} after", was.pool / MIB, full.pool / MIB, after.pool / MIB);
+        assert!(after.pool < was.pool + 20 * MIB && after.volume < was.volume + 20 * MIB);
+        assert!(d.pool().unwrap().used <= empty + 1);
+
+        // What a snapshot holds comes back only when it goes.
+        fill();
+        d.snapshot(VOL, "snap-real-1").unwrap();
+        delete();
+        std::thread::sleep(Duration::from_secs(6));
+        let before = d.taken(VOL).unwrap();
+        trim(&d).unwrap();
+        let after = d.taken(VOL).unwrap();
+        assert!(before.volume > after.volume + 890 * MIB && before.pool < after.pool + 20 * MIB);
+        let held = d.pool().unwrap().held.expect("the volume is switched on");
+        assert!((850 * MIB..1100 * MIB).contains(&held), "{} MiB are held", held / MIB);
+        d.remove("snap-real-1").unwrap();
+        assert!(d.taken(VOL).unwrap().pool < was.pool + 20 * MIB);
+        assert_eq!(d.pool().unwrap().held, None);
+
+        // One that is stopped is left alone.
+        let dev = b.mapped(VOL);
+        sh(&format!("dmsetup suspend {dev}"));
+        let r = d.trim(VOL, 0, 1 << 30);
+        sh(&format!("dmsetup resume {dev}"));
+        assert_eq!(r, Ok(Step::Busy));
+        d.unmount(VOL).unwrap();
+        assert!(
+            d.trim(VOL, 0, 1 << 30).unwrap_err().contains("not mounted"),
+            "never the disk of the machine"
+        );
+    }
+    /// The disk below stops answering in the middle: the kernel then does not even end the program that is killed.
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_trim_that_hangs_is_left_behind() {
+        let (b, k) = (Bed::new("trimhang"), key());
+        let d = b.lvm();
+        d.create(VOL, (1 << 30) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        let at = d.mount(VOL, "ext4", Some(&k)).unwrap();
+        sh(&format!(
+            "cd {} && dd if=/dev/urandom of=big bs=1M count=500 && sync && rm big && sync",
+            at.display()
+        ));
+        std::thread::sleep(Duration::from_secs(6));
+        sh(&format!("dmsetup suspend --nolockfs --noflush {}base", b.group));
+        let begin = std::time::Instant::now();
+        let r = d.trim(VOL, 0, 1 << 30);
+        let took = begin.elapsed();
+        sh(&format!("dmsetup resume {}base", b.group));
+        assert!(r.as_ref().is_err_and(|e| e.contains("did not end")), "{r:?}");
+        assert!(took < crate::trim::HANGS + Duration::from_secs(5), "{took:?}");
+        // It goes on as if nothing had been.
+        std::thread::sleep(Duration::from_secs(2));
+        trim(&d).unwrap();
+        assert!(d.taken(VOL).unwrap().volume < 100 * MIB);
+    }
+    /// The power goes while a program writes and deletes, and a trim runs: nothing that is in use may be given away.
+    /// `TRIMS`: how often, 20 without it.
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_power_cut_in_a_trim_takes_nothing_that_is_used() {
+        let rounds = std::env::var("TRIMS").ok().and_then(|n| n.parse().ok()).unwrap_or(20u64);
+        let (b, k) = (Bed::new("trimcut"), key());
+        let d = b.lvm();
+        d.create(VOL, (1 << 30) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        let at = d.mount(VOL, "ext4", Some(&k)).unwrap();
+        // Files that stay, in between others that go.
+        sh(&format!(
+            "cd {} && for i in $(seq 60); do dd if=/dev/urandom of=keep$i bs=100K count=7; dd if=/dev/urandom \
+             of=go$i bs=100K count=9; done 2>/dev/null; sha256sum keep* > sums && sync && rm go* && sync",
+            at.display()
+        ));
+        d.unmount(VOL).unwrap();
+        let (mut acked, mut all) = (0, 0);
+        for round in 1..=rounds {
+            let d = b.lvm();
+            let at = d.mount(VOL, "ext4", Some(&k)).unwrap_or_else(|e| panic!("round {round}: {e}"));
+            nothing_lost(&d, &at, round, acked);
+            sh(&format!("cd {} && sha256sum --quiet -c sums", at.display()));
+            let (end, w) = (AtomicBool::new(false), Writer::new(&at, &b.dir));
+            let done = std::sync::atomic::AtomicU64::new(0);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !end.load(Ordering::Relaxed) {
+                        if d.trim(VOL, 0, 1 << 30) == Ok(Step::More) {
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+                acked = b.cut(round, &w, &end);
+            });
+            all += done.load(Ordering::Relaxed);
+            b.power_on(round, &at, w);
+        }
+        println!("{rounds} cuts, {all} trims");
+        assert!(all > rounds, "there was a trim in most of the rounds");
+        let d = b.lvm();
+        let at = d.mount(VOL, "ext4", Some(&k)).unwrap();
+        sh(&format!("cd {} && sha256sum --quiet -c sums", at.display()));
+        sys::unmount_below(&at).unwrap();
+        sh(&format!("e2fsck -fn {}", d.inner(VOL)));
+    }
+    fn is_stopped(device: &str) -> bool {
+        let d = fs::canonicalize(format!("/dev/mapper/{device}")).unwrap();
+        let of = d.file_name().unwrap().to_string_lossy().into_owned();
+        fs::read_to_string(format!("/sys/class/block/{of}/dm/suspended")).unwrap().trim() == "1"
+    }
+    /// A volume that a program writes to.
+    fn in_use(b: &Bed) -> (Lvm, Writer) {
+        let d = b.lvm();
+        d.create(VOL, (1 << 29) + LUKS_BYTES, "ext4", Some(&key())).unwrap();
+        let at = d.mount(VOL, "ext4", Some(&key())).unwrap();
+        let w = Writer::new(&at, &b.dir);
+        assert!(goes_on(b), "(control) the program writes");
+        (d, w)
+    }
+    fn goes_on(b: &Bed) -> bool {
+        let was = number(&b.dir.join("acked"));
+        (0..300).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            number(&b.dir.join("acked")) > was + 1
+        })
+    }
+    fn ends(d: &Lvm, mut w: Writer) {
+        w.end();
+        d.unmount(VOL).unwrap();
+        d.mount(VOL, "ext4", Some(&key())).unwrap();
+        d.unmount(VOL).unwrap();
+    }
+    /// The process of an LVM command that works on something in this group.
+    fn command_of(program: &str, group: &str) -> Option<rustix::process::Pid> {
+        fs::read_dir("/proc").unwrap().flatten().find_map(|e| {
+            let line = fs::read_to_string(e.path().join("cmdline")).ok()?;
+            let ours = line.starts_with(program) && line.contains(group);
+            ours.then(|| rustix::process::Pid::from_raw(e.file_name().to_str()?.parse().ok()?))?
+        })
+    }
+
+    /// `KILLS`: how often, 60 without it.
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_snapshot_command_that_is_killed_stops_no_program() {
+        let kills = std::env::var("KILLS").ok().and_then(|n| n.parse().ok()).unwrap_or(60u64);
+        let b = Bed::new("kill");
+        let (d, w) = in_use(&b);
+        let (vol, mut while_stopped, mut failed, mut kept) = (b.mapped(VOL), 0, 0, 0);
+        for n in 1..=kills {
+            let name = format!("snap-real-{n}");
+            let end = AtomicBool::new(false);
+            let (r, hit) = std::thread::scope(|s| {
+                let killer = s.spawn(|| {
+                    let pid = loop {
+                        match command_of("lvcreate", &b.group) {
+                            Some(p) => break p,
+                            None if end.load(Ordering::Relaxed) => return false,
+                            None => {}
+                        }
+                    };
+                    // Two of three in the moment in which the volume is stopped, the others anywhere.
+                    let anywhere = Duration::from_millis(n * 7 % 150);
+                    let since = std::time::Instant::now();
+                    while !end.load(Ordering::Relaxed) {
+                        let now = if n % 3 == 0 { since.elapsed() > anywhere } else { is_stopped(&vol) };
+                        if now {
+                            let r = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                            return n % 3 != 0 && r.is_ok();
+                        }
+                    }
+                    false
+                });
+                let r = d.snapshot(VOL, &name);
+                end.store(true, Ordering::Relaxed);
+                (r, killer.join().unwrap())
+            });
+            assert!(!is_stopped(&vol), "round {n}: {r:?}");
+            assert!(goes_on(&b), "round {n}: the program hangs. {r:?}");
+            (while_stopped, failed) = (while_stopped + u32::from(hit), failed + u32::from(r.is_err()));
+            // One that is there after an error was made while the volume was stopped, so it is a good one.
+            let there = snaps(&d);
+            assert!(r.is_err() || there.contains(&name), "round {n}: it is not there");
+            kept += u32::from(r.is_err() && there.contains(&name));
+            // The next command works.
+            for old in there {
+                d.remove(&old).unwrap_or_else(|e| panic!("round {n}: {e}"));
+            }
+        }
+        println!(
+            "{failed} of {kills} commands failed, {while_stopped} killed with the volume stopped, {kept} were done"
+        );
+        assert!(while_stopped >= kills as u32 / 6, "(control) hardly any was ended at the right moment");
+        d.snapshot(VOL, "snap-real-0").unwrap();
+        ends(&d, w);
+    }
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn an_agent_that_starts_lets_stopped_volumes_go_on() {
+        let b = Bed::new("start");
+        let (_, w) = in_use(&b);
+        let (vol, pool) = (b.mapped(VOL), b.mapped("pool-tpool").replace("pool--tpool", "pool-tpool"));
+        let begins = std::time::Instant::now;
+        for what in [vec![&vol], vec![&vol, &pool]] {
+            what.iter().for_each(|x| drop(sh(&format!("dmsetup suspend --nolockfs {x}"))));
+            let at = begins();
+            b.lvm().list().unwrap();
+            assert!(at.elapsed() < Duration::from_secs(60), "{what:?}: {:?}", at.elapsed());
+            assert!(what.iter().all(|x| !is_stopped(x)) && goes_on(&b), "{what:?}");
+        }
+        // With a new table, which is of a change that LVM knows nothing of.
+        let table = || sh(&format!("dmsetup table {vol}"));
+        let was = table();
+        let (start, rest) = was.split_once(' ').unwrap();
+        let (length, rest) = rest.split_once(' ').unwrap();
+        let more = length.parse::<u64>().unwrap() + 8192;
+        sh(&format!(
+            "dmsetup load {vol} --table '{start} {more} {rest}' && dmsetup suspend --nolockfs {vol}"
+        ));
+        b.lvm().list().unwrap();
+        assert!(!is_stopped(&vol) && goes_on(&b));
+        assert_eq!(table(), was);
+        // While an LVM command works on the group it may be the one that has stopped it.
+        let d = b.lvm();
+        let lock = d.no_command_runs().unwrap();
+        sh(&format!("dmsetup suspend --nolockfs {vol}"));
+        let e = d.list().unwrap_err();
+        assert!(e.contains("still works on this group") && is_stopped(&vol), "{e}");
+        drop(lock);
+        d.list().unwrap();
+        assert!(goes_on(&b));
+        ends(&d, w);
+    }
+    /// What an LVM command does that sees the LUKS device on a stopped volume, and what ours do.
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_stopped_volume_holds_no_command() {
+        let b = Bed::new("scan");
+        let (d, w) = in_use(&b);
+        d.list().unwrap();
+        sh(&format!("dmsetup suspend --nolockfs {}", b.mapped(VOL)));
+        let at = std::time::Instant::now();
+        let hangs = sys::run_for(Duration::from_secs(8), "lvs", &[&b.group]);
+        println!("lvs as the machine has it: {hangs:?} after {:?}", at.elapsed());
+        // By its name, because one that is ending has no command line any more.
+        let runs = || sys::run("pgrep", &["-x", "lvs"]).is_ok();
+        println!(
+            "after SIGKILL it is {}",
+            if runs() { "still there, and waits in the kernel" } else { "gone" }
+        );
+        let at = std::time::Instant::now();
+        d.list().unwrap();
+        d.pool().unwrap();
+        assert!(at.elapsed() < Duration::from_secs(30), "{:?}", at.elapsed());
+        assert!(is_stopped(&b.mapped(VOL)), "(control) all of this was with a stopped volume");
+        b.lvm().list().unwrap();
+        assert!(goes_on(&b));
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            !runs()
+        });
+        assert!(gone, "nothing is left of the command that hung");
+        ends(&d, w);
+    }
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_group_that_lies_on_luks_of_a_person_is_found() {
+        let (b, k) = (Bed::new("luks"), key());
+        let (g, base, file) = (&b.group, b.base(), b.dir.join("key"));
+        fs::write(&file, k.reveal()).unwrap();
+        sh(&format!(
+            "vgremove -y {g} && wipefs -aq {base} && cryptsetup -q luksFormat --pbkdf pbkdf2 --pbkdf-force-iterations \
+             1000 --key-file {0} {base} && cryptsetup open --key-file {0} {base} {g}luks && vgcreate {g} /dev/mapper/{g}luks",
+            file.display()
+        ));
+        let d = b.lvm();
+        d.create(VOL, (1 << 28) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        d.mount(VOL, "ext4", Some(&k)).unwrap();
+        d.snapshot(VOL, "snap-real-1").unwrap();
+        assert!(b.lvm().list().unwrap().contains_key("snap-real-1"));
+        d.unmount(VOL).unwrap();
+    }
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_device_that_lvm_has_forgotten_stops_no_snapshot() {
+        let (b, k) = (Bed::new("forgot"), key());
+        b.lvm().create(VOL, (1 << 28) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        let pool = format!("{}-tpool", b.mapped("pool"));
+        // Found when the agent starts, and also after the command that fails because of it.
+        sh(&format!("dmsetup message {pool} 0 'create_thin 2'"));
+        let d = b.lvm();
+        d.snapshot(VOL, "snap-real-1").unwrap();
+        sh(&format!("dmsetup message {pool} 0 'create_thin 3'"));
+        assert!(d.snapshot(VOL, "snap-real-2").is_err());
+        d.snapshot(VOL, "snap-real-3").unwrap();
+        assert_eq!(snaps(&d), ["snap-real-1", "snap-real-3"]);
+        // Both the volume and what was made before are still there.
+        d.mount(VOL, "ext4", Some(&k)).unwrap();
+        d.unmount(VOL).unwrap();
+    }
+    /// The three states between the steps of `lvremove`, written down as LVM does it.
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_removal_that_was_cut_leaves_nothing_in_the_pool() {
+        let (b, k) = (Bed::new("half"), key());
+        b.lvm().create(VOL, (1 << 28) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        let (g, pool) = (b.group.clone(), format!("{}-tpool", b.mapped("pool")));
+        let step = || sh(&format!("dmsetup status {pool} | cut -d' ' -f4")).trim().parse::<u64>().unwrap();
+        let ids = |d: &Lvm| {
+            let t = d.lvm("lvs", &["-a", "--noheadings", "-o", "lv_name,thin_id", &g]).unwrap();
+            let row = |l: &str| {
+                Some((l.split_whitespace().next()?.into(), l.split_whitespace().nth(1)?.parse().ok()?))
+            };
+            t.lines().filter_map(row).collect::<BTreeMap<String, u64>>()
+        };
+        let in_pool = || {
+            sh(&format!("dmsetup message {pool} 0 reserve_metadata_snap"));
+            let t = sh(&format!("thin_ls -m --no-headers -o DEV /dev/mapper/{}_tmeta", b.mapped("pool")));
+            sh(&format!("dmsetup message {pool} 0 release_metadata_snap"));
+            t.split_whitespace().map(|n| n.parse().unwrap()).collect::<BTreeSet<u64>>()
+        };
+        let known = |d: &Lvm| ids(d).into_values().collect::<BTreeSet<u64>>();
+        // `gone`: LVM has forgotten it already. `step`: where LVM thinks that the pool is.
+        let write = |gone: &str, id: u64, step: u64| {
+            let (old, new) = (b.dir.join("was.vg"), b.dir.join("half.vg"));
+            sh(&format!("rm -f {0}; vgcfgbackup -f {0} {g}", old.display()));
+            let t = half_removed(&fs::read_to_string(&old).unwrap(), gone, id, step);
+            assert!(messages(&t), "(control) {t}");
+            fs::write(&new, t).unwrap();
+            sh(&format!("vgcfgrestore --force -y -f {} {g}", new.display()));
+        };
+        let d = b.lvm();
+        // What LVM does without our help. If this fails, LVM is repaired, and `settle` can go.
+        d.snapshot(VOL, "snap-a").unwrap();
+        write("", 99, step());
+        let a = ids(&d)["snap-a"];
+        d.lvm("lvremove", &["--yes", &format!("{g}/snap-a")]).unwrap();
+        assert!(!known(&d).contains(&a) && in_pool().contains(&a), "(control) LVM leaves {a} in the pool");
+        sh(&format!("dmsetup message {pool} 0 'delete {a}'"));
+        assert_eq!(known(&d), in_pool());
+
+        for off in [false, true] {
+            let stop = || {
+                if off {
+                    sh(&format!("vgchange -an {g}"));
+                }
+            };
+            let d = b.lvm();
+            for n in ["snap-a", "snap-b", "snap-c"] {
+                d.snapshot(VOL, n).unwrap();
+            }
+            // Written down, and the pool has not heard of it.
+            write("snap-a", ids(&d)["snap-a"], step() + 1);
+            stop();
+            let d = b.lvm();
+            d.remove("snap-b").unwrap();
+            assert_eq!(known(&d), in_pool(), "off: {off}");
+            // The pool has done it, and LVM has not written that down.
+            write("", 99, step());
+            stop();
+            let d = b.lvm();
+            d.remove("snap-c").unwrap();
+            assert_eq!(known(&d), in_pool(), "off: {off}");
+            // The way out of that was cut as well.
+            d.snapshot(VOL, "snap-a").unwrap();
+            d.snapshot(VOL, CLEARS).unwrap();
+            stop();
+            let d = b.lvm();
+            d.remove("snap-a").unwrap();
+            assert_eq!(known(&d), in_pool(), "off: {off}");
+            assert_eq!(d.list().unwrap().into_keys().collect::<Vec<_>>(), [POOL, VOL]);
+            assert_eq!(told(&d), [0; 0]);
+        }
+        d.mount(VOL, "ext4", Some(&k)).unwrap();
+        d.unmount(VOL).unwrap();
+    }
+    /// The power goes when LVM has written down a new volume and the pool has not made it yet. Its `vgchange` does not
+    /// make it either, and gives up there. No volume of the machine may depend on that.
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_new_volume_that_was_cut_stops_no_other() {
+        let (b, k) = (Bed::new("begun"), key());
+        let d = b.lvm();
+        d.create(VOL, (1 << 28) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        let at = d.mount(VOL, "ext4", Some(&k)).unwrap();
+        sh(&format!("echo here > {0}/said && sync {0}/said", at.display()));
+        d.unmount(VOL).unwrap();
+        d.snapshot(VOL, "snap-real-1").unwrap();
+        // One like a new volume, and one that begins with a snapshot.
+        for from in [None, Some("snap-real-1")] {
+            let (d, g) = (b.lvm(), &b.group);
+            d.list().unwrap();
+            half_made(&d, "part-vol-new", from);
+            sh(&format!("vgchange -an {g}"));
+            assert!(sys::run("vgchange", &["-ay", g]).is_err(), "(control) LVM alone gives up");
+            sh(&format!("vgchange -an {g}"));
+
+            let d = b.lvm();
+            let there = d.list().unwrap_or_else(|e| panic!("{from:?}: {e}\n{}", picture(&d)));
+            assert!(!there.contains_key("part-vol-new"), "it was never complete: {there:?}");
+            let at = d.mount(VOL, "ext4", Some(&k)).unwrap();
+            assert_eq!(sh(&format!("cat {}/said", at.display())), "here");
+            d.create("vol-new", (1 << 28) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+            d.snapshot(VOL, "snap-real-2").unwrap();
+            d.remove("snap-real-2").unwrap();
+            d.unmount(VOL).unwrap();
+            d.remove("vol-new").unwrap();
+            assert_eq!(told(&d), [0; 0]);
+        }
+    }
+    /// Somebody restores the group from a backup that does not know the newest volume yet, and makes the steps agree.
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_volume_that_only_the_pool_knows_is_not_deleted() {
+        let (b, k) = (Bed::new("lost"), key());
+        b.lvm().create(VOL, (1 << 28) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        let (g, pool) = (&b.group, format!("{}-tpool", b.mapped("pool")));
+        let (old, new) = (b.dir.join("old.vg"), b.dir.join("new.vg"));
+        let step = || sh(&format!("dmsetup status {pool} | cut -d' ' -f4"));
+        let before = step();
+        sh(&format!("vgcfgbackup -f {} {g}", old.display()));
+        b.lvm().create("vol-newer", (1 << 28) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        let has = || {
+            sh(&format!(
+                "dmsetup message {pool} 0 reserve_metadata_snap; thin_ls -m --no-headers -o DEV /dev/mapper/{}_tmeta | tr -d ' ' | tr '\\n' ' '; \
+             dmsetup message {pool} 0 release_metadata_snap",
+                b.mapped("pool")
+            ))
+        };
+        let (now, both) = (step(), has());
+        assert!(both.split_whitespace().count() == 2, "(control) {both}");
+        sh(&format!(
+            "sed 's/transaction_id = {before}$/transaction_id = {now}/' {} > {} && vgcfgrestore --force -y -f {1} {g}",
+            old.display(),
+            new.display()
+        ));
+        let d = b.lvm();
+        assert!(!d.list().unwrap().contains_key("vol-newer"), "(control) LVM does not know it");
+        let _ = d.snapshot(VOL, "snap-real-1");
+        assert_eq!(has(), both, "nothing is gone from the pool");
+        assert_eq!(told(&d).len(), 1, "and a person hears of it");
+        d.mount(VOL, "ext4", Some(&k)).unwrap();
+        d.unmount(VOL).unwrap();
+    }
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_disk_that_is_there_twice_is_not_touched() {
+        let (b, k) = (Bed::new("twice"), key());
+        let d = b.lvm();
+        d.create(VOL, (1 << 28) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        let at = d.mount(VOL, "ext4", Some(&k)).unwrap();
+        let (base, twin) = (b.base(), format!("/dev/mapper/{}twin", b.group));
+        let add = || {
+            sh(&format!(
+                "echo 0 $(blockdev --getsz {base}) linear {base} 0 | dmsetup create {}twin; udevadm settle",
+                b.group
+            ))
+        };
+        let named = |e: String| {
+            assert!(e.contains(&base) && e.contains(&twin) && e.contains("Nothing was changed"), "{e}")
+        };
+        // While a program runs: it goes on, and there are no snapshots.
+        add();
+        named(d.snapshot(VOL, "snap-real-1").unwrap_err());
+        named(d.list().unwrap_err());
+        fs::write(at.join("a"), "b").unwrap();
+        sh(&format!("sync -f {}", at.display()));
+        // After a start of the machine: nothing is switched on, by no command.
+        d.unmount(VOL).unwrap_or_else(|e| panic!("{e}"));
+        sh(&format!("vgchange -an {}", b.group));
+        let d = b.lvm();
+        named(d.list().unwrap_err());
+        named(d.snapshot(VOL, "snap-real-1").unwrap_err());
+        named(d.remove(VOL).unwrap_err());
+        assert_eq!(sh(&format!("dmsetup ls | grep -c '^{}-' || true", b.group)), "0");
+        // It goes on by itself when there is only one.
+        sh(&format!("dmsetup remove --retry {}twin; udevadm settle", b.group));
+        assert!(d.list().unwrap().contains_key(VOL));
+        d.mount(VOL, "ext4", Some(&k)).unwrap();
+        assert_eq!(fs::read_to_string(at.join("a")).unwrap(), "b");
+        d.unmount(VOL).unwrap();
+    }
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn a_damaged_pool_is_left_to_a_person() {
+        let (b, k) = (Bed::new("damage"), key());
+        let d = b.lvm();
+        d.create(VOL, (1 << 28) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        // Where the map lies on the disk: its length and its place, in sectors.
+        let t = sh(&format!("dmsetup table {}_tmeta", b.mapped("pool")));
+        let w: Vec<u64> = t.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+        let [_, length, at] = w[..] else { panic!("{t}") };
+        sh(&format!("vgchange -an {}", b.group));
+        let base = b.base();
+        // The root of its tree stands in byte 320 of the first block. Blocks have 4096 bytes.
+        sh(&format!(
+            "r=$(od -A n -t u8 -j {} -N 8 {base} | tr -d ' ') && [ $r -gt 0 ] && \
+             dd if=/dev/urandom of={base} bs=512 seek=$(({at} + r * 8)) count=8 conv=notrunc,fsync",
+            at * 512 + 320
+        ));
+        let map = || {
+            sh(&format!("dd if={base} bs=512 skip={at} count={length} iflag=direct 2>/dev/null | sha256sum"))
+        };
+        let before = map();
+        let e = b.lvm().list().unwrap_err();
+        assert!(e.contains("Only a person can repair it"), "{e}");
+        assert_eq!(map(), before, "nothing was changed");
+    }
+    #[test]
+    #[ignore = "needs root and LVM"]
+    fn little_memory_is_enough_to_fill_a_practice_disk() {
+        let dir = std::env::temp_dir().join("real-little");
+        let clean = |d: &Lvm| {
+            let _ = d.unmount(VOL);
+            let _ = sys::run("vgchange", &["-an", d.group()]);
+            let _ = sys::release(&dir.join("volumes.img"));
+            let _ = fs::remove_dir_all(&dir);
+        };
+        let bed = Bed { dir: dir.clone(), group: "kermtestlittle".into() };
+        let new = || Lvm { group: None, ..bed.lvm() };
+        clean(&new());
+        fs::create_dir_all(&dir).unwrap();
+        let (d, k) = (new(), key());
+        d.create(VOL, (2 << 30) + LUKS_BYTES, "ext4", Some(&k)).unwrap();
+        let at = d.mount(VOL, "ext4", Some(&k)).unwrap();
+        let file = dir.join("volumes.img");
+        let direct = || sh(&format!("losetup --noheadings -O DIO -j {}", file.display()));
+        let new_one = direct();
+        // One that an older version made gets it while the volume is in use.
+        sh(&format!("losetup --direct-io=off $(losetup --noheadings -O NAME -j {})", file.display()));
+        let before = direct();
+        sys::loop_device(&file).unwrap();
+        let after = direct();
+        // The disk below stands still for a moment, again and again, as a busy one does.
+        let disk = d.device(VOL);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let write = |high: &str| {
+            let limit = ["--wait", "--collect", "--quiet", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0"];
+            let to = format!("of={}/big", at.display());
+            let dd = ["-p", high, "dd", "if=/dev/zero", &to, "bs=1M", "count=1600"];
+            sys::run("systemd-run", &[&limit[..], &dd[..]].concat()).is_ok()
+        };
+        let high = format!("MemoryHigh={}", crate::soft::below(64 << 20));
+        let (hard, soft) = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(700));
+                    let _ = sys::run("dmsetup", &["suspend", "--nolockfs", "--noflush", &disk]);
+                    std::thread::sleep(Duration::from_millis(300));
+                    let _ = sys::run("dmsetup", &["resume", &disk]);
+                }
+            });
+            let count = |high: &str| (0..10).filter(|_| write(high)).count();
+            let both = (count("MemoryHigh=infinity"), count(&high));
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            both
+        });
+        clean(&d);
+        // A file system that has no direct access: it goes on without, and there is one device and not two.
+        let ram = std::env::temp_dir().join("real-little-ram");
+        fs::create_dir_all(&ram).unwrap();
+        sh(&format!("mount -t ramfs none {0} && truncate -s 64M {0}/x.img", ram.display()));
+        let x = ram.join("x.img");
+        let (first, again) = (sys::loop_device(&x), sys::loop_device(&x));
+        let all = sh(&format!("losetup --noheadings -O NAME,DIO -j {}", x.display()));
+        let _ = sys::release(&x);
+        sh(&format!("umount {0} && rmdir {0}", ram.display()));
+        assert_eq!(first, again);
+        assert_eq!(all.split_whitespace().collect::<Vec<_>>(), [first.unwrap().as_str(), "0"]);
+        assert_eq!(soft, 10, "with the softer limit; without it {hard} of 10 ended well");
+        assert!(hard < 10, "without the softer limit nothing was killed, so this test shows nothing");
+        assert_eq!([new_one, before, after], ["1", "0", "1"], "the disk below can do it");
     }
 }

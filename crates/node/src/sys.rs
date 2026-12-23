@@ -207,6 +207,35 @@ pub fn unmount_below(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// The loop device of a file, which is made if there is none. With direct access where the disk below can do it:
+/// else the kernel keeps every page twice, and counts the second one as memory of the program that writes.
+pub fn loop_device(file: &Path) -> Result<String, String> {
+    let f = file.to_string_lossy();
+    let used = run("losetup", &["--associated", &f, "--noheadings", "--output", "NAME"])?;
+    let (device, direct) = match used.split_whitespace().next() {
+        // One from an older version, until now without. The kernel changes it while it is in use.
+        Some(d) => (d.to_owned(), run("losetup", &["--direct-io=on", d])),
+        None => match run("losetup", &["--find", "--show", "--direct-io=on", &f]) {
+            Ok(d) => (d.trim().to_owned(), Ok(String::new())),
+            Err(why) => (run("losetup", &["--find", "--show", &f])?.trim().to_owned(), Err(why)),
+        },
+    };
+    if let Err(why) = direct {
+        crate::log!(
+            "{f}: works as a disk, but without direct access ({}), so programs that write a lot need more memory",
+            why.trim()
+        );
+    }
+    Ok(device)
+}
+
+/// The kernel uses this file as a disk no more.
+pub fn release(file: &Path) -> Result<(), String> {
+    let f = file.to_string_lossy();
+    let used = run("losetup", &["--associated", &f, "--noheadings", "--output", "NAME"])?;
+    used.split_whitespace().try_for_each(|d| run("losetup", &["--detach", d]).map(drop))
+}
+
 /// User and network namespace of a copy, kept alive by two bind mounts in `dir`. The network
 /// namespace belongs to the user namespace, so the copy may mount its own `/sys`.
 pub fn make_namespaces(dir: &Path, first_id: u32, count: u32) -> io::Result<()> {

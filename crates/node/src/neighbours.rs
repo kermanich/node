@@ -94,11 +94,29 @@ pub struct Neighbours {
     counter: AtomicU64,
     changed: watch::Sender<u64>,
     heard: Mutex<BTreeMap<Id, Instant>>,
+    /// Machines whose kernel does not answer (`pulse.rs`).
+    quiet: watch::Sender<BTreeSet<Id>>,
 }
 impl Neighbours {
     /// Something about a copy here has changed.
     pub fn tell(&self) {
         self.changed.send_modify(|n| *n += 1);
+    }
+    /// When the agent of each other node said something last.
+    pub fn heard(&self) -> BTreeMap<Id, Instant> {
+        self.heard.lock().unwrap().clone()
+    }
+    pub fn are_quiet(&self, now: BTreeSet<Id>) {
+        self.quiet.send_if_modified(|q| {
+            let new = *q != now;
+            *q = now;
+            new
+        });
+    }
+    /// Returns when the machine is quiet, or is not any more.
+    async fn turns(&self, node: &Id, quiet: bool) {
+        // The sender lives as long as we do.
+        let _ = self.quiet.subscribe().wait_for(|q| q.contains(node) == quiet).await;
     }
     /// Nodes that answered within the last 3 s.
     pub fn saw(&self) -> Vec<Id> {
@@ -227,6 +245,8 @@ pub async fn ask_all(n: Arc<Node>) {
     }
 }
 enum End {
+    /// The machine was quiet and its kernel answers again.
+    Again,
     /// No answer at all: the machine or the way to it is gone.
     Silent,
     /// Somebody answered that nobody listens. Only the agent is away, its copies work.
@@ -235,12 +255,21 @@ enum End {
 async fn ask(n: &Node, p: &Peer) {
     let mut silent = None;
     loop {
-        let end = match connect(p).await {
-            Ok(s) => listen(n, p, s, &mut silent).await,
+        let quiet = n.neighbours.quiet.borrow().contains(&p.node);
+        let turned = if quiet { End::Again } else { End::Silent };
+        let c = tokio::select! {
+            c = connect(p) => c,
+            () = n.neighbours.turns(&p.node, !quiet) => Err(std::io::ErrorKind::Interrupted.into()),
+        };
+        let end = match c {
+            Ok(s) => listen(n, p, s, &mut silent, quiet).await,
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => End::NoAgent,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => turned,
             Err(_) => End::Silent,
         };
         match end {
+            // A new connection is the fastest way to its list.
+            End::Again => continue,
             End::Silent if silent != Some(true) => {
                 log!("node {} does not answer, so it gets no new connections", p.name);
                 silent = Some(true);
@@ -252,7 +281,8 @@ async fn ask(n: &Node, p: &Peer) {
             }
             _ => {}
         }
-        sleep(Duration::from_millis(500)).await;
+        let quiet = n.neighbours.quiet.borrow().contains(&p.node);
+        let _ = timeout(Duration::from_millis(500), n.neighbours.turns(&p.node, !quiet)).await;
     }
 }
 async fn connect(p: &Peer) -> std::io::Result<TcpStream> {
@@ -261,10 +291,15 @@ async fn connect(p: &Peer) -> std::io::Result<TcpStream> {
     let late = |_| std::io::ErrorKind::TimedOut.into();
     timeout(SILENT, s.connect(SocketAddr::from((p.address, PORT)))).await.map_err(late).flatten()
 }
-async fn listen(n: &Node, p: &Peer, s: TcpStream, silent: &mut Option<bool>) -> End {
+async fn listen(n: &Node, p: &Peer, s: TcpStream, silent: &mut Option<bool>, quiet: bool) -> End {
     let mut l: Link<Confirmed, Says> = Link::new(s);
     loop {
-        let Ok(m) = timeout(SILENT, l.inn.recv()).await else { return End::Silent };
+        // Only the waiting ends early, never what a message changes here.
+        let m = tokio::select! {
+            m = timeout(SILENT, l.inn.recv()) => m,
+            () = n.neighbours.turns(&p.node, !quiet) => return if quiet { End::Again } else { End::Silent },
+        };
+        let Ok(m) = m else { return End::Silent };
         let Some(m) = m else { return End::NoAgent };
         n.neighbours.heard.lock().unwrap().insert(p.node.clone(), Instant::now());
         match m {

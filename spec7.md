@@ -89,9 +89,78 @@ spec:
 - **Taking.** The node does it by the rule, also while the core is away. By hand: `kermanich operate Volume/uploads snapshot`. One by hand stays as long as the rule says, or 7 days without a rule. `kermanich get Volume/uploads` lists them, the newest first.
 - **What is in it:** the disk as after a power cut at that moment. Everything that programs had written is there, and `ext4` repairs the rest from its journal. For a database that is enough only if it survives a power cut. There is no moment for a program to prepare itself, and several volumes of one program are not taken at the same moment.
 - **Letting go.** One that is older than `keep` goes, the newest one never by age. To keep less loses the older ones, so it needs a permit. At least `every: 5m`, and at most 200 at a time.
-- **The disk must not run full because of them.** A full pool stops every volume of the machine. From 60 % in use the node looks every second. From 70 % it takes no new snapshots. From 80 % the oldest snapshot of the machine goes, whatever volume it belongs to, then the next one. A volume is never touched. The volume says `note: the disk for volumes is nearly full…`. Data and metadata of the pool both count.
+- **The disk must not run full because of them.** A full pool stops every volume of the machine. From 60 % in use the node looks every second. From 70 % it takes no new snapshots. From 80 % the oldest snapshot of the machine goes, whatever volume it belongs to, then the next one, but [deleted files](#room-of-deleted-files) come first. A volume is never touched. The volume says `note: the disk for volumes is nearly full…`. Data and metadata of the pool both count.
 - **Snapshots do not count as promised room**, because they go when it is needed. So a volume of the size that was promised can always be filled, but snapshots may be gone earlier than `keep` says.
 - **The trash keeps them:** a volume that comes back has its snapshots. Whoever destroys a volume destroys them too, and the question says so.
+
+### Room of deleted files
+
+A program deletes a file, and its file system knows that the blocks are free. The pool does not: it keeps them for this volume. So a pool that was full once stays full, although the volumes are empty. A **trim** tells the pool (`trim.rs`).
+
+- **When:** each volume that is in use, once a week. The second of the week comes from the ID of the machine, so machines do not begin together. A machine that was off does it when it is back. **Early** when the pool passes 70 %, and then again after half an hour at the earliest.
+- **Before a snapshot is given up.** At 80 % the oldest snapshot waits up to 2 minutes for the trim. It goes when the trim is done and the pool is still that full, when the 2 minutes are over, or at 90 % at once. Whoever asks for room gets an answer at once and never waits for a trim with a lock in hand.
+- **How:** one volume at a time on a machine, in steps of 1 GiB, with `fstrim` at the lowest priority for disk and CPU. After each step comes a pause as long as the step was. An early trim makes no pauses.
+- **Locks:** a step holds the lock of its volume and nothing else. A step does not begin while a command changes the pool, or while the volume or the pool is stopped. It does not keep commands for other volumes from beginning: if it did, one that hangs would hold them all up.
+- **Limits:** 60 seconds for a step, then its program is killed and nobody waits for its end. One hour for a volume on one day. The next day it goes on where it stopped. It also stops when the UPS runs on battery, when the machine goes down, or when no copy uses the volume any more.
+- **What a person sees:** `kermanich get Volume/…` has `trim: 2026-12-22T06:10:00Z: 12 GiB came back, 3 GiB are held by snapshots until they go`, and why the last try did not end. Blocks that a snapshot still has do not come back before the snapshot goes. The alert of the full disk says how much that is on the whole machine, if every volume is switched on. Otherwise LVM does not know it.
+- **Not trimmed:** the scratch space, because its file has all its blocks from the beginning so that it can never lack them. Disks of EBS, because they cost by their size, whatever is in them. Images of Ceph need it and do not have it yet (planned).
+
+**Prior art read**
+
+| Where | What it does | What we do differently |
+|---|---|---|
+| util-linux `a9ddc8be`, `sys-utils/fstrim.c`, `fstrim.timer`, `fstrim.service.in` | Weekly, spread over 100 minutes, `Persistent=true`, everything in `/etc/fstab` or else in `mountinfo`, `--step 1G` | On a machine with an `fstab` the timer never reaches our volumes. We spread over the week, with a limit, and tell what came back |
+| Linux v6.12 `fs/ext4/mballoc.c` (`ext4_trim_fs`) | Skips groups of 128 MiB that it has trimmed since the last delete there. Ends when its program is killed | Steps of whole groups. A program of its own, because a call that hangs in the agent could not be ended |
+| Linux v6.12 `thin-provisioning.rst`; lvm2 `0b58c33c` `man/lvmthin.7_main` | Advises `fstrim` instead of mounting with `discard`, which slows every delete. Only whole chunks come back, and none that a snapshot has | The same |
+| Ceph `69d32d96` `doc/rbd/qemu-rbd.rst`; ceph-csi `a58ba323` `internal/csi-addons/rbd/reclaimspace.go`; kubernetes-csi-addons `e744a4f6` `docs/reclaimspace.md` | A job by a time table that a person has to make for each volume. Holds the lock of the volume for the whole `fstrim`, without a limit | Nobody has to ask for it. The lock is held for one step |
+| TopoLVM `97289f1f`, OpenEBS lvm-localpv `62a9ff55` | We found nothing about it there | |
+
+Tests on real LVM, with `tests/real-disks.sh <program> trim`. They ran on 2026-12-22 on a fresh Debian 13 (amd64):
+
+- `a_trim_gives_back_the_room_of_deleted_files`: the pool had 114 MiB in use, 1,014 with a file of 900 MiB, and 114 after deleting and trimming. With a snapshot the room came back when the snapshot was gone.
+- `a_trim_that_hangs_is_left_behind`: the disk below stops answering in the middle.
+- `a_power_cut_in_a_trim_takes_nothing_that_is_used`: 60 power cuts during 24,347 trims, nothing lost.
+
+### After a power cut
+
+LVM and the pool in the kernel each keep a list of the volumes, and a cut can fall between the two. What the agent does about it when it opens the pool:
+
+- **Blocks that belong to nobody.** The pool can count blocks as used that no volume and no snapshot has. LVM checks the map before it switches the pool on, and by default refuses all of it for that (`Check of pool … failed (status:64)`). The agent runs the check with `--auto-repair`, which gives back such blocks and changes nothing else. **If there is any other error in the map, nothing is changed,** the volumes of the machine stay away, and the message says that only a person can repair it, because that can lose data.
+- **The pool is switched on alone, and put right before any volume is.** LVM can have written down a new volume that the pool had not made when the power went. `vgchange -ay` does not make it either: it switches the pool on, gives up at this one (`Couldn't open thin internal device (-ENODATA)`), and the volumes after it stay off. Snapshots do not cause that, because they are not switched on by themselves. New volumes, volumes from a snapshot and copies for tests do.
+- **A snapshot, a new volume or a copy that was not finished** is dropped. It has the name `snap-…` or `part-…`, and a volume gets another name only when it is complete. LVM would finish it with its next command, but fails for good when the pool has a device with the same number, and then no snapshot can be made or deleted any more.
+- **A device that LVM does not know, of the step in which the pool still is,** is dropped: the command that made it never ended, so it was never a volume. The kernel writes the step into each device (`thin_ls -o DEV,TRANSACTION`). Only those are looked for that LVM's next numbers would meet.
+- **An older one was a volume once, and stays,** with an `ALERT`: somebody has restored the group from a backup that did not know it, and it can be the only copy of its data.
+- **A removal that was cut leaves nothing behind.** LVM writes the change down with a message for the pool, sends it, and writes the change down again without the message. If the cut comes before the last step, LVM 2.03.31 is wrong with the next `lvremove`: the volume is gone from its list, and the pool never hears of it and keeps the room. `lvcreate` clears the old message first. So before its first removal the agent looks whether a message is written down, and then makes and deletes a snapshot of the volume that goes. Somebody who runs `lvremove` by hand right after a cut still meets this, and then gets the `ALERT`.
+- **Both only while the two lists have the same history:** they agree, or LVM is exactly one step ahead. With any other difference somebody has restored one of them, and the agent touches nothing. It never drops a volume here. If something fails, the log says `ALERT` and the volumes are used all the same.
+
+Prior art read: lvm2 `v2_03_31`, `lib/metadata/lv_manip.c` (`lv_remove_single`), `lib/metadata/thin_manip.c` (`attach_thin_pool_message`, `update_thin_pool_lv`), `libdm/libdm-deptree.c` (`_thin_pool_node_send_messages`); the same in `0b58c33c`. LVM tells a person to look for the device by hand; we clear the old message before it can happen, and tell devices apart by the step in which they were made. Tests: `a_new_volume_that_was_cut_stops_no_other` and, in an image, `what_was_half_made_in_an_image_does_not_stop_it` write down the state in which a cut leaves a new volume, `a_removal_that_was_cut_leaves_nothing_in_the_pool` writes down each state between the steps, `a_volume_that_only_the_pool_knows_is_not_deleted` restores a backup, and the power-cut tests fail when an `ALERT` of this kind comes.
+
+### A volume that a killed command has stopped
+
+For a snapshot LVM stops the volume, and lets it go on when it is done. If it is killed in between, by our limit of 120 s, by the kernel or together with the agent, the volume stays stopped:
+
+- The program hangs at its next write.
+- **Every LVM command of the machine hangs as well**, for all volumes. LVM reads each disk that it sees, and one of them is the open LUKS device on the stopped volume. SIGTERM does nothing. After SIGKILL the command still waits in the kernel (`exit_aio`) and keeps a lock, until the volume goes on. Our limit gives the agent its answer; it does not end that process.
+
+What the agent does:
+
+- **Its own commands do not see the LUKS devices of our volumes.** They are refused by exactly the names that we give, `kermanich-vol-…` and `kermanich-part-vol-…`, so a group of yours that lies on LUKS is found as before. Your own `filter` and `global_filter` stay in force: LVM has these two lists, and ours takes the place of the one that you do not use. If you use both, a rule of yours that accepts the device under another name wins, and then only the next point helps.
+- **When it starts, and after each of its commands that failed, it looks for stopped devices before it runs LVM**, with `dmsetup`, which reads no disk: first the parts of the pool, then the pool, then the volumes. Only what it makes in the group itself, because the group can hold volumes of yours that you stopped on purpose.
+- **Not while an LVM command works on the group**, because that one may have stopped it and need it so. The agent takes the lock that LVM itself takes (`V_<group>`). So this holds for commands of a person too, and for one that was killed and is not gone yet. If the lock is not free within 10 s, nothing is changed, the volumes say why, and it is tried again.
+- **Going on is right, whatever the command wanted.** A stopped device only holds writes back. If a new table was loaded and not switched to, it is thrown away: the one in use is what everything on the disk was written with, and the new one may be of a change that LVM never wrote down. If LVM did write it down, it loads it again from its own record (`lvchange --refresh`).
+- **Then the unfinished snapshot is dropped, before `vgchange`.** LVM would otherwise make it now, while the program writes, and its content would be of no single moment.
+
+A volume that somebody else's killed command has stopped while the agent runs is noticed only when one of its own commands fails or when it starts. Until then nothing says so.
+
+### A disk that is there twice
+
+LVM knows a disk by the label on it. It sees the same label twice when there are two ways to one disk (two paths without `multipathd`, the disk below DRBD, a second loop device) or when somebody attached a copy of it (a clone, a snapshot of the storage). With the wrong one, data would be lost.
+
+- **The agent looks for that before it switches the group on or changes anything in it.** If the group has such a disk, it does nothing, and every volume says so with the names of both. After one of them is gone, it goes on by itself.
+- LVM refuses too, but not completely: a refused `lvcreate` still switches the pool on, from the disk that LVM likes better (seen with LVM 2.03.31).
+- **Programs that run go on.** A second disk that appears while the group is in use is noticed at the next snapshot, delete or new volume, or when the agent starts. Until then nothing says so.
+- No problem: the paths below a multipath device and the members of an `md` array, which LVM leaves out itself, and a disk below LUKS, which has no label of LVM.
+- What the machine does by itself when it starts is outside of this: LVM switches on a group when it sees its disk, and a copy that comes first is used. Do not leave a copy of a disk attached.
 
 **Back to an earlier state** is always a new volume:
 
@@ -111,6 +180,10 @@ Then let the program use `Volume/uploads-monday`. The old volume stays as it is,
 | same: `internal/lvmd/lvservice.go` | – | it counts the full size of a snapshot as promised room, so snapshots are refused early on a disk with much free room. We count what is in use, and drop the oldest |
 | OpenEBS `lvm-localpv` `62a9ff55`: `pkg/lvm/lvm_util.go` | a new thin volume is a snapshot of the snapshot, so it needs no time to copy | – |
 | Linux, `dm-thin` (`Documentation/admin-guide/device-mapper/thin-provisioning.rst`) | a full pool holds writes for 60 s before they fail | we begin at 80 % and do not count on it |
+| thin-provisioning-tools v1.1.0 `b745ab35057b`: `src/thin/check.rs`, `src/pdata/space_map/checker.rs` (GPL-3.0, only read) | `--auto-repair` gives back blocks that are counted and not used, and refuses with any other error | LVM's default is `-q` alone, which refuses in both cases |
+| LVM 2.03.31 `3a6e221c569e`: `tools/toollib.c`, `lib/cache/lvmcache.c`, `lib/metadata/metadata.c` (GPL-2.0, only read) | what a duplicate is, and which ones are left out | it checks when a group is switched on and when its record is written; we check before every command that changes something |
+| same: `lib/locking/file_locking.c`, `lib/misc/lvm-flock.c`, `lib/filters/filter-regex.c`, `lib/metadata/lv_manip.c` | which lock a command holds while a volume is stopped; a filter that only refuses covers all names of a disk; `--devices` switches both filters off | – |
+| LVM 2.03.31, `man lvmthin`, "Metadata check and repair" | `lvconvert --repair` is for a person | we never run it |
 
 ## 4. Files on an NFS server
 

@@ -95,6 +95,8 @@ pub struct Node {
     /// About the machine itself, as last seen.
     pub care: Mutex<Care>,
     pub desk: crate::updates::Desk,
+    pub trims: crate::trim::Trims,
+    pub fall: crate::ups::Fall,
     changes: Arc<Changes>,
     pub names: Names,
     pub out: Outbox,
@@ -148,11 +150,11 @@ impl Node {
         let secrets = Arc::new(secrets);
         let freed = read_json(&s.data.join("slots")).unwrap_or_default().unwrap_or_default();
         Ok(Arc::new(Node {
-            images: Images::new(s.data.join("images"), &s.plain_http)?,
+            images: Images::new(s.data.join("images"), &s.plain_http, images::beside_us())?,
             identity: Identity::default(),
             cloud: Arc::new(Cloud::new(
                 s.data.join("cloud-volumes"),
-                Nvme { mounts: s.run.join("volumes") },
+                Nvme::new(s.run.join("volumes")),
                 Programs,
                 Box::new(Shelf { dir: s.data.join("volume-keys"), secrets: secrets.clone() }),
             )?),
@@ -165,6 +167,8 @@ impl Node {
             pool: Mutex::default(),
             care: Mutex::default(),
             desk: crate::updates::Desk::new(&s.data),
+            trims: crate::trim::Trims::new(&s.data, &s.node),
+            fall: crate::ups::Fall::new(&s.run),
             changes: Changes::new(traffic.clone()),
             traffic,
             front,
@@ -337,6 +341,9 @@ impl Node {
         let (to, mut from) = mpsc::unbounded_channel();
         self.revisions.lock().unwrap().insert(a.copy.clone(), a.revision);
         let copy = a.copy.clone();
+        if self.fall.comes(&a) {
+            let _ = to.send(Msg::Rest);
+        }
         self.workers.lock().unwrap().insert(copy.clone(), to);
         let (tx, rx) = mpsc::channel(16);
         let n = self.clone();
@@ -352,10 +359,17 @@ impl Node {
                 log!("the worker of copy {copy} failed: {e}");
             }
             n.workers.lock().unwrap().remove(&copy);
+            n.fall.gone(&copy);
         });
     }
     fn tell(&self, copy: &Id, m: Msg) -> bool {
         self.workers.lock().unwrap().get(copy).is_some_and(|w| w.send(m).is_ok())
+    }
+    /// These end now, and start again with the machine.
+    pub fn rest(&self, copies: Vec<Id>) {
+        for c in copies {
+            self.tell(&c, Msg::Rest);
+        }
     }
     pub fn wake_all(&self) {
         for w in self.workers.lock().unwrap().values() {
@@ -458,7 +472,7 @@ impl Node {
             return;
         }
         let r = async {
-            let sealed = self.secrets.fetch(id).await?;
+            let sealed = self.secrets.fetch_new(id).await?;
             let b = wire::encode(&sealed).map_err(|e| e.to_string())?;
             // What opens now replaces nothing that opened before: the old one lacked something.
             let o = self.secrets.open(id, &sealed)?;
@@ -495,14 +509,24 @@ impl Node {
         self.volume_state(s);
         self.wake_all();
     }
+    /// The volumes know nothing of when they were trimmed.
+    fn with_trim(&self, s: VolumeState) -> VolumeState {
+        VolumeState { trim: self.trims.of(&s.volume), ..s }
+    }
+    /// It was trimmed: the core hears of it, whatever else is as before.
+    pub fn say_again(&self, id: &Id) {
+        let last = self.out.volumes.lock().unwrap().get(id).cloned();
+        last.into_iter().for_each(|s| self.volume_state(s));
+    }
     fn volume_state(&self, s: VolumeState) {
+        let s = self.with_trim(s);
         let old = self.out.volumes.lock().unwrap().insert(s.volume.clone(), s.clone());
         if s.state == VolumeIs::Failed && old.as_ref() != Some(&s) {
             log!("volume {}: {}", s.volume, s.text);
         }
         self.out.send(FromNode::Volume(s));
     }
-    /// Looks again at volumes whose last order did not work, or at all of them.
+    /// Looks again at local volumes whose last order did not work, or at all of them.
     pub async fn look_at_volumes(self: &Arc<Self>, all: bool) {
         let v = self.volumes.clone();
         for id in sys::blocking(move || v.all()).await {
@@ -513,27 +537,36 @@ impl Node {
             self.volume_keys(&id, &self.volumes.needs(&id)).await;
             let v = self.volumes.clone();
             let s = sys::blocking(move || v.state(&id)).await;
-            if last.as_ref() != Some(&s) {
+            if last.as_ref() != Some(&self.with_trim(s.clone())) {
                 self.volume_state(s);
                 self.wake_all();
             }
         }
-        let c = self.cloud.clone();
-        for id in sys::blocking(move || c.all()).await {
-            let last = self.out.volumes.lock().unwrap().get(&id).cloned();
-            if !all && last.as_ref().is_some_and(|s| s.state != VolumeIs::Failed) {
-                continue;
-            }
+    }
+    /// The same for one disk that can go to another machine, and then for its snapshots.
+    async fn look_at_cloud(self: Arc<Self>, id: Id, all: bool) {
+        let last = self.out.volumes.lock().unwrap().get(&id).cloned();
+        if all || last.as_ref().is_none_or(|s| s.state == VolumeIs::Failed) {
             self.volume_keys(&id, &self.cloud.needs(&id)).await;
-            let c = self.cloud.clone();
-            let s = sys::blocking(move || c.state(&id)).await;
+            let (c, of) = (self.cloud.clone(), id.clone());
+            let s = sys::blocking(move || c.state(&of)).await;
             if s.state == VolumeIs::Released {
                 let _ = fs::remove_file(self.s.data.join("volume-keys").join(s.volume.as_str()));
             }
-            if last.as_ref() != Some(&s) {
+            if last.as_ref() != Some(&self.with_trim(s.clone())) {
                 self.volume_state(s);
                 self.wake_all();
             }
+        }
+        // One that was taken away or does not answer says so above, and is not asked for its snapshots.
+        let ready = self.out.volumes.lock().unwrap().get(&id).is_some_and(|s| s.state == VolumeIs::Ready);
+        if !ready {
+            return;
+        }
+        let (c, of) = (self.cloud.clone(), id.clone());
+        match sys::blocking(move || c.round(&of, kermanich_hold::logs::now_ms() / 1000)).await {
+            Ok(s) => s.into_iter().for_each(|s| self.volume_state(s)),
+            Err(e) => log!("snapshots of volume {id}: {e}"),
         }
     }
 
@@ -568,6 +601,12 @@ impl Node {
         let l = fs::read_dir(self.s.data.join("copies")).into_iter().flatten().flatten();
         let ids = l.filter_map(|e| Id::parse(&e.file_name().to_string_lossy()));
         ids.filter(|c| edge::is_proxy(c) && c != mine).collect()
+    }
+    /// The last lines that a container wrote.
+    pub fn output(&self, copy: &Id, container: &str, lines: usize) -> String {
+        let l = logs::Reader::tail(&self.keep(copy).join("logs"), container, lines).map(|r| r.0);
+        let all: Vec<u8> = l.unwrap_or_default().into_iter().flat_map(|l| l.text).collect();
+        String::from_utf8_lossy(&all).into_owned()
     }
     /// Another node has said something about its copies, or nothing for too long.
     pub async fn far(&self, node: &Id, f: Far) {
@@ -939,9 +978,8 @@ impl Host for Node {
         full("memory") > 10.0 || full("io") > 50.0
     }
     fn last_output(&self, copy: &Id, container: &str) -> String {
-        let l = logs::Reader::tail(&self.keep(copy).join("logs"), container, 20).map(|r| r.0);
-        let all: Vec<u8> = l.unwrap_or_default().into_iter().flat_map(|l| l.text).collect();
-        String::from_utf8_lossy(&all[all.len().saturating_sub(4096)..]).into_owned()
+        let all = self.output(copy, container, 20);
+        String::from_utf8_lossy(&all.as_bytes()[all.len().saturating_sub(4096)..]).into_owned()
     }
     fn report(&self, s: CopyState) {
         if edge::is_proxy(&s.copy) {
@@ -1048,6 +1086,23 @@ pub async fn look_after(n: Arc<Node>) {
         n.forget_old();
         round += 1;
         tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+/// Each disk of the cloud by itself: a storage that does not answer holds neither the local volumes nor the others.
+pub async fn look_at_clouds(n: Arc<Node>) {
+    let mut at_work: BTreeMap<Id, tokio::task::JoinHandle<()>> = BTreeMap::new();
+    for second in 0..=u64::MAX {
+        let c = n.cloud.clone();
+        let there = sys::blocking(move || c.all()).await;
+        at_work.retain(|_, t| !t.is_finished());
+        for id in there {
+            let due = second.is_multiple_of(10) || n.cloud.hurry(&id);
+            if due && !at_work.contains_key(&id) {
+                let work = n.clone().look_at_cloud(id.clone(), second.is_multiple_of(300));
+                at_work.insert(id, tokio::spawn(work));
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 /// Beside `look_after`, because a disk that hangs must not keep us from looking after the rest.

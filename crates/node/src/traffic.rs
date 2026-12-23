@@ -6,6 +6,7 @@
 use crate::{
     changes::{Change, Done},
     closed, edge, log,
+    moving::Speakers,
     neighbours::{Far, Here, Standing},
     net, sys, tunnel,
 };
@@ -21,7 +22,7 @@ use std::{
     fmt::Write as _,
     fs, io,
     io::Write as _,
-    net::{IpAddr, Ipv4Addr},
+    net::Ipv4Addr,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, RwLock},
@@ -76,7 +77,7 @@ pub struct Traffic {
     refuses: bool,
     pub front: Arc<Mutex<Front>>,
     edge: Option<EdgePorts>,
-    speakers: BTreeSet<IpAddr>,
+    speakers: Speakers,
     node: Id,
     proxied: Proxied,
     nft: Option<Child>,
@@ -213,8 +214,8 @@ pub struct Picture<'a> {
     pub network: &'a NetworkState,
     pub own: &'a Own,
     pub edge: Option<EdgePorts>,
-    /// Machines that may send VRRP to this one.
-    pub speakers: &'a BTreeSet<IpAddr>,
+    /// Machines and routers that may send VRRP and BFD to this one.
+    pub speakers: &'a Speakers,
     /// Ports of services that Envoy serves now, and where it listens for them.
     pub proxied: &'a Proxied,
 }
@@ -416,7 +417,7 @@ add rule inet {COUNTS} answers {ours} tcp flags & rst == rst ct status & assured
     )
 }
 /// The name changes with the layout, because a set cannot change its type.
-const COUNTS: &str = "kermanich_counts_1";
+pub const COUNTS: &str = "kermanich_counts_1";
 /// Service address, port, copy.
 pub type Way = (Ipv4Addr, bool, u16, Ipv4Addr);
 /// What the kernel has counted: opened, answered, refused.
@@ -502,7 +503,7 @@ impl Traffic {
             #[cfg(test)]
             refuses: false,
             edge: None,
-            speakers: BTreeSet::new(),
+            speakers: Speakers::default(),
             node,
             proxied: Proxied::new(),
             nft: None,
@@ -682,7 +683,7 @@ impl Traffic {
         self.apply()
     }
 
-    pub fn set_speakers(&mut self, s: BTreeSet<IpAddr>) -> Result<(), String> {
+    pub fn set_speakers(&mut self, s: Speakers) -> Result<(), String> {
         if self.speakers == s && !self.behind {
             return Ok(());
         }
@@ -690,7 +691,7 @@ impl Traffic {
         self.apply()
     }
     /// Before the first `apply`.
-    pub fn set_speakers_quietly(&mut self, s: BTreeSet<IpAddr>) {
+    pub fn set_speakers_quietly(&mut self, s: Speakers) {
         self.speakers = s;
     }
 
@@ -900,6 +901,82 @@ mod tests {
         assert_eq!(s.services[0].ports[0].targets.len(), 2);
         assert!(s.services[1].ports[0].targets.is_empty());
     }
+    /// Whoever reaches the metadata service of a cloud can take the role of the machine, and with it speak for the
+    /// machine. Copies must not, over neither address. Needs root, for networks of its own.
+    #[test]
+    fn copies_do_not_reach_the_metadata_of_a_cloud() {
+        use crate::moving::tests::Host;
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+        if !rustix::process::geteuid().is_root() || sys::run("nft", &["--version"]).is_err() {
+            return;
+        }
+        let (cloud, node, copy) = (Host::new(), Host::new(), Host::new());
+        let [me, its] = [1, 5].map(|n| Ipv4Addr::new(100, 64, 0, n));
+        let [me6, its6] = [me, its].map(net::six_of);
+        node.on(|| {
+            for f in ["ipv4/ip_forward", "ipv6/conf/all/forwarding"] {
+                fs::write(format!("/proc/sys/net/{f}"), "1").unwrap();
+            }
+        });
+        node.ip(&format!("link add kc5 type veth peer name eth0 netns {}", copy.net()));
+        node.ip(&format!("link add eth0 type veth peer name eth0 netns {}", cloud.net()));
+        let (outside, meta, meta6) = ("198.51.100.1", "169.254.169.254", "fd00:ec2::254");
+        for (h, link, all) in [
+            (&cloud, "eth0", vec!["10.0.0.1/24", "2001:db8::1/64"]),
+            (&cloud, "lo", vec!["198.51.100.1/32", "169.254.169.254/32", "fd00:ec2::254/128"]),
+            (&node, "eth0", vec!["10.0.0.2/24", "2001:db8::2/64"]),
+            (&node, "kc5", vec!["100.64.0.1/24", &format!("{me6}/72")]),
+            (&copy, "eth0", vec!["100.64.0.5/24", &format!("{its6}/72")]),
+        ] {
+            h.ip(&format!("link set {link} up"));
+            for a in all {
+                let nodad = if a.contains("::") { " nodad" } else { "" };
+                h.ip(&format!("address add {a} dev {link}{nodad}"));
+            }
+        }
+        node.ip("route add default via 10.0.0.1");
+        node.ip("-6 route add default via 2001:db8::1");
+        copy.ip("route add default via 100.64.0.1");
+        copy.ip(&format!("-6 route add default via {me6}"));
+        // The way back also without any translation, so that only our rules can be what stops it.
+        cloud.ip("route add 100.64.0.0/10 via 10.0.0.2");
+        cloud.ip(&format!("-6 route add {} via 2001:db8::2", net::ours6()));
+        let _service = cloud.on(|| TcpListener::bind("[::]:80").unwrap());
+        let reaches = |h: &Host, a: &str| {
+            let to = SocketAddr::new(a.parse().unwrap(), 80);
+            h.on(move || TcpStream::connect_timeout(&to, std::time::Duration::from_secs(3)).map(drop))
+        };
+        let rules = |enforce: bool| {
+            let (local, far, id, own) = (BTreeMap::new(), BTreeMap::new(), id(1), Own::new());
+            let view = View { local: &local, far: &far, node: &id, known: None };
+            let (network, speakers) =
+                (NetworkState { enforce, ..NetworkState::default() }, &Speakers::default());
+            let proxied = &Proxied::new();
+            let p =
+                Picture { services: &[], view, network: &network, own: &own, edge: None, speakers, proxied };
+            ruleset(&p, "x")
+        };
+        for a in [outside, meta, meta6] {
+            assert!(reaches(&copy, a).is_ok(), "without rules {a} is there: {:?}", reaches(&copy, a));
+        }
+        for enforce in [false, true] {
+            let file = std::env::temp_dir().join(format!("kerm-metadata-{}", std::process::id()));
+            fs::write(&file, rules(enforce)).unwrap();
+            node.on(move || {
+                sys::run("nft", &["--file", &file.to_string_lossy()]).unwrap();
+                fs::remove_file(file).unwrap();
+            });
+            for a in [meta, meta6] {
+                assert!(reaches(&copy, a).is_err(), "a copy reaches {a}, enforce: {enforce}");
+                let r = reaches(&node, a);
+                assert!(r.is_ok(), "the machine itself has to reach {a} to join: {r:?}");
+            }
+            if !enforce {
+                let r = reaches(&copy, outside);
+                assert!(r.is_ok(), "a copy reaches the rest of the world: {r:?}");
+            }
+        }
+    }
     #[test]
     fn rules_follow_targets_and_local_knowledge() {
         let l = [service(1, &[5, 6]), service(2, &[])];
@@ -908,7 +985,7 @@ mod tests {
         let (network, own) = (NetworkState::default(), Own::new());
         let rules = |local: &BTreeMap<Id, Local>, proxied: &Proxied| {
             let view = View { local, far: &BTreeMap::new(), node: &me, known: None };
-            let speakers = &BTreeSet::new();
+            let speakers = &Speakers::default();
             let p =
                 Picture { services: &l, view, network: &network, own: &own, edge: None, speakers, proxied };
             ruleset(&p, "x")

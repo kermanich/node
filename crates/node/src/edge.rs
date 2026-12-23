@@ -5,7 +5,6 @@
 //! agent, and it can start again without it. Every change is read back from its statistics. While it
 //! does not answer, the kernel leads calls to the copies directly.
 use crate::{
-    copy::Host,
     log, mesh,
     mesh::{INSIDE, Port},
     net,
@@ -87,6 +86,7 @@ pub struct EdgeProxy {
     coming: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Of the accepted configuration, readable while the next one is tried.
     revision: AtomicU64,
+    left: Mutex<Left>,
     /// Ports of the machine lead to it.
     open: AtomicBool,
     /// Something here needs the proxy, so it has to run.
@@ -194,6 +194,7 @@ impl EdgeProxy {
             turned_away: AtomicU64::new(0),
             coming: Mutex::default(),
             revision: AtomicU64::new(0),
+            left: Mutex::default(),
             open: AtomicBool::new(false),
             needed: AtomicBool::new(false),
             asked: AtomicU64::new(0),
@@ -250,13 +251,7 @@ impl EdgeProxy {
         }
     }
     fn accepted(&self, st: &State) -> Edge {
-        st.accepted.clone().unwrap_or(Edge {
-            revision: 0,
-            http_port: 0,
-            https_port: 0,
-            hosts: vec![],
-            tracing: None,
-        })
+        st.accepted.clone().unwrap_or(Edge { revision: 0, http_port: 0, https_port: 0, ..Edge::default() })
     }
 
     /// A new configuration from the core. An error means that the previous one is in force.
@@ -291,15 +286,17 @@ impl EdgeProxy {
         }
         r.is_ok()
     }
-    async fn try_to(&self, n: &Arc<Node>, new: Edge) -> Result<(), Not> {
-        check(&new)?;
-        {
+    async fn try_to(&self, n: &Arc<Node>, sent: Edge) -> Result<(), Not> {
+        let (new, mut left) = {
             let st = self.one.lock().await;
+            let (new, left) = sort_out(sent.clone(), &self.accepted(&st));
             if new.hosts.is_empty() && st.accepted.is_none() && !st.damaged {
                 // Nothing to serve and nothing to take back, so no proxy is needed.
-                return Ok(());
+                let why: Vec<String> = left.iter().map(|(r, why)| format!("{r}: {why}")).collect();
+                return if why.is_empty() { Ok(()) } else { Err(Not::Refused(why.join("; "))) };
             }
-        }
+            (new, left)
+        };
         self.needed.store(true, Ordering::Relaxed);
         crate::public::gather(&self.keep, &new, &n.secrets).await;
         {
@@ -319,11 +316,14 @@ impl EdgeProxy {
             sleep(Duration::from_millis(100)).await;
         }
         let mut st = self.one.lock().await;
-        if self.wanted.lock().unwrap().as_ref() != Some(&new) {
+        if self.wanted.lock().unwrap().as_ref() != Some(&sent) {
             return Err(Not::Wanted);
         }
-        let d = self.draw(&mut st, &new, n)?;
-        let r = match self.write(&mut st, n, d).await {
+        let (new, said) = match self.serve(&mut st, n, &new).await {
+            Said::Refused(why) if !st.damaged => self.narrow(&mut st, n, new, why, &mut left).await,
+            said => (new, said),
+        };
+        let r = match said {
             // The kernel may take the same rules the next time.
             Said::InForce => self.set_ports(&n.traffic, &new).await.map_err(Not::Yet),
             Said::Refused(why) => Err(Not::Refused(why)),
@@ -342,7 +342,60 @@ impl EdgeProxy {
         self.revision.store(new.revision, Ordering::Relaxed);
         st.accepted = Some(new);
         st.damaged = false;
+        for (r, why) in &left {
+            log!("ALERT edge proxy: {r} is left out, and what it served before goes on: {why}");
+        }
+        *self.left.lock().unwrap() = left;
         Ok(())
+    }
+    async fn serve(&self, st: &mut State, n: &Node, e: &Edge) -> Said {
+        match self.draw(st, e, n) {
+            Ok(d) => self.write(st, n, d).await,
+            Err(why) => Said::Refused(why),
+        }
+    }
+    /// All of it together was refused. Finds out by halves which hosts are the reason, so that the others come into
+    /// force. When it is not a host, the answer is the one that was there.
+    async fn narrow(
+        &self,
+        st: &mut State,
+        n: &Node,
+        new: Edge,
+        why: String,
+        left: &mut Left,
+    ) -> (Edge, Said) {
+        let old = self.accepted(st);
+        let changed: Vec<String> =
+            new.hosts.iter().filter(|h| !old.hosts.contains(h)).map(|h| h.route.clone()).collect();
+        let mut out: BTreeSet<String> = changed.iter().cloned().collect();
+        match self.serve(st, n, &mix(&new, &old, &out)).await {
+            Said::InForce if !changed.is_empty() => {}
+            Said::Silent(why) => return (new, Said::Silent(why)),
+            _ => return (new, Said::Refused(why)),
+        }
+        let (mut groups, mut tries) = (vec![(changed, why)], 0);
+        while let Some((mut group, why)) = groups.pop() {
+            if group.len() == 1 || tries >= MOST_TRIES {
+                left.extend(group.into_iter().map(|r| (r, why.clone())));
+                continue;
+            }
+            for half in [group.split_off(group.len() / 2), group] {
+                tries += 1;
+                let less = out.iter().filter(|r| !half.contains(r)).cloned().collect();
+                match self.serve(st, n, &mix(&new, &old, &less)).await {
+                    Said::InForce => out = less,
+                    Said::Refused(why) => groups.push((half, why)),
+                    Said::Silent(why) => return (new, Said::Silent(why)),
+                }
+            }
+        }
+        let e = mix(&new, &old, &out);
+        let said = self.serve(st, n, &e).await;
+        (e, said)
+    }
+    /// Hosts that are not served as the core says.
+    pub fn left(&self) -> Left {
+        self.left.lock().unwrap().clone()
     }
     async fn set_ports(&self, traffic: &Arc<Mutex<Traffic>>, e: &Edge) -> Result<(), String> {
         let ports = (!e.hosts.is_empty()).then(|| EdgePorts {
@@ -750,7 +803,17 @@ impl EdgeProxy {
                 _ => said,
             },
         };
-        if let Said::Refused(why) = said {
+        if let Said::Refused(mut why) = said {
+            // Not every kind of file has its reason in the dump. The log has it, and we may read it a moment later.
+            for _ in 0..20 {
+                if !why.is_empty() {
+                    break;
+                }
+                match reason(&n.output(&self.assignment.copy, "main", 1000), &since) {
+                    Some(r) => why = format!("Envoy refused it: {r}"),
+                    None => sleep(Duration::from_millis(50)).await,
+                }
+            }
             // What it did not take is put back, so that it also starts again with what works.
             let now = self.statistics().await.unwrap_or_default();
             for (f, stat, version) in &d.want {
@@ -759,9 +822,8 @@ impl EdgeProxy {
                     let _ = self.put(st, &old, |_| true);
                 }
             }
-            let said = n.last_output(&self.assignment.copy, "main");
-            let line = said.lines().rev().find(|l| l.contains("reject")).unwrap_or_default();
-            return Said::Refused(if why.is_empty() { format!("Envoy refused it: {line}") } else { why });
+            let none = "Envoy refused it, and does not say why".into();
+            return Said::Refused(if why.is_empty() { none } else { why });
         }
         for f in fs::read_dir(&self.config).into_iter().flatten().flatten() {
             let name = f.file_name().to_string_lossy().into_owned();
@@ -936,42 +998,88 @@ async fn give_ports(traffic: &Arc<Mutex<Traffic>>, ports: Option<EdgePorts>) -> 
     let t = traffic.clone();
     sys::blocking(move || t.lock().unwrap().set_edge(ports)).await
 }
-/// What can be refused without asking Envoy.
-fn check(e: &Edge) -> Result<(), String> {
-    if let Some(Err(why)) = e.tracing.as_ref().map(Tracing::check) {
-        return Err(format!("the place for spans {why}"));
+/// What Envoy would refuse, or what no caller could reach.
+fn wrong(h: &EdgeHost) -> Option<String> {
+    if h.hosts.is_empty() {
+        return Some("it names no host".into());
+    }
+    if let Some(r) = h.rules.iter().find(|r| !is_path(&r.path)) {
+        return Some(format!("`{}` is not a path", r.path));
     }
     let mut seen = BTreeSet::new();
-    for h in &e.hosts {
-        if h.hosts.is_empty() {
-            return Err(format!("{} names no host", h.route));
+    for n in &h.hosts {
+        if !is_host(n) {
+            return Some(format!("`{n}` is not a host name"));
         }
-        // Envoy takes these, but they would never fit a request.
-        if let Some(r) = h.rules.iter().find(|r| !r.path.starts_with('/') || r.path.contains(['?', '#'])) {
-            return Err(format!("{}: `{}` is not a path", h.route, r.path));
-        }
-        for n in &h.hosts {
-            let plain = n.strip_prefix("*.").unwrap_or(n);
-            let ok = !plain.is_empty()
-                && plain
-                    .split('.')
-                    .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-            if !ok {
-                return Err(format!("{}: `{n}` is not a host name", h.route));
-            }
-            if !seen.insert(n.to_ascii_lowercase()) {
-                return Err(format!("{}: host `{n}` is already served by another route", h.route));
-            }
-        }
-        // Two chains for one name would make Envoy refuse all of it.
-        let mut named = BTreeSet::new();
-        for n in h.certificates.iter().flat_map(|c| &c.hosts) {
-            if !h.hosts.contains(n) || !named.insert(n) {
-                return Err(format!("{}: the certificate for `{n}` does not fit", h.route));
-            }
+        if !seen.insert(n.to_ascii_lowercase()) {
+            return Some(format!("it names the host `{n}` twice"));
         }
     }
-    Ok(())
+    // Two chains for one name would make Envoy refuse all of it.
+    let mut named = BTreeSet::new();
+    let mut names = h.certificates.iter().flat_map(|c| &c.hosts);
+    names
+        .find(|n| !h.hosts.contains(n) || !named.insert(*n))
+        .map(|n| format!("the certificate for `{n}` does not fit"))
+}
+/// How often `narrow` asks Envoy at most. Each takes a moment, and all others wait meanwhile.
+const MOST_TRIES: usize = 40;
+/// `route` of each host that is not served as the core says, and why.
+pub type Left = BTreeMap<String, String>;
+/// Takes out what cannot be served, so that one mistake never stops the changes of all others. What stood in its
+/// place in `old` goes on, as far as nobody else has its hosts now.
+fn sort_out(mut new: Edge, old: &Edge) -> (Edge, Left) {
+    let mut left = Left::new();
+    if let Some(Err(why)) = new.tracing.as_ref().map(Tracing::check) {
+        left.insert("Telemetry".into(), format!("the place for spans {why}"));
+        new.tracing.clone_from(&old.tracing);
+    }
+    let (mut seen, mut out) = (BTreeMap::<String, String>::new(), BTreeSet::new());
+    let list = new.allow.clone();
+    new.hosts.retain_mut(|h| {
+        // The core has done the same. This is for the day on which it makes a mistake.
+        let all = h.rules.len();
+        let named = |r: &EdgeRule, l: &[String]| r.namespace.as_ref().is_some_and(|n| lets_in(l, n));
+        h.rules.retain(|r| list.as_ref().is_none_or(|l| named(r, l)));
+        if h.rules.len() < all {
+            left.insert(h.route.clone(), "the Entry does not let its namespace in".into());
+            if h.rules.is_empty() {
+                return false;
+            }
+        }
+        let taken = || {
+            let (n, by) = h.hosts.iter().find_map(|n| Some((n, seen.get(&n.to_ascii_lowercase())?)))?;
+            Some(format!("the host `{n}` is already served by another route, {by}"))
+        };
+        match wrong(h).or_else(taken) {
+            Some(why) => {
+                left.insert(h.route.clone(), why);
+                out.insert(h.route.clone());
+            }
+            None => seen.extend(h.hosts.iter().map(|n| (n.to_ascii_lowercase(), h.route.clone()))),
+        }
+        true
+    });
+    (mix(&new, old, &out), left)
+}
+/// `new`, but these `out` as `old` had them. Whatever is new has its hosts first.
+fn mix(new: &Edge, old: &Edge, out: &BTreeSet<String>) -> Edge {
+    let mut e = new.clone();
+    e.hosts.retain(|h| !out.contains(&h.route));
+    let taken: BTreeSet<String> =
+        e.hosts.iter().flat_map(|h| &h.hosts).map(|n| n.to_ascii_lowercase()).collect();
+    let free = |n: &String| !taken.contains(&n.to_ascii_lowercase());
+    for h in old.hosts.iter().filter(|h| out.contains(&h.route)) {
+        let mut h = h.clone();
+        h.hosts.retain(free);
+        h.certificates.iter_mut().for_each(|c| c.hosts.retain(free));
+        h.certificates.retain(|c| !c.hosts.is_empty());
+        h.rules.retain(|r| e.lets_in(r));
+        if !h.hosts.is_empty() && !h.rules.is_empty() {
+            e.hosts.push(h);
+        }
+    }
+    e
 }
 /// Body of a complete answer with code 200, also when it came in chunks.
 fn body(answer: &[u8]) -> Option<String> {
@@ -1036,6 +1144,25 @@ fn refusal(dump: &str, since: &str) -> Option<String> {
     out.iter_mut()
         .for_each(|t| *t = t.split_once(": Proto constraint").map_or(t.clone(), |p| p.1.trim().to_owned()));
     (!out.is_empty()).then(|| out.join("; "))
+}
+/// The last reason in the log since then. One entry has many lines: the whole configuration, and the reason at the end.
+fn reason(log: &str, since: &str) -> Option<String> {
+    let mut entries: Vec<String> = vec![];
+    for l in log.lines() {
+        match entries.last_mut() {
+            Some(e) if !l.starts_with("[20") => {
+                e.push('\n');
+                e.push_str(l);
+            }
+            _ => entries.push(l.into()),
+        }
+    }
+    let after = |e: &&String| e.get(1..24).is_some_and(|t| t.replace(' ', "T").as_str() >= since);
+    let last = entries.iter().rev().filter(after).find_map(|e| Some(e.split_once("rejected: ")?.1))?;
+    let short = last.rsplit_once(": Proto constraint validation failed ").map_or(last, |p| p.1);
+    let short = short.trim();
+    let short = short.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(short);
+    Some(short.lines().next().unwrap_or_default().chars().take(500).collect())
 }
 
 fn bootstrap(most: u32) -> Value {
@@ -1179,7 +1306,13 @@ mod tests {
     use super::*;
 
     fn rule(path: &str) -> EdgeRule {
-        EdgeRule { path: path.into(), service: Id::from_parts(1, 1), port: 80, timeout_ms: 1500 }
+        EdgeRule {
+            path: path.into(),
+            service: Id::from_parts(1, 1),
+            port: 80,
+            timeout_ms: 1500,
+            namespace: None,
+        }
     }
     fn host(route: &str, hosts: &[&str], rules: &[&str]) -> EdgeHost {
         EdgeHost {
@@ -1191,16 +1324,81 @@ mod tests {
         }
     }
     fn edge(hosts: Vec<EdgeHost>) -> Edge {
-        Edge { revision: 1, http_port: 80, https_port: 8444, hosts, tracing: None }
+        Edge { revision: 1, http_port: 80, https_port: 8444, hosts, tracing: None, allow: None }
     }
     #[test]
-    fn refuses_double_and_wrong_hosts() {
-        assert!(check(&edge(vec![host("a", &["x.y", "*.z.y"], &["/"])])).is_ok());
-        assert!(check(&edge(vec![host("a", &["x.y"], &[]), host("b", &["X.y"], &[])])).is_err());
-        assert!(check(&edge(vec![host("a", &["x.y"], &["/ok", "wrong"])])).is_err());
-        for bad in ["", "*", "a..b", "a b", "*.*.b"] {
-            assert!(check(&edge(vec![host("a", &[bad], &[])])).is_err(), "{bad}");
+    fn one_mistake_costs_only_its_own_route() {
+        let names = |e: &Edge| e.hosts.iter().map(|h| h.route.clone()).collect::<Vec<_>>();
+        let none = Edge::default();
+        let twice = |n: &str| EdgeCertificate {
+            hosts: vec![n.into()],
+            what: kermanich_proto::secrets::VersionRef {
+                namespace: Id::from_parts(1, 1),
+                secret: Id::from_parts(1, 2),
+                version: 1,
+            },
+            chain: String::new(),
+        };
+        let mut chain = host("bad", &["m.y"], &["/"]);
+        chain.certificates = vec![twice("m.y"), twice("m.y")];
+        let mut foreign = host("bad", &["m.y"], &["/"]);
+        foreign.certificates = vec![twice("other.y")];
+        for (bad, why) in [
+            (host("bad", &[], &["/"]), "names no host"),
+            (host("bad", &["A.y"], &["/other"]), "`A.y` is already served by another route, a"),
+            (host("bad", &["m.y", "M.y"], &["/"]), "`M.y` twice"),
+            (host("bad", &["m.y"], &["/ok", "wrong"]), "`wrong` is not a path"),
+            (host("bad", &["m.y"], &["/a?b"]), "is not a path"),
+            (host("bad", &["m.y"], &["/a#b"]), "is not a path"),
+            (host("bad", &[""], &["/"]), "`` is not a host name"),
+            (host("bad", &["*"], &["/"]), "is not a host name"),
+            (host("bad", &["a..b"], &["/"]), "is not a host name"),
+            (host("bad", &["a b"], &["/"]), "is not a host name"),
+            (host("bad", &["shop_1.y"], &["/"]), "is not a host name"),
+            (host("bad", &["*.*.b"], &["/"]), "is not a host name"),
+            (chain, "certificate for `m.y` does not fit"),
+            (foreign, "certificate for `other.y` does not fit"),
+        ] {
+            let new = edge(vec![host("a", &["a.y"], &["/"]), bad, host("b", &["*.b.y"], &["/"])]);
+            let (e, left) = sort_out(new.clone(), &none);
+            assert_eq!(names(&e), ["a", "b"], "{why}");
+            assert!(left.len() == 1 && left["bad"].contains(why), "{why}: {left:?}");
+            // What it served before goes on, but takes no host from anybody.
+            let before = host("bad", &["old.y", "a.y"], &["/"]);
+            let (e, _) = sort_out(new, &edge(vec![before]));
+            assert_eq!(names(&e), ["a", "b", "bad"], "{why}");
+            assert_eq!(e.hosts[2].hosts, ["old.y"]);
         }
+        // Whoever is not in the list any more is not kept.
+        let (e, left) =
+            sort_out(edge(vec![host("a", &["a.y"], &["/"])]), &edge(vec![host("b", &["b.y"], &["/"])]));
+        assert!(names(&e) == ["a"] && left.is_empty());
+    }
+    #[test]
+    fn who_is_not_let_in_is_left_out() {
+        let from = |route: &str, namespaces: &[Option<&str>]| {
+            let rules = namespaces.iter().map(|n| EdgeRule { namespace: n.map(str::to_owned), ..rule("/") });
+            EdgeHost { rules: rules.collect(), ..host(route, &[&format!("{route}.y")], &[]) }
+        };
+        let hosts = vec![
+            from("a", &[Some("/shop/eu")]),
+            from("b", &[Some("/shopping")]),
+            from("c", &[None]),
+            from("d", &[Some("/shop"), Some("/pay")]),
+        ];
+        let served = |allow: Option<&[&str]>| {
+            let allow = allow.map(|l| l.iter().map(|a| (*a).to_owned()).collect());
+            let new = Edge { allow, ..edge(hosts.clone()) };
+            // It was served before the list came. That is no reason to go on.
+            let (e, left) = sort_out(new, &edge(hosts.clone()));
+            let all: Vec<_> = e.hosts.iter().map(|h| format!("{} {}", h.route, h.rules.len())).collect();
+            (all.join(", "), left.into_keys().collect::<String>())
+        };
+        let is = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(served(None), is("a 1, b 1, c 1, d 2", ""));
+        assert_eq!(served(Some(&["/shop"])), is("a 1, d 1", "bcd"));
+        assert_eq!(served(Some(&["/"])), is("a 1, b 1, d 2", "c"));
+        assert_eq!(served(Some(&[])), is("", "abcd"));
     }
     #[test]
     fn copies_come_first_and_go_last() {
@@ -1234,6 +1432,18 @@ mod tests {
         let d = r#"{"configs":[{"dynamic_listeners":[{"name":"http","error_state":{"last_update_attempt":"2026-12-19T19:46:04.680Z","details":"no"}}]}]}"#;
         assert_eq!(refusal(d, "2026-12-19T19:46:04.679"), Some("no".into()));
         assert_eq!(refusal(d, "2026-12-19T19:46:04.681"), None);
+
+        // Envoy 1.40, for a file with routes.
+        let log = "[2026-12-19 19:46:04.500][1][warning][config] [f.cc:81] Filesystem config update rejected: old\n\
+            [2026-12-19 19:46:04.680][1][warning][config] [f.cc:81] Filesystem config update rejected: name: \"r\"\n\
+            virtual_hosts {\n  name: \"a\"\n}\n: Proto constraint validation failed (Route.Prefix: no match)\n\
+            [2026-12-19 19:46:04.700][1][warning][main] something else";
+        assert_eq!(reason(log, "2026-12-19T19:46:04.679").as_deref(), Some("Route.Prefix: no match"));
+        assert_eq!(reason(log, "2026-12-19T19:46:04.681"), None);
+        assert_eq!(
+            reason(log.split_once('\n').unwrap().0, "2026-12-19T00:00:00.000").as_deref(),
+            Some("old")
+        );
         assert!(timestamp().as_str() > "2026-01-01T" && timestamp().len() == 23);
         assert!(uses("a.version_text: \"12\"\n", "a", "12") && !uses("a.version_text: \"123\"\n", "a", "12"));
         assert_eq!(rejections("a.update_rejected: 2\nb.update_rejected: 1\na.version_text: \"x\"\n"), 3);

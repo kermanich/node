@@ -1,5 +1,7 @@
 //! Addresses that move between machines: what `vrrp.rs` decides, done to the kernel and the network.
 //!
+//! With `Moving::bgp` nothing moves, and `bgp.rs` does the work in the same thread.
+//!
 //! One thread of its own does it, so that no other work of the agent delays a message. It only goes on while the
 //! rest of the agent looks at the proxy, and the kernel takes an address off by itself after 3 s without us.
 //!
@@ -7,6 +9,7 @@
 //! the way and the rhythm of the announcements. kube-vip (Apache-2.0) `pkg/vip/address.go` `fd5d59c`: a life for
 //! the address in the kernel. RFC 9568, RFC 5227 (looking for somebody else with the address), RFC 4861.
 use crate::{
+    bgp::{self, Speaker},
     log,
     node::Node,
     sys,
@@ -129,6 +132,8 @@ struct Input {
     /// Whether the proxy serves callers, and when that was seen.
     well: Option<(Result<(), String>, Instant)>,
     cards: Option<(Arc<Vec<Card>>, Instant)>,
+    /// Whether GoBGP is there. `None`: nobody has looked yet.
+    program: Option<Result<(), String>>,
     leaves: bool,
 }
 pub struct Moves {
@@ -170,8 +175,8 @@ impl Moves {
         self.row().is_some()
     }
     /// Whom the firewall lets in with VRRP.
-    pub fn speakers(&self) -> BTreeSet<IpAddr> {
-        self.row().map_or(BTreeSet::new(), |r| speakers(&r))
+    pub fn speakers(&self) -> Speakers {
+        self.row().map_or(Speakers::default(), |r| speakers(&r))
     }
     /// A list from the core that `check` has seen.
     pub fn set(&self, new: Moving) {
@@ -197,16 +202,33 @@ impl Moves {
         }
     }
 }
-pub fn speakers(m: &Moving) -> BTreeSet<IpAddr> {
-    if m.addresses.is_empty() {
-        return BTreeSet::new();
+/// Whom a machine with a closed firewall has to hear.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Speakers {
+    /// Other machines, with VRRP.
+    pub machines: BTreeSet<IpAddr>,
+    /// Routers, with BFD. With BGP we call them, so their answers get in anyway.
+    pub routers: BTreeSet<IpAddr>,
+}
+pub fn speakers(m: &Moving) -> Speakers {
+    let mut s = Speakers::default();
+    match &m.bgp {
+        _ if m.addresses.is_empty() => {}
+        Some(b) if b.bfd => s.routers = b.routers.iter().map(|r| r.address).collect(),
+        Some(_) => {}
+        None => s.machines = m.machines.iter().flat_map(|m| &m.networks).map(|n| n.0).collect(),
     }
-    m.machines.iter().flat_map(|m| &m.networks).map(|n| n.0).collect()
+    s
 }
 /// An error means that the list before stays.
 pub fn check(m: &Moving) -> Result<(), String> {
     if m.addresses.is_empty() && !m.on_purpose_empty {
         return Err("it is empty and does not say that this is meant".into());
+    }
+    if let Some(b) = &m.bgp
+        && (b.asn == 0 || b.routers.is_empty() || b.routers.iter().any(|r| r.asn == 0))
+    {
+        return Err("it has no router, or one without a number".into());
     }
     let mut seen = BTreeSet::new();
     for a in &m.addresses {
@@ -242,12 +264,33 @@ pub async fn look_after(n: Arc<Node>) {
             }
         }
     });
+    let n2 = n.clone();
+    tokio::spawn(async move {
+        loop {
+            let wanted = n2
+                .moves
+                .row()
+                .is_some_and(|r| r.bgp.is_some() && r.machines.iter().any(|m| m.node == n2.s.node));
+            let mut wait = 2;
+            if wanted && !matches!(n2.moves.input.lock().unwrap().program, Some(Ok(()))) {
+                let r = bgp::fetch(&n2.s.data).await;
+                if let Err(e) = &r {
+                    log!("ALERT addresses are not announced: GoBGP: {e}");
+                    wait = 60;
+                }
+                n2.moves.tell(|i| i.program = Some(r));
+            }
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+    });
     let mut failed = 0;
     loop {
         if n.moves.needed() {
             if !n.moves.runs.swap(true, Ordering::Relaxed) {
-                let (m, me) = (n.moves.clone(), n.s.node.clone());
-                let r = std::thread::Builder::new().name("addresses".into()).spawn(move || work(&m, me));
+                let (m, me, data) = (n.moves.clone(), n.s.node.clone(), n.s.data.clone());
+                let r = std::thread::Builder::new()
+                    .name("addresses".into())
+                    .spawn(move || work(&m, me, Speaker::new(&data)));
                 if let Err(e) = r {
                     log!("ALERT addresses that move: {e}");
                     n.moves.runs.store(false, Ordering::Relaxed);
@@ -308,21 +351,46 @@ struct Desk {
     theirs: BTreeSet<Mac>,
     said: BTreeSet<String>,
 }
-fn work(m: &Moves, node: Id) {
+fn work(m: &Moves, node: Id, mut speaker: Speaker) {
     let mut d = Desk::new(node);
     loop {
         let input = m.input.lock().unwrap().clone();
         d.arrange(&input);
         if input.leaves {
             d.leave(&input);
+            speaker.leave("the agent ends");
             *m.report.lock().unwrap() = vec![];
             *m.left.lock().unwrap() = true;
             m.has_left.notify_all();
             return;
         }
-        d.listen(&m.bell);
-        d.turn(&input);
-        *m.report.lock().unwrap() = d.report();
+        let here = |r: &&Arc<Moving>| !r.addresses.is_empty() && r.machines.iter().any(|m| m.node == d.node);
+        let bgp = input.row.as_ref().filter(here).and_then(|r| Some((r, r.bgp.as_ref()?)));
+        let Some((row, bgp)) = bgp else {
+            speaker.leave("this machine has nothing to announce any more");
+            d.listen(&m.bell, 60_000);
+            d.turn(&input);
+            *m.report.lock().unwrap() = d.report();
+            continue;
+        };
+        d.listen(&m.bell, 500);
+        if let Some(p) = input.program.clone() {
+            speaker.program = p;
+        }
+        if let Some((cards, _)) = &input.cards {
+            *m.report.lock().unwrap() = speaker.turn(d.now(), row, bgp, cards, &serves(row, &d.node, &input));
+        }
+    }
+}
+/// Whether callers who come to this machine are served.
+fn serves(row: &Moving, node: &Id, input: &Input) -> Result<(), String> {
+    if row.machines.iter().any(|m| m.node == *node && m.out) {
+        return Err("the machine is taken out of service".into());
+    }
+    match &input.well {
+        None => Err("nobody has looked at the proxy yet".into()),
+        Some((_, at)) if at.elapsed() > FRESH => Err("the agent is too busy to look at the proxy".into()),
+        Some((r, _)) => r.clone(),
     }
 }
 impl Desk {
@@ -359,7 +427,9 @@ impl Desk {
         self.theirs = others.flat_map(|m| &m.macs).copied().collect();
         self.macs = cards.iter().map(|c| c.mac).collect();
         let order = order(row);
-        for a in &row.addresses {
+        // With BGP every machine has all of them, and nobody has to agree with anybody.
+        let addresses = if row.bgp.is_some() { &[][..] } else { &row.addresses[..] };
+        for a in addresses {
             let places = order.get(&a.address).map_or(&[][..], Vec::as_slice);
             let place = places.iter().position(|n| *n == self.node);
             let priority = priority(place, places.len());
@@ -400,7 +470,7 @@ impl Desk {
         }
         // Taken from the list, or from this machine. Of the first kind nobody has to know: the others hear it
         // from the core too.
-        let goes = |a: &IpAddr| mine.is_none() || !row.addresses.iter().any(|x| x.address == *a);
+        let goes = |a: &IpAddr| mine.is_none() || !addresses.iter().any(|x| x.address == *a);
         let gone: Vec<IpAddr> = self.seats.keys().copied().filter(goes).collect();
         for a in gone {
             let Some(mut s) = self.seats.remove(&a) else { continue };
@@ -423,8 +493,8 @@ impl Desk {
             }
         }
     }
-    /// Waits for messages, but not longer than until the next step.
-    fn listen(&mut self, bell: &OwnedFd) {
+    /// Waits for messages, but not longer than until the next step. `idle`: how long without any address.
+    fn listen(&mut self, bell: &OwnedFd, idle: u64) {
         let now = self.now();
         let of = |s: &Seat| {
             let ask = (!s.free).then_some(s.asked.1);
@@ -432,7 +502,7 @@ impl Desk {
             [s.e.due(), ask, tell].into_iter().flatten().min()
         };
         let due = self.seats.values().filter_map(of).min().unwrap_or(u64::MAX);
-        let wait = due.saturating_sub(now).min(if self.seats.is_empty() { 60_000 } else { 500 });
+        let wait = due.saturating_sub(now).min(if self.seats.is_empty() { idle } else { 500 });
         let one = |fd: c_int| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let mut all = vec![one(bell.as_raw_fd())];
         all.extend(self.wires.values().flat_map(Wire::sockets).map(|s| one(s.as_raw_fd())));
@@ -500,11 +570,7 @@ impl Desk {
         let now = self.now();
         let Some(row) = &input.row else { return };
         let out = row.machines.iter().any(|m| m.node == self.node && m.out);
-        let well = match &input.well {
-            None => Err("nobody has looked at the proxy yet".into()),
-            Some((_, at)) if at.elapsed() > FRESH => Err("the agent is too busy to look at the proxy".into()),
-            Some((r, _)) => r.clone(),
-        };
+        let serves = serves(row, &self.node, input);
         for (a, s) in &mut self.seats {
             if s.trouble.as_ref().is_some_and(|t| t.1 <= now) {
                 s.trouble = None;
@@ -536,12 +602,10 @@ impl Desk {
                     s.stranger = None;
                 }
             }
-            let can = if out {
-                Err("the machine is taken out of service".into())
-            } else if let Some((why, _)) = &s.trouble {
+            let can = if let (Some((why, _)), false) = (&s.trouble, out) {
                 Err(why.clone())
             } else {
-                cable.map(drop).and_then(|()| well.clone()).and_then(|()| match (s.free, s.stranger) {
+                serves.clone().and_then(|()| cable.map(drop)).and_then(|()| match (s.free, s.stranger) {
                     (true, _) => Ok(()),
                     (false, None) => Err("it looks whether somebody else has the address".into()),
                     (false, Some((m, _))) => Err(format!("it is used by {}", mac_text(&m))),
@@ -716,7 +780,8 @@ fn arp_claim(b: &[u8]) -> Option<(IpAddr, Mac)> {
         return None;
     }
     let from = Ipv4Addr::from(<[u8; 4]>::try_from(&b[14..18]).ok()?);
-    Some((IpAddr::V4(from).to_owned(), b[8..14].try_into().ok()?)).filter(|_| !from.is_unspecified())
+    let mac = b[8..14].try_into().ok()?;
+    (!from.is_unspecified()).then_some((IpAddr::V4(from), mac))
 }
 const SOLICIT: u8 = 135;
 const ADVERTISE: u8 = 136;
@@ -1051,7 +1116,7 @@ fn order_for_kernel(there: bool, card: u32, a: IpAddr, life: u32) -> Vec<u8> {
     b[..4].copy_from_slice(&size.to_ne_bytes());
     b
 }
-fn kernel(there: bool, card: u32, a: IpAddr, life: u32) -> io::Result<()> {
+pub fn kernel(there: bool, card: u32, a: IpAddr, life: u32) -> io::Result<()> {
     let s = socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE)?;
     let b = order_for_kernel(there, card, a, life);
     // SAFETY: address and size are those of `b`, and later of `answer`. The kernel has answered before `send`
@@ -1074,7 +1139,7 @@ fn kernel(there: bool, card: u32, a: IpAddr, life: u32) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kermanich_proto::node::{EdgeMachine, MovingAddress};
     use std::sync::mpsc;
@@ -1169,9 +1234,10 @@ mod tests {
     // ---- real kernels ----
 
     /// A thread in a network of its own.
-    struct Host(mpsc::Sender<Box<dyn FnOnce() + Send>>, i32);
+    /// A network of its own, and a thread that lives in it. Needs root.
+    pub(crate) struct Host(mpsc::Sender<Box<dyn FnOnce() + Send>>, i32);
     impl Host {
-        fn new() -> Host {
+        pub(crate) fn new() -> Host {
             let (to, orders) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
             let (tell, told) = mpsc::channel();
             std::thread::spawn(move || {
@@ -1183,17 +1249,17 @@ mod tests {
             });
             Host(to, told.recv().unwrap())
         }
-        fn on<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
+        pub(crate) fn on<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
             let (tell, told) = mpsc::channel();
             self.0.send(Box::new(move || drop(tell.send(f())))).unwrap();
             told.recv().unwrap()
         }
-        fn ip(&self, args: &str) {
+        pub(crate) fn ip(&self, args: &str) {
             let args = args.to_owned();
             let all = args.split(' ').map(str::to_owned).collect::<Vec<_>>();
             self.on(move || sys::run("ip", &all.iter().map(String::as_str).collect::<Vec<_>>()).unwrap());
         }
-        fn net(&self) -> String {
+        pub(crate) fn net(&self) -> String {
             format!("/proc/{}/task/{}/ns/net", std::process::id(), self.1)
         }
         fn mac(&self) -> Mac {
@@ -1218,16 +1284,19 @@ mod tests {
         fn starts(&mut self, dir: &Path, i: usize) {
             self.moves = Arc::new(Moves::new(dir).unwrap());
             let (m, w, me) = (self.moves.clone(), self.well.clone(), id(i));
+            let programs = std::env::var_os("KERM_GOBGP").unwrap_or_default().into();
+            let speaker = Speaker::with(dir.join("bgp"), programs, bgp::tests::guard_of_tests);
             m.runs.store(true, Ordering::Relaxed);
             self.host.on(move || {
                 let n = m.clone();
-                std::thread::spawn(move || work(&n, me));
+                std::thread::spawn(move || work(&n, me, speaker));
                 std::thread::spawn(move || {
                     while !m.input.lock().unwrap().leaves {
                         let c = Arc::new(cards().unwrap());
                         let r = if w.load(Ordering::Relaxed) { Ok(()) } else { Err("it broke".into()) };
                         m.tell(|i| {
-                            (i.cards, i.well) = (Some((c, Instant::now())), Some((r, Instant::now())))
+                            (i.cards, i.well) = (Some((c, Instant::now())), Some((r, Instant::now())));
+                            i.program = Some(Ok(()));
                         });
                         std::thread::sleep(LOOK);
                     }
@@ -1421,6 +1490,171 @@ mod tests {
         let t = until(6, "nobody renews it, and it goes away", || !there());
         assert!((2_000..4_500).contains(&t.as_millis()), "{t:?}");
         edges.iter().for_each(|e| e.moves.leave());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two machines and a router, each a real network of the kernel, with the real GoBGP on all of them. Needs root,
+    /// and the programs in the folder that `KERM_GOBGP` names.
+    #[test]
+    fn a_real_router_hears_of_the_machines() {
+        use std::process::{Child, Command, Stdio};
+        let Some(programs) = std::env::var_os("KERM_GOBGP").map(PathBuf::from) else {
+            return eprintln!("SKIPPED: KERM_GOBGP does not name a folder with GoBGP");
+        };
+        let dir = std::env::temp_dir().join(format!("kerm-router-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let router = Host::new();
+        router.ip("link set lo up");
+        router.ip("link add br0 type bridge");
+        router.ip("link set br0 up");
+        router.ip("address add 10.60.0.254/24 dev br0");
+        router.ip("address add fd00:60::fe/64 dev br0 nodad");
+        let hosts: Vec<Host> = (0..2).map(|_| Host::new()).collect();
+        for (i, h) in hosts.iter().enumerate() {
+            router.ip(&format!("link add p{i} type veth peer name lan0 netns {}", h.net()));
+            router.ip(&format!("link set p{i} master br0 up"));
+            for l in ["lo", "lan0"] {
+                h.ip(&format!("link set {l} up"));
+            }
+            h.ip(&format!("address add 10.60.0.{}/24 dev lan0", i + 1));
+            h.ip(&format!("address add fd00:60::{}/64 dev lan0 nodad", i + 1));
+        }
+        // The router: it waits for us, and wants to tell us a route.
+        let mut text = String::from("[global.config]\n as = 64601\n router-id = \"10.60.0.254\"\n");
+        for i in 1..3 {
+            for (a, me, kind) in [("10.60.0.", "10.60.0.254", "ipv4"), ("fd00:60::", "fd00:60::fe", "ipv6")] {
+                text += &format!(
+                    "[[neighbors]]
+ [neighbors.config]
+  neighbor-address = \"{a}{i}\"
+  peer-as = 64512
+ [neighbors.timers.config]
+  hold-time = 9
+  keepalive-interval = 3
+ [neighbors.transport.config]
+  passive-mode = true
+  local-address = \"{me}\"
+ [neighbors.bfd.config]
+  enabled = true
+  desired-minimum-tx-interval = 300000
+  required-minimum-receive = 300000
+  detection-multiplier = 3
+ [[neighbors.afi-safis]]
+  [neighbors.afi-safis.config]
+   afi-safi-name = \"{kind}-unicast\"
+"
+                );
+            }
+        }
+        let file = dir.join("router.toml");
+        fs::write(&file, text).unwrap();
+        let target = format!("unix://{}/router.sock", dir.display());
+        let (daemon, api) = (programs.join("gobgpd"), format!("--api-hosts={target}"));
+        let mut theirs: Child = router.on(move || {
+            let mut c = Command::new(daemon);
+            c.arg("-f").arg(file).args(["--log-plain", "--pprof-disable", "--metrics-path=", &api]);
+            c.stdin(Stdio::null()).spawn().unwrap()
+        });
+        let client = programs.join("gobgp").to_string_lossy().into_owned();
+        let asks = |args: &str| {
+            let all: Vec<&str> = args.split(' ').collect();
+            let target = format!("--target={target}");
+            sys::run(&client, &[&[&target[..]], &all[..]].concat())
+        };
+        until(10, "the router runs", || asks("global rib add 10.99.0.0/16 -a ipv4").is_ok());
+        // From which machines the router has an address.
+        let from = |a: &str| -> Vec<usize> {
+            let (kind, bits) = if a.contains(':') { ("ipv6", 128) } else { ("ipv4", 32) };
+            let t = asks(&format!("-j global rib -a {kind}")).unwrap_or_default();
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_default();
+            let paths = v[format!("{a}/{bits}")].to_string();
+            let near = if a.contains(':') { "fd00:60::" } else { "10.60.0." };
+            (0..2).filter(|i| paths.contains(&format!("\"{near}{}\"", i + 1))).collect()
+        };
+        let addresses = ["10.60.0.80", "fd00:60::80"];
+        let mut all = row(&addresses, 2);
+        let near = |a: &str, asn| kermanich_proto::node::Router { address: a.parse().unwrap(), asn };
+        let routers = vec![near("10.60.0.254", 64_601), near("fd00:60::fe", 64_601)];
+        all.bgp = Some(kermanich_proto::node::Bgp { asn: 64_512, routers, bfd: true });
+        let place = |i: usize| dir.join(format!("{i}"));
+        let mut edges = vec![];
+        for (i, host) in hosts.into_iter().enumerate() {
+            fs::create_dir_all(place(i)).unwrap();
+            let moves = Arc::new(Moves::new(&place(i)).unwrap());
+            moves.set(all.clone());
+            let mut e = Edge { host, moves, well: Arc::new(AtomicBool::new(true)) };
+            e.starts(&place(i), i);
+            edges.push(e);
+        }
+        let well = |e: &Edge| {
+            let r = e.moves.report();
+            r.len() == 2 && r.iter().all(|r| r.holds && r.but.is_empty())
+        };
+        let both = |edges: &[Edge]| addresses.iter().all(|a| from(a) == [0, 1]) && edges.iter().all(well);
+        until(40, "the router has both addresses from both machines", || both(&edges));
+        let ours = format!("--target=unix://{}/bgp/api.sock", place(0).display());
+        let ribs = sys::run(&client, &[&ours, "-j", "global", "rib", "-a", "ipv4"]).unwrap();
+        assert!(ribs.contains("10.60.0.80/32") && !ribs.contains("10.99."), "nothing from a router: {ribs}");
+        for e in &edges {
+            let l = e.host.on(|| sys::run("ip", &["-o", "address", "show", "dev", "lo"]).unwrap());
+            assert!(l.contains("10.60.0.80/32") && l.contains("fd00:60::80/128"), "{l}");
+        }
+
+        // A second router, which does not answer. The session with the first one goes on.
+        let mut more = all.clone();
+        more.bgp.as_mut().unwrap().routers.push(near("10.60.0.253", 64_601));
+        edges[0].moves.set(more);
+        let begin = Instant::now();
+        while begin.elapsed().as_secs() < 6 {
+            assert_eq!(from("10.60.0.80"), [0, 1], "after {:?}", begin.elapsed());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let but = |e: &Edge| e.moves.report()[0].but.clone();
+        assert!(but(&edges[0]).contains("no session with the router 10.60.0.253"), "{}", but(&edges[0]));
+        edges[0].moves.set(all.clone());
+        until(10, "without the second router", || both(&edges));
+
+        // The proxy of one fails.
+        edges[1].well.store(false, Ordering::Relaxed);
+        let t = until(5, "the proxy fails, and the router knows", || {
+            from(addresses[0]) == [0] && from(addresses[1]) == [0]
+        });
+        assert!(t.as_millis() < 1_500, "{t:?}");
+        edges[1].well.store(true, Ordering::Relaxed);
+        until(10, "it works again", || both(&edges));
+
+        // Its cable is cut in the middle of the network, so that nobody sees a link go down.
+        router.ip("link set p1 nomaster");
+        let t = until(12, "the cable is cut, and the router knows (BFD)", || {
+            from(addresses[0]) == [0] && from(addresses[1]) == [0]
+        });
+        assert!(t.as_millis() < 2_500, "{t:?}");
+        router.ip("link set p1 master br0");
+        until(60, "after the cut", || both(&edges));
+
+        // GoBGP is killed, and comes again.
+        let find = format!("{}/bgp/gobgpd.toml", place(1).display());
+        sys::run("pkill", &["-9", "-f", &format!("gobgpd -f {find}")]).unwrap();
+        let t = until(5, "GoBGP is killed, and the router knows", || from(addresses[0]) == [0]);
+        assert!(t.as_millis() < 1_500, "{t:?}");
+        until(60, "it was started again", || both(&edges));
+
+        // Agents end in order.
+        edges[1].moves.leave();
+        let t = until(3, "the agent ends, and the router knows", || {
+            from(addresses[0]) == [0] && from(addresses[1]) == [0]
+        });
+        assert!(t.as_millis() < 1_000, "{t:?}");
+        // Back to VRRP: the one that is left takes the address in its network.
+        all.bgp = None;
+        all.machines[0].networks = edges[0].host.on(networks);
+        all.machines[1].out = true;
+        edges[0].moves.set(all.clone());
+        until(5, "nothing is announced any more", || from(addresses[0]).is_empty());
+        until(15, "VRRP instead", || edges[0].has(addresses[0]));
+        edges[0].moves.leave();
+        theirs.kill().unwrap();
+        theirs.wait().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 }

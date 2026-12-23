@@ -159,8 +159,13 @@ pub async fn edge_numbers(c: &Arc<Core>) {
     let s = Shop::open(c).await;
     c.services(s.services(1, 1, 0));
     c.in_force(1).await;
-    let rule =
-        |path: &str, port| EdgeRule { path: path.into(), service: s.id.clone(), port, timeout_ms: 5000 };
+    let rule = |path: &str, port| EdgeRule {
+        path: path.into(),
+        service: s.id.clone(),
+        port,
+        timeout_ms: 5000,
+        namespace: None,
+    };
     let host = EdgeHost {
         route: "Route/shop".into(),
         hosts: vec!["shop.example.test".into()],
@@ -168,7 +173,14 @@ pub async fn edge_numbers(c: &Arc<Core>) {
         rules: vec![rule("/", 80), rule("/t.Shop/", 81)],
         certificates: vec![],
     };
-    c.edge(Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![host], tracing: None });
+    c.edge(Edge {
+        revision: 1,
+        http_port: 80,
+        https_port: 443,
+        hosts: vec![host],
+        tracing: None,
+        allow: None,
+    });
     c.until("the edge is in force", 200, |s| (s.applied.1 == 1).then_some(())).await;
     c.proxy_serves(true, 120).await;
     std::fs::write("/tmp/grpc-empty", [0u8; 5]).unwrap();
@@ -200,7 +212,7 @@ pub async fn edge_numbers(c: &Arc<Core>) {
     );
     assert_eq!(of(&plain), (22, 4, 3));
     assert_eq!(of(&g), (9, 2, 1));
-    c.edge(Edge { revision: 2, http_port: 80, https_port: 443, hosts: vec![], tracing: None });
+    c.edge(Edge { revision: 2, http_port: 80, https_port: 443, hosts: vec![], tracing: None, allow: None });
     c.until("no routes", 60, |s| (s.applied.1 == 2).then_some(())).await;
     c.forget_edge();
 }

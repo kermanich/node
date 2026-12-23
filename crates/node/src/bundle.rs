@@ -281,6 +281,7 @@ pub fn config(c: &Container, image: &images::Config, p: &Place) -> Result<Value,
     let mut unified = json!({
         "memory.oom.group": "1",
         "memory.swap.max": "0",
+        "memory.high": crate::soft::below(c.memory_bytes).to_string(),
         "cpu.weight": (c.cpu_milli / 10).clamp(1, 10_000).to_string(),
     });
     if let Some(max) = c.cpu_max_milli {
@@ -425,6 +426,8 @@ pub mod tests {
         let v = config(&c, &image(), &place()).unwrap();
         assert_eq!(v["root"]["readonly"], true);
         assert_eq!(v["process"]["noNewPrivileges"], true);
+        let limits = &v["linux"]["resources"];
+        assert_eq!((&limits["pids"]["limit"], &limits["memory"]["limit"]), (&json!(100), &json!(64 << 20)));
         assert_eq!(v["process"]["capabilities"]["bounding"], json!([]));
         assert_eq!(v["linux"]["seccomp"]["defaultAction"], "SCMP_ACT_ERRNO");
         assert!(v["linux"]["resources"]["unified"].get("cpu.max").is_none());

@@ -436,7 +436,13 @@ pub async fn holders(c: &Arc<Core>) {
 pub async fn rolling(c: &Arc<Core>) {
     let id = Id::fresh();
     let edge = |service: &Id| {
-        let rules = vec![EdgeRule { path: "/".into(), service: service.clone(), port: 80, timeout_ms: 5000 }];
+        let rules = vec![EdgeRule {
+            path: "/".into(),
+            service: service.clone(),
+            port: 80,
+            timeout_ms: 5000,
+            namespace: None,
+        }];
         let hosts = vec!["shop.example.test".into()];
         Edge {
             revision: 1,
@@ -450,6 +456,7 @@ pub async fn rolling(c: &Arc<Core>) {
                 certificates: vec![],
             }],
             tracing: None,
+            allow: None,
         }
     };
     let mut live = Vec::new();
@@ -672,11 +679,18 @@ pub async fn before_reboot(c: &Arc<Core>) {
     .await;
     let id = Id::fresh();
     c.services(services(1, vec![service(&id, "survivor", 10, 80, &[&s])]));
-    let rules = vec![EdgeRule { path: "/".into(), service: id, port: 80, timeout_ms: 5000 }];
+    let rules = vec![EdgeRule { path: "/".into(), service: id, port: 80, timeout_ms: 5000, namespace: None }];
     let hosts = vec!["shop.example.test".into()];
     let host =
         EdgeHost { route: "Route/shop".into(), hosts, http: HttpMode::Redirect, rules, certificates: vec![] };
-    c.edge(Edge { revision: 1, http_port: 80, https_port: 443, hosts: vec![host], tracing: None });
+    c.edge(Edge {
+        revision: 1,
+        http_port: 80,
+        https_port: 443,
+        hosts: vec![host],
+        tracing: None,
+        allow: None,
+    });
     c.until("the edge is in force", 200, |s| (s.applied == (1, 1)).then_some(())).await;
     write_json(Path::new(NOTE), &Before { copy: a.copy, job: job.copy, address: s.address.unwrap() }, 0o600)
         .unwrap();
@@ -722,7 +736,7 @@ pub async fn rebooted(c: &Arc<Core>) {
         (Phase::Finished, Some(6)),
         "the job did not run twice"
     );
-    c.edge(Edge { revision: 2, http_port: 80, https_port: 443, hosts: vec![], tracing: None });
+    c.edge(Edge { revision: 2, http_port: 80, https_port: 443, hosts: vec![], tracing: None, allow: None });
     c.until("no routes", 60, |s| (s.applied.1 == 2).then_some(())).await;
     c.forget_edge();
     std::fs::remove_file(NOTE).unwrap();

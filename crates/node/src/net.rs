@@ -203,6 +203,36 @@ fn prepare_host6() -> Result<(), String> {
     }
     sys::sysctl("net/ipv6/conf/all/forwarding", "1").map_err(|e| format!("IPv6 forwarding: {e}"))
 }
+/// Whether a link was made by us: `kerm0`, `kermw`, and `kc7` for a copy.
+fn is_our_link(name: &str) -> bool {
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    name.starts_with("kerm") || name.strip_prefix("kc").is_some_and(number)
+}
+/// Links, rules and routes of ours. Forwarding stays on: something else may need it by now.
+pub fn take_down() -> Result<(), String> {
+    for e in std::fs::read_dir("/sys/class/net").map_err(|e| format!("/sys/class/net: {e}"))?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        // The two ends of a pair go together.
+        if is_our_link(&name) && e.path().exists() {
+            sys::run("ip", &["link", "delete", &name])?;
+        }
+    }
+    let ours = |net: &str| {
+        let address = net.split('/').next().unwrap_or(net);
+        address.parse().is_ok_and(is_ours)
+            || address.parse::<Ipv6Addr>().is_ok_and(|a| a.to_bits() >> 80 == prefix() >> 80)
+    };
+    for family in ["-4", "-6"].into_iter().filter(|f| *f == "-4" || has_ipv6()) {
+        while sys::run("ip", &[family, "rule", "show", "fwmark", MARK])?.contains(MARK_TABLE) {
+            sys::run("ip", &[family, "rule", "delete", "fwmark", MARK, "lookup", MARK_TABLE])?;
+        }
+        let there = sys::run("ip", &[family, "route", "show", "type", "unreachable"])?;
+        for net in there.lines().filter_map(|l| l.split_whitespace().nth(1)).filter(|n| ours(n)) {
+            sys::run("ip", &[family, "route", "delete", "unreachable", net])?;
+        }
+    }
+    Ok(())
+}
 const CONNECTIONS: &str = "/proc/sys/net/netfilter/nf_conntrack_";
 /// How many connections the kernel should be able to remember. One that has ended counts for two
 /// more minutes, and one through the proxy counts twice.
@@ -421,6 +451,15 @@ pub fn forget_udp(address: Ipv4Addr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_our_links_are_taken_away() {
+        for ours in ["kerm0", "kermw", "kc7", "kc254"] {
+            assert!(is_our_link(ours), "{ours}");
+        }
+        for other in ["eth0", "kc", "kcard0", "docker0", "wg0", "lo", "ker0"] {
+            assert!(!is_our_link(other), "{other}");
+        }
+    }
     #[test]
     fn each_address_has_one_image() {
         let p = Ipv6Addr::from_bits(prefix()).segments();

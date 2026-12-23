@@ -115,7 +115,8 @@ async fn talk<S: AsyncRead + AsyncWrite + Send + 'static>(n: &Arc<Node>, s: S) -
     let mut link: Link<FromNode, ToNode> = Link::new(s);
     let closed = |_| "closed".to_owned();
     let me = n.clone();
-    let hello = sys::blocking(move || joining::hello(&me.s, me.cores.key.as_ref().ok(), me.locked.as_deref())).await;
+    let hello =
+        sys::blocking(move || joining::hello(&me.s, me.cores.key.as_ref().ok(), me.locked.as_deref())).await;
     let networks = hello.networks.clone();
     link.out.send(FromNode::Hello(hello)).await.map_err(closed)?;
     link.out.send(FromNode::Holding(n.holding())).await.map_err(closed)?;
@@ -292,7 +293,7 @@ pub fn tell_revisions(n: &Node) {
         let f = n.front.lock().unwrap();
         (f.services, f.network)
     };
-    n.out.send(FromNode::Applied { services, edge: n.edge.revision(), network });
+    n.out.send(FromNode::Applied { services, edge: n.edge.revision(), network, left_out: n.edge.left() });
 }
 async fn set_services(n: &Arc<Node>, s: Services) -> bool {
     let (t, revision) = (n.traffic.clone(), s.revision);

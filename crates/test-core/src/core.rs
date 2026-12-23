@@ -38,6 +38,8 @@ pub struct Seen {
     pub applied: (u64, u64),
     pub network: u64,
     pub refused: BTreeMap<u64, String>,
+    /// Hosts of the last `Edge` that are not served.
+    pub left_out: BTreeMap<String, String>,
     /// Output, how it ended, and bytes of input that the program took.
     pub output: BTreeMap<Id, (Vec<u8>, Option<End>, u64)>,
     pub pulse: Option<Pulse>,
@@ -200,8 +202,8 @@ impl Core {
             }
             FromNode::Volume(v) => drop(s.volumes.insert(v.volume.clone(), v)),
             FromNode::Pulse(p) => s.pulse = Some(p),
-            FromNode::Applied { services, edge, network } => {
-                (s.applied, s.network) = ((services, edge), network)
+            FromNode::Applied { services, edge, network, left_out } => {
+                (s.applied, s.network, s.left_out) = ((services, edge), network, left_out)
             }
             FromNode::EdgeRefused { revision, why } => drop(s.refused.insert(revision, why)),
             FromNode::ServicesRefused { revision, why } => drop(s.services_refused.insert(revision, why)),

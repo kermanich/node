@@ -484,7 +484,7 @@ impl Programs {
             return Ok(out);
         }
         // Warnings come first, and the reason last.
-        let why = why.lines().filter(|l| !l.trim().is_empty()).next_back().unwrap_or("it did not say why");
+        let why = why.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("it did not say why");
         let what: Vec<&str> = args.iter().filter(|a| !a.starts_with("--")).take(3).copied().collect();
         Err(format!("{program} {}: {}", what.join(" "), why.trim()))
     }

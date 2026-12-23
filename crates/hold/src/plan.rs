@@ -1,6 +1,12 @@
 //! What the agent tells a holder, and what it hears back. One JSON value per line.
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fs, io, io::Write, path::Path, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{Condvar, Mutex},
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
@@ -75,9 +81,28 @@ pub struct JobEnd {
     pub reason: String,
 }
 
+/// Files that are being written. All writers of one file use the same temporary name, so that nothing is left over
+/// after a crash, and take turns: otherwise one gives its name to what another has not finished.
+static WRITING: (Mutex<BTreeSet<PathBuf>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+struct Turn<'a>(&'a Path);
+impl Turn<'_> {
+    fn wait(path: &Path) -> Turn<'_> {
+        let all = WRITING.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = WRITING.1.wait_while(all, |all| all.contains(path)).unwrap_or_else(|e| e.into_inner());
+        all.insert(path.to_owned());
+        Turn(path)
+    }
+}
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        WRITING.0.lock().unwrap_or_else(|e| e.into_inner()).remove(self.0);
+        WRITING.1.notify_all();
+    }
+}
 /// Temporary name, flush, rename, flush the folder: a reader sees the old content or the new.
 pub fn write_file(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
+    let _turn = Turn::wait(path);
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_string_lossy();
     let tmp = dir.join(format!(".{name}.new"));
@@ -97,5 +122,30 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
         Ok(b) => Ok(Some(serde_json::from_slice(&b)?)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn writers_of_one_file_take_turns() {
+        let d = std::env::temp_dir().join(format!("kerm-write-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let file = d.join("stop");
+        std::thread::scope(|all| {
+            for n in 0..8u8 {
+                let file = &file;
+                all.spawn(move || {
+                    for _ in 0..20 {
+                        write_file(file, &vec![n; 100_000], 0o600).unwrap();
+                        let t = fs::read(file).unwrap();
+                        assert!(t.len() == 100_000 && t.iter().all(|b| *b == t[0]), "half of one, or of two");
+                    }
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing is left over");
+        fs::remove_dir_all(d).unwrap();
     }
 }

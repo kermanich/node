@@ -1,0 +1,42 @@
+# Runs for every pull request, also from a fork: it can read public code and nothing else, and there are no secrets here.
+# The same on your machine, with the repositories side by side: core/release/check.sh node
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: node
+          persist-credentials: false
+      - name: The other repositories, as they are on main
+        run: |
+          git clone --quiet --depth 1 https://github.com/kermanich/core core
+          core/release/checkout.sh main node
+      - name: Rust, in the version of the releases
+        run: |
+          . core/release/toolchain
+          rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            node/target
+          key: ${{ matrix.runner }}-${{ hashFiles('core/release/toolchain', 'node/Cargo.lock') }}
+      - run: core/release/check.sh node

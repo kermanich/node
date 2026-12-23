@@ -120,6 +120,10 @@ pub fn key(file: &Path, make: impl FnOnce() -> Result<Vec<u8>, String>) -> Resul
     open.insert(file.to_owned(), k.clone());
     Ok(k)
 }
+/// Whether there is a key, open or sealed.
+pub fn exists(file: &Path) -> bool {
+    file.exists() || sealed_file(file).exists()
+}
 /// Seals the keys that are still plain files, if a TPM can. `node::register_and_seal` says when.
 pub fn seal_all(data: &Path) {
     match crate::settings::tpm() {

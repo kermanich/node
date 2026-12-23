@@ -128,6 +128,7 @@ Besides, a copy now gets its signal 0.5 s after all nodes confirmed that it left
 - **Any request** goes to another copy when it certainly did not begin: there was no connection, no byte of it was sent, or the program said so itself (HTTP/2 `REFUSED_STREAM` and the last number in `GOAWAY`).
 - **`GET`, `HEAD` and `OPTIONS`** also when the connection broke before an answer began ([RFC 9110, 9.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1)). A program that changes something on `GET` is not safe behind any proxy or browser.
 - **Nothing else is repeated**: no `POST`, `PUT` or `DELETE` and no gRPC call that was sent. An answer is never thrown away, whatever its status.
+- **What that means for a caller:** when a machine loses its power, `POST`, `PUT`, `DELETE` and gRPC calls that it had already received fail. Nobody else can know whether the program did the work before the power went. So the caller decides: give each such call a key of its own that the program remembers, and send it again. Without such a key, ask first whether it happened.
 - One more attempt, at another copy. So a program that is broken everywhere gets each request twice at most. (With two, all copies broken got 1.9 times the normal number of requests: the budget counts what is open at one moment, and does not hold back copies that fail within a millisecond.) Second attempts are at most a fifth of what is under way, but ten are always allowed. With three, reads failed while one copy of three broke all its connections.
 - A connection whose other side acknowledges nothing for 3 s is broken (`TCP_USER_TIMEOUT`). A program that only takes long is not affected: its kernel answers.
 
@@ -147,3 +148,54 @@ Each protection taken out once (programs built without it): without the second a
 | [AWS Load Balancer Controller, readiness gate](https://github.com/kubernetes-sigs/aws-load-balancer-controller/blob/6915c742d6a619402f0cded5e2942617fa300e1c/docs/deploy/pod_readiness_gate.md) | a new copy counts only when what sends requests knows it | we ask our own proxies |
 | Istio `67e7fc44`: `pilot/pkg/networking/core/route/retry/retry.go:36-42` | another attempt goes to another host | one more attempt, Istio makes two. Istio also repeats on `unavailable` and `cancelled`, which a program may send after it changed something. We do not |
 | Envoy v1.40.2: `source/common/router/router.cc`, `source/common/upstream/outlier_detection_impl.cc` | `reset-before-request`, retry budget, ejection with a share | |
+
+## 12. A machine that loses its power
+
+Found on 2026-12-22 with a router that speaks BGP ([`core/e2e/metal/bgp.sh`](../core/e2e/metal/bgp.sh), ten power cuts, 20 calls a second, callers that wait for 1 s). The router stopped sending callers to the dead machine after 0.90 to 0.99 s. But in 9 of 10 cuts, 1 to 4 calls that came later, to living machines, failed as well, the last one 2.4 s after the cut. The proxies there still sent to copies on the dead machine, for three reasons together:
+
+| Reason | Before | Now |
+|---|---|---|
+| Our agents noticed late that the machine is silent | asked once a second, three misses: 2 to 3 s | the kernel of each other machine is asked five times a second, three misses: 0.6 to 0.8 s |
+| The second attempt came too late for the caller | a new connection had 1 s | 0.3 s, then another copy gets the request |
+| A request on a connection that was already open waits for the 3 s of `TCP_USER_TIMEOUT` | the same | the same for what was under way. Nothing new goes there once the machine is noticed |
+
+**Who is asked, and what follows** (`pulse.rs`)
+
+- **ICMP echo inside the tunnel.** The kernel answers it, not the agent, so a machine with too much to do is not taken for a dead one just when its copies are needed. Our own agent may also come late: what it did not ask, it does not count as missed, and answers wait in its socket.
+- **What follows is small and is taken back at once.** New calls go to other copies as long as there are any. Nothing is stopped, moved or cut off, connections that are open stay, and the first answer brings the copies back. So a pause of the network of a second costs only that new calls take other ways.
+- **Everything else keeps its 3 s**: what the core hears about who still sees a machine, and how long a copy that ends waits for others.
+- **An agent from before**, or a firewall that lets no question in: a machine that never answered is not judged by this. If its agent goes on speaking while its kernel does not answer, it is not either.
+- **Never most at once.** If more than half of the machines that answer fall quiet, and more than one, the fault is rather here: then nobody is taken out by this, and the 3 s rule goes on. And if no copy of a service is left, calls go to all of them, as before. Envoy does the same below a half (`healthy_panic_threshold`).
+
+**What it costs.** Each machine asks each other one, so the questions of all together grow with the square of their number. What counts is one machine, and there it has a limit: beyond 300 others it asks less often, never more than 1,500 times a second. Measured on 2 virtual processors (amd64) with a tunnel in between, asking and answering together, as one machine has it:
+
+| Other machines | Asked every | Noticed after | Questions a second | Of one processor | On the wire, each way |
+|---|---|---|---|---|---|
+| 100 | 0.2 s | 0.6–0.8 s | 500 | 3.8 % | 0.8 Mbit/s |
+| 300 | 0.2 s | 0.6–0.8 s | 1,500 | 6.4 % | 2.5 Mbit/s |
+| 500 | 0.4 s | 1.2–1.6 s | 1,250 | 3.3 % | 2.1 Mbit/s |
+| 1,000 | 0.8 s | 2.4–3.2 s | 1,250 | 2.0 % | 2.1 Mbit/s |
+
+The wire is calculated (106 bytes for each packet). All questions went to one machine there, and with many the kernel has more to do for each, so the share of the processor is a lower bound. From about 1,000 machines on this is no faster than the 3 s rule. A ring or a sample, as SWIM and Consul have it, costs the same for any number of machines, but then a word has to go round before the others know, and it is the word of somebody else. Here each machine judges only its own way, which is what its own calls take. That is worth it up to some hundred machines. Beyond that a sample would be the next step (planned).
+
+**A machine with too much to do** (`pulse_real_load`, 60 s each, both ends on 2 processors): with 20 programs that only count, and with 4 more that fill the tunnel with packets, no single round was without an answer, and nobody was taken out. Our own round came up to 27 ms late. It is one virtual machine, so a host that stops a whole virtual machine for a second is not in it: then others go to other copies until it answers again.
+
+**Why 0.3 s for a connection.** The kernel over there answers and not the program, so this is about the way. It is enough for machines on two continents. A first packet that gets lost is sent again by the kernel only after 1 s, so a second attempt at another copy is faster. A service with one copy gets two attempts of 0.3 s. A copy whose queue of new connections is full does not answer either, and then callers hear of it sooner than before.
+
+**Measured** on 2026-12-22, ten power cuts on five virtual machines on one host, 20 short `GET` calls a second through a GoBGP router: no call failed that began after the router had the new way, with and without a core on the lost machine. Before this section it was 4, 2 and 3 calls in three cuts. In the 0.91 to 1.01 s until the router had it, 3 to 8 calls failed in each cut.
+
+**What does not become better:** requests that were under way to the dead machine. `GET`, `HEAD` and `OPTIONS` are sent again after 3 s, others fail.
+
+| Prior art | There | Here |
+|---|---|---|
+| Envoy `41dddb2e5244`, `api/envoy/config/cluster/v3/cluster.proto` | 5 s for a connection; nothing is repeated unless a route says so | 0.3 s, one second attempt |
+| Envoy Gateway `37da7139567f`, `internal/xds/translator/{cluster,route}.go` | 10 s for a connection. Repeats only if somebody asks for it, then twice, at another host, on `connect-failure`, `refused-stream`, `unavailable`, `cancelled` and 503 | always once, and only what certainly did not begin or only reads |
+| Contour `bca224743583`, `internal/envoy/v3/cluster.go` | 2 s | |
+| Cilium `1741f0c35dde`, `operator/pkg/model/translation/envoy_cluster.go` | 5 s | |
+| Istio `05a6394f4cd8`, `pilot/pkg/networking/core/route/retry/retry.go` | two more attempts | one, see section 11 |
+| Linkerd `31388d49359e`, `charts/linkerd-control-plane/values.yaml` | 1 s to another machine, 0.1 s to the program beside it | 0.3 s for both |
+| ingress-nginx `dbb11b92ddb7`, `internal/ingress/controller/config/config.go` | 5 s, three attempts, also when an answer does not come | |
+
+| Cilium `1741f0c35dde`, `pkg/health/server/prober.go`, `pkg/backoff/backoff.go` | asks every machine, too, but every 10 s and more, growing with the logarithm of their number (`ClusterSizeDependantInterval`). For people, not for the way of calls | grows with their number beyond 300, because it steers calls |
+
+In Kubernetes the copies of a dead machine leave the lists when the machine is `NotReady`, by default after 50 s (`394faac8532e`, `pkg/controller/nodelifecycle/config/v1alpha1/defaults.go`). Until then every proxy finds out by itself, with the limits above.

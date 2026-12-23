@@ -9,9 +9,14 @@ use kermanich_proto::{
     secrets::{Hidden, Opened, Reply, Request, Sealed, VersionRef},
     wire,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const INFO: &[u8] = b"kermanich envelope 1";
+/// How long a courier may be behind the core that leads.
+const SOON: Duration = Duration::from_secs(5);
 
 /// How the courier tells who asks: our key in TLS.
 type Identity = Option<kermanich_proto::tls::PublicKey>;
@@ -46,13 +51,29 @@ impl Secrets {
         wire::call::<_, Reply>(&self.courier, &q).await.map(drop).map_err(|f| f.text)
     }
     pub async fn fetch(&self, copy: &Id) -> Result<Sealed, String> {
+        self.ask(copy).await.map_err(|(_, text)| text)
+    }
+    /// The same for something that was ordered just now. The order comes from the core that leads, and the courier
+    /// that answers can be the one of another member, which learns some moments later what belongs on this node.
+    pub async fn fetch_new(&self, copy: &Id) -> Result<Sealed, String> {
+        let end = tokio::time::Instant::now() + SOON;
+        loop {
+            match self.ask(copy).await {
+                Err((true, _)) if tokio::time::Instant::now() < end => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                r => return r.map_err(|(_, text)| text),
+            }
+        }
+    }
+    /// With `true`: the courier does not know yet that this copy belongs here.
+    async fn ask(&self, copy: &Id) -> Result<Sealed, (bool, String)> {
         // The courier may have started after us, or from an empty disk.
-        self.register().await?;
+        self.register().await.map_err(|e| (false, e))?;
         let q = Request::Envelope { copy: copy.clone(), node: self.node.clone() };
-        match wire::call(&self.courier, &q).await {
-            Ok(Reply::Envelope(s)) => Ok(s),
-            Ok(_) => Err("the courier gave another kind of answer".into()),
-            Err(f) => Err(f.text),
+        match wire::call(&self.courier, &q).await.map_err(|f| (f.code == "NotAllowed", f.text))? {
+            Reply::Envelope(s) => Ok(s),
+            _ => Err((false, "the courier gave another kind of answer".into())),
         }
     }
     pub fn open(&self, copy: &Id, s: &Sealed) -> Result<Opened, String> {
@@ -107,6 +128,46 @@ mod tests {
         )
         .unwrap();
         Sealed { encapsulated: e.to_bytes().to_vec(), ciphertext, bound_to }
+    }
+    /// A member that does not lead learns a moment later what belongs on a node.
+    #[tokio::test]
+    async fn a_courier_that_is_behind_is_asked_again() {
+        use kermanich_proto::Fault;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering::SeqCst},
+        };
+        let dir = std::env::temp_dir().join(format!("kerm-behind-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (node, volume, never) = (Id::from_parts(1, 1), Id::from_parts(1, 2), Id::from_parts(1, 3));
+        let s = Secrets::new(&dir.join("key"), dir.join("sock"), "laptop", &node);
+        let public = s.key.as_ref().unwrap().1.clone();
+        let sealed =
+            seal(&public, &("laptop".into(), volume.clone(), node.clone()), &Opened { values: vec![] });
+        let l = tokio::net::UnixListener::bind(dir.join("sock")).unwrap();
+        let (asked, count, is) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)), volume.clone());
+        let counted = asked.clone();
+        tokio::spawn(wire::serve(l, move |_, q: Request, _| {
+            let (n, all, sealed, is) = (count.clone(), counted.clone(), sealed.clone(), is.clone());
+            async move {
+                let Request::Envelope { copy, .. } = q else { return Ok(Reply::Ok) };
+                all.fetch_add(1, SeqCst);
+                if copy != is {
+                    return Err(Fault::new("NotStored", "it has no value"));
+                }
+                match n.fetch_add(1, SeqCst) {
+                    0 | 1 => Err(Fault::new("NotAllowed", "this copy is not placed on this node")),
+                    _ => Ok(Reply::Envelope(sealed)),
+                }
+            }
+        }));
+        assert!(s.fetch_new(&volume).await.is_ok());
+        assert_eq!(asked.swap(0, SeqCst), 3);
+        // What waiting does not change is said at once.
+        assert_eq!(s.fetch_new(&never).await.unwrap_err(), "it has no value");
+        assert_eq!(asked.load(SeqCst), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn opens_only_its_own_envelopes() {

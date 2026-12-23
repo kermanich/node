@@ -2,9 +2,10 @@
 use crate::{log, net, node::Node, settings::Settings, sys, tunnel, vault};
 use kermanich_hold::plan::{read_json, write_json};
 use kermanich_proto::{
+    cluster::node_code,
     join::*,
     node::*,
-    tls::{Dialer, Purpose, SecretKey},
+    tls::{Dialer, PublicKey, Purpose, SecretKey},
     version::Program,
     wire::Link,
 };
@@ -144,7 +145,7 @@ pub fn hello(s: &Settings, key: Option<&SecretKey>, locked: Option<&str>) -> Hel
         node: s.node.clone(),
         name: s.name.clone(),
         boot: text("/proc/sys/kernel/random/boot_id"),
-        agent_version: env!("CARGO_PKG_VERSION").into(),
+        agent_version: kermanich_proto::version::NAME.into(),
         protocol_min: PROTOCOL,
         protocol_max: PROTOCOL_MAX,
         platform: if cfg!(target_arch = "aarch64") { "linux/arm64" } else { "linux/amd64" }.into(),
@@ -156,7 +157,7 @@ pub fn hello(s: &Settings, key: Option<&SecretKey>, locked: Option<&str>) -> Hel
         key: key.map(SecretKey::public),
         features: crate::bundle::ABLE
             .into_iter()
-            .chain([SNAPSHOTS, EBS, MOVES, LOOKED_AFTER])
+            .chain([SNAPSHOTS, EBS, MOVES, SPEAKS_BGP, LOOKED_AFTER, CONNECTS])
             .chain(crate::luks::can_encrypt().then_some(ENCRYPTS))
             .chain(crate::rbd::can_use().then_some(CEPH))
             .map(String::from)
@@ -175,6 +176,8 @@ pub fn hello(s: &Settings, key: Option<&SecretKey>, locked: Option<&str>) -> Hel
         networks: crate::moving::networks(),
         macs: crate::moving::macs(),
         locked: locked.unwrap_or_default().to_owned(),
+        mode: s.mode.word().into(),
+        unknown: s.unknown.iter().take(10).map(|t| t.chars().take(300).collect()).collect(),
     }
 }
 
@@ -212,18 +215,23 @@ pub async fn join(token: &str) -> Result<(), String> {
     if let Some(j) = joined(&data)? {
         return Err(format!("this machine is already node `{}` of `{}`", j.name, j.installation));
     }
-    let routes = routes()?;
-    if let Some(r) = overlap(&routes) {
-        return Err(format!("the machine already uses addresses that the nodes need: route `{r}`"));
-    }
+    let routes = routes_or_why()?;
     let a = ask_to_join(&data, t, routes).await?;
     accept(&data, a)
 }
-/// With the keys in this folder.
-async fn ask_to_join(data: &Path, t: JoinToken, routes: Vec<String>) -> Result<Accepted, String> {
+/// The routes of this machine, if none of them is in our way.
+pub fn routes_or_why() -> Result<Vec<String>, String> {
+    let routes = routes()?;
+    match overlap(&routes) {
+        Some(r) => Err(format!("the machine already uses addresses that the nodes need: route `{r}`")),
+        None => Ok(routes),
+    }
+}
+/// Who this machine is, with the keys in this folder, and what it can do.
+pub fn facts(data: &Path, name: &str, to: Option<SocketAddr>) -> Result<(SecretKey, Hello), String> {
     let key = identity_key(data)?;
-    let mut s = Settings::unjoined(&t.name);
-    s.address = s.address.or_else(|| own_address(t.cores.first().map(|c| c.address)));
+    let mut s = Settings::unjoined(name);
+    s.address = s.address.or_else(|| own_address(to));
     s.data = data.into();
     let facts = hello(&s, Some(&key), None);
     if facts.packet_size < SMALLEST {
@@ -233,16 +241,17 @@ async fn ask_to_join(data: &Path, t: JoinToken, routes: Vec<String>) -> Result<A
     if facts.tunnel_key.is_empty() {
         return Err("WireGuard is missing: apt install wireguard-tools".into());
     }
-    println!(
-        "This node's key: {}\nCompare it with what the core shows, then accept the node there.",
-        key.public()
-    );
-    let q = JoinRequest { secret: t.secret, name: t.name, facts, routes };
+    Ok((key, facts))
+}
+/// With the keys in this folder.
+async fn ask_to_join(data: &Path, t: JoinToken, routes: Vec<String>) -> Result<Accepted, String> {
+    let (key, facts) = facts(data, &t.name, t.cores.first().map(|c| c.address))?;
+    let q = JoinRequest { secret: t.secret, name: t.name, facts, routes, proof: None };
     let dialer = Dialer::new(&key).map_err(|e| e.to_string())?;
     let mut last = String::new();
     loop {
         for c in &t.cores {
-            let r = ask(&dialer, c, &q).await;
+            let r = ask(&dialer, &key.public(), c, &q).await;
             match r {
                 Ok(JoinAnswer::Accepted(a)) => return Ok(*a),
                 Ok(JoinAnswer::Refused { why }) => return Err(format!("the core said no: {why}")),
@@ -353,7 +362,8 @@ pub async fn wait_for_keys(data: std::path::PathBuf, why: Option<String>) {
         }
     }
 }
-async fn ask(d: &Dialer, c: &CoreAt, q: &JoinRequest) -> Result<JoinAnswer, String> {
+/// One question. With a proof there is one answer, otherwise it waits for a person.
+pub async fn ask(d: &Dialer, key: &PublicKey, c: &CoreAt, q: &JoinRequest) -> Result<JoinAnswer, String> {
     let s = d.dial(&c.address.to_string(), &[c.key], Purpose::Node).await.map_err(|e| e.to_string())?;
     give_up_in_time(s.get_ref().0);
     let mut l: Link<FromNode, ToNode> = Link::new(s);
@@ -361,8 +371,13 @@ async fn ask(d: &Dialer, c: &CoreAt, q: &JoinRequest) -> Result<JoinAnswer, Stri
     l.out.send(FromNode::Join(Box::new(q.clone()))).await.map_err(|_| gone)?;
     loop {
         match l.inn.recv().await.ok_or(gone)? {
-            ToNode::Joining(JoinAnswer::Pending { fingerprint }) => {
-                println!("Waiting for a person to accept {fingerprint}");
+            ToNode::Joining(JoinAnswer::Pending { fingerprint, .. }) if q.proof.is_none() => {
+                let (name, code) = (&q.name, node_code(&q.name, key));
+                println!(
+                    "The code of this machine: {code}\n  Type it where `kermanich node add` waits. If nothing \
+                     waits, on a machine of the core:\n    kermanich node accept {name} {code}\n  (its key, for a \
+                     core of an older release: {fingerprint})"
+                );
             }
             ToNode::Joining(a) => return Ok(a),
             // Any member answers, or names the one that does. All of them are in the token.
@@ -372,7 +387,7 @@ async fn ask(d: &Dialer, c: &CoreAt, q: &JoinRequest) -> Result<JoinAnswer, Stri
         }
     }
 }
-fn accept(data: &Path, a: Accepted) -> Result<(), String> {
+pub fn accept(data: &Path, a: Accepted) -> Result<(), String> {
     let err = |e: io::Error| format!("cannot write down that the node has joined: {e}");
     write_json(&data.join("cores"), &a.cores, 0o600).map_err(err)?;
     write_json(&data.join("joined"), &a, 0o600).map_err(err)?;

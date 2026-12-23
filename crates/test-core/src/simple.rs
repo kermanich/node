@@ -498,6 +498,7 @@ pub async fn edge(c: &Arc<Core>) {
         service: service.clone(),
         port: 80,
         timeout_ms: 5000,
+        namespace: None,
     };
     let host = |route: &str, name: &str, http, rules| EdgeHost {
         route: route.into(),
@@ -506,7 +507,14 @@ pub async fn edge(c: &Arc<Core>) {
         rules,
         certificates: vec![],
     };
-    let config = |revision, hosts| Edge { revision, http_port: 80, https_port: 443, hosts, tracing: None };
+    let config = |revision, hosts| Edge {
+        revision,
+        http_port: 80,
+        https_port: 443,
+        hosts,
+        tracing: None,
+        allow: None,
+    };
     let good = vec![
         host("Route/shop", "shop.example.test", HttpMode::Redirect, vec![rule("/", &ia), rule("/api/", &ib)]),
         host("Route/plain", "plain.example.test", HttpMode::Serve, vec![rule("/", &ia)]),
@@ -536,19 +544,43 @@ pub async fn edge(c: &Arc<Core>) {
         "stat -c '%a' /var/lib/kermanich-node/edge-ca.pem; ls /var/lib/kermanich-node/edge/*.key | xargs stat -c %a | sort -u",
     );
     assert_eq!(ca, "644\n600");
-    // Refused before and by Envoy. The old configuration stays.
+    // One that we refuse, and then one that only Envoy refuses. Each costs only itself: it goes on as it was, and what
+    // came with it is in force.
+    let left = async |revision| {
+        let l = c
+            .until("the rest is in force", 90, |s| (s.applied.1 == revision).then(|| s.left_out.clone()))
+            .await;
+        assert_eq!(l.keys().collect::<Vec<_>>(), ["Route/plain"], "{l:?}");
+        assert_eq!(curl(&ip, "http://plain.example.test/", ""), "shop", "as before");
+        l["Route/plain"].clone()
+    };
     let mut bad = good.clone();
+    bad[0].http = HttpMode::Serve;
     bad[1].hosts = vec!["shop.example.test".into()];
-    c.edge(config(2, bad));
-    c.until("refused by us", 30, |s| s.refused.get(&2).cloned()).await;
-    let mut bad = good.clone();
+    c.edge(config(2, bad.clone()));
+    assert!(left(2).await.contains("already served by another route"));
+    assert_eq!(curl(&ip, "http://shop.example.test/", ""), "shop", "no redirect any more");
+    bad = good.clone();
     bad[1].rules = vec![rule("/a//", &ia)];
+    for i in 0..5 {
+        bad.push(host(
+            &format!("Route/more{i}"),
+            &format!("more{i}.example.test"),
+            HttpMode::Serve,
+            vec![rule("/", &ia)],
+        ));
+    }
     c.edge(config(3, bad));
-    let why = c.until("refused by Envoy", 60, |s| s.refused.get(&3).cloned()).await;
-    println!("Envoy says: {why}");
-    assert_eq!(curl(&ip, "https://shop.example.test/", ""), "shop");
+    let why = left(3).await;
+    assert!(why.contains("Envoy refused it: ") && why.len() > 40, "{why}");
+    println!("{why}");
+    assert_eq!(curl(&ip, "http://shop.example.test/x", code), "301 https://shop.example.test/x");
+    for i in 0..5 {
+        let more = format!("--resolve more{i}.example.test:80:{ip}");
+        assert_eq!(curl(&ip, &format!("http://more{i}.example.test/"), &more), "shop");
+    }
     c.edge(config(4, good.clone()));
-    c.until("accepted again", 60, |s| (s.applied.1 == 4).then_some(())).await;
+    c.until("accepted again", 60, |s| (s.applied.1 == 4 && s.left_out.is_empty()).then_some(())).await;
     // The agent is killed: the proxy goes on, and is taken over.
     sh("systemctl kill -s KILL kermanich-node");
     assert_eq!(curl(&ip, "https://shop.example.test/", ""), "shop");

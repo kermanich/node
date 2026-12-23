@@ -45,6 +45,8 @@ pub struct Papers {
     /// By file.
     tokens: BTreeMap<String, Token>,
 }
+/// What was said, when it is tried again, and until when the old one works.
+type Failed = (String, u64, u64);
 /// What was issued, until the copy is built. After that its folder has it.
 #[derive(Default)]
 pub struct Identity {
@@ -53,7 +55,7 @@ pub struct Identity {
     /// one works.
     failed: Mutex<BTreeMap<Id, (String, u64)>>,
     /// The same for tokens, with the time of the next attempt before the last one.
-    tokens: Mutex<BTreeMap<(Id, String), (String, u64, u64)>>,
+    tokens: Mutex<BTreeMap<(Id, String), Failed>>,
 }
 
 fn now() -> u64 {

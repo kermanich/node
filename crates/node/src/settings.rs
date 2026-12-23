@@ -1,7 +1,8 @@
 //! Paths and the two settings files.
 use crate::joining;
+use kermanich_file::{Doc, known};
 use kermanich_model::{Id, Value, units};
-use kermanich_proto::join::Accepted;
+use kermanich_proto::{join::Accepted, mode::Says};
 use std::{fs, io, net::Ipv4Addr, path::PathBuf};
 
 #[derive(Clone, Debug)]
@@ -14,6 +15,8 @@ pub struct Settings {
     pub data: PathBuf,
     pub hosts_file: PathBuf,
     pub installation: String,
+    /// What the notes of this machine say about its installation.
+    pub mode: Says,
     pub node: Id,
     pub name: String,
     /// Registries that may be reached without TLS. Everything else is HTTPS only.
@@ -33,6 +36,11 @@ pub struct Settings {
     pub scratch: Option<u64>,
     /// `programs: false`. Only a core that has never seen this machine listens to it.
     pub closed: bool,
+    /// `ups: rack1@10.0.0.5:3493`: the UPS behind this machine, as Network UPS Tools knows it.
+    pub ups: Option<crate::ups::Ups>,
+    /// Names in `node.yaml` that nobody knows, one sentence for each. The agent starts all the same: a machine that
+    /// stays away because of a letter would be worse.
+    pub unknown: Vec<String>,
     /// This machine runs no core of its own and has joined one.
     pub joined: Option<Accepted>,
 }
@@ -54,11 +62,11 @@ impl Settings {
     pub fn load() -> Result<Settings, String> {
         if let Some(j) = joining::joined(&Settings::data())? {
             let s = Settings::own(&j.installation, j.node.clone(), &j.name)?;
-            return Ok(Settings { joined: Some(j), ..s });
+            return Ok(Settings { mode: Says::of_word(&j.mode), joined: Some(j), ..s });
         }
         let file = path("KERMANICH_ETC", "/etc/kermanich").join("installation.yaml");
         let at = |what: &str| format!("{}: `{what}` is missing or wrong", file.display());
-        let v = read(&file)?.ok_or_else(|| {
+        let v = read(&file)?.map(|d| d.value).ok_or_else(|| {
             format!(
                 "{} does not exist, and this machine has not joined: kermanich-node join <token>",
                 file.display()
@@ -66,7 +74,8 @@ impl Settings {
         })?;
         let installation = text(&v, "installation").ok_or_else(|| at("installation"))?;
         let node = text(&v, "node.id").and_then(|s| Id::parse(&s)).ok_or_else(|| at("node.id"))?;
-        Settings::own(&installation, node, &text(&v, "node.name").ok_or_else(|| at("node.name"))?)
+        let s = Settings::own(&installation, node, &text(&v, "node.name").ok_or_else(|| at("node.name"))?)?;
+        Ok(Settings { mode: Says::of_file(&v), ..s })
     }
     /// Before joining, only to say what this machine is.
     pub fn unjoined(name: &str) -> Settings {
@@ -76,7 +85,9 @@ impl Settings {
         })
     }
     fn own(installation: &str, node: Id, name: &str) -> Result<Settings, String> {
-        let own = read(&path("KERMANICH_ETC", "/etc/kermanich").join("node.yaml"))?.unwrap_or(Value::Null);
+        let own = read(&path("KERMANICH_ETC", "/etc/kermanich").join("node.yaml"))?;
+        let unknown = own.as_ref().map(|d| known::unknown("node.yaml", d, known::NODE)).unwrap_or_default();
+        let own = own.map_or(Value::Null, |d| d.value);
         let plain_http = match own.get("plainHttpRegistries") {
             None | Some(Value::Null) => vec![],
             Some(l) => l.parse().map_err(|e| format!("node.yaml: plainHttpRegistries: {e}"))?,
@@ -120,7 +131,13 @@ impl Settings {
             None | Some(Value::Null) => false,
             Some(v) => !v.as_bool().ok_or("node.yaml: `programs` is true or false")?,
         };
+        let ups = match own.get("ups") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(crate::ups::Ups::parse(v.as_text().unwrap_or_default())?),
+        };
         Ok(Settings {
+            mode: Says::Production,
+            ups,
             keep,
             volumes_promise,
             scratch,
@@ -137,14 +154,15 @@ impl Settings {
             envoy: text(&own, "envoyImage").unwrap_or_else(|| ENVOY.into()),
             edge_connections,
             address,
+            unknown,
             joined: None,
         })
     }
 }
 /// Whether a TPM shall seal the node's own keys (`vault.rs`). `node.yaml`: `tpm: auto`, the default, or `off`.
 pub fn tpm() -> Result<bool, String> {
-    let own = read(&path("KERMANICH_ETC", "/etc/kermanich").join("node.yaml"))?.unwrap_or(Value::Null);
-    match own.get("tpm") {
+    let own = read(&path("KERMANICH_ETC", "/etc/kermanich").join("node.yaml"))?;
+    match own.map_or(Value::Null, |d| d.value).get("tpm") {
         None | Some(Value::Null) => Ok(true),
         Some(v) if v.as_text() == Some("auto") => Ok(true),
         // YAML reads a bare `off` as false in some versions.
@@ -159,7 +177,7 @@ fn text(v: &Value, p: &str) -> Option<String> {
     v.get(p).and_then(Value::as_text).map(str::to_owned)
 }
 /// `None` when the file does not exist. A file that cannot be read is an error.
-fn read(p: &std::path::Path) -> Result<Option<Value>, String> {
+fn read(p: &std::path::Path) -> Result<Option<Doc>, String> {
     let b = match fs::read(p) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -167,5 +185,5 @@ fn read(p: &std::path::Path) -> Result<Option<Value>, String> {
     };
     let name = p.display().to_string();
     let docs = kermanich_file::parse(&name, &b).map_err(|e| format!("{name}: {e}"))?;
-    Ok(docs.into_iter().next().map(|d| d.value))
+    Ok(docs.into_iter().next())
 }

@@ -1,8 +1,10 @@
 //! `kermanich-node`: the agent on every machine.
+mod bgp;
 mod bundle;
 mod changes;
 mod checks;
 mod closed;
+mod cloud;
 mod copy;
 mod dns;
 mod ebs;
@@ -12,6 +14,7 @@ mod hardware;
 mod identity;
 mod images;
 mod joining;
+mod leaving;
 mod link;
 mod luks;
 mod mesh;
@@ -21,6 +24,7 @@ mod net;
 mod node;
 mod numbers;
 mod public;
+mod pulse;
 mod rbd;
 mod reserve;
 mod sandbox;
@@ -29,12 +33,15 @@ mod secrets;
 mod sessions;
 mod settings;
 mod shared;
+mod soft;
 mod space;
 mod sys;
 mod traffic;
+mod trim;
 mod tunnel;
 mod unpack;
 mod updates;
+mod ups;
 mod usage;
 mod vault;
 mod volumes;
@@ -51,11 +58,19 @@ fn main() {
         ["mount-shared", ref more @ ..] => shared::mount_process(more),
         ["flush-shared", at] => shared::flush_process(Path::new(at)),
         ["leave-shared", at] => shared::leave_process(Path::new(at)),
+        ["guard", ref more @ ..] => bgp::guard(more),
         ["halt"] => settings::Settings::load().and_then(|s| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
             rt.map_err(|e| e.to_string())?.block_on(halt::halt(&s));
             Ok(())
         }),
+        // For setup: the public half of who this node is. Makes the key if there is none.
+        ["key"] => {
+            let data = settings::Settings::data();
+            std::fs::create_dir_all(&data)
+                .map_err(|e| format!("{}: {e}", data.display()))
+                .and_then(|()| joining::identity_key(&data).map(|k| println!("{}", k.public().hex())))
+        }
         ["join", token] => {
             tls();
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
@@ -67,11 +82,31 @@ fn main() {
             rt.map_err(|e| e.to_string())
                 .and_then(|rt| rt.block_on(joining::new_keys(token.first().copied())))
         }
+        ["name"] => settings::Settings::load().map(|s| println!("{} {}", s.installation, s.name)),
+        ["known", ref core @ ..] if core.len() < 2 => {
+            tls();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            settings::Settings::load()
+                .and_then(|s| {
+                    let rt = rt.map_err(|e| e.to_string())?;
+                    rt.block_on(leaving::known(&s.data, &s.node, core.first().map(Path::new)))
+                })
+                .map(|k| println!("{}", k.map_or("unknown".into(), |n| format!("known {n}"))))
+        }
+        ["volumes"] => settings::Settings::load()
+            .and_then(|s| leaving::volumes(&s))
+            .map(|all| all.iter().for_each(|v| println!("{v}"))),
+        ["leave", ref more @ ..] if matches!(more, [] | ["with-volumes"]) => settings::Settings::load()
+            .and_then(|s| {
+                net::set_installation(&s.installation);
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                rt.map_err(|e| e.to_string())?.block_on(leaving::leave(&s, !more.is_empty()))
+            }),
         ["--version"] => {
-            println!("kermanich-node {}", env!("CARGO_PKG_VERSION"));
+            println!("kermanich-node {}", kermanich_proto::version::shown());
             Ok(())
         }
-        _ => Err("usage: kermanich-node [join <token> | new-keys [<token>] | halt]".into()),
+        _ => Err("usage: kermanich-node [join <token> | new-keys [<token>] | key | halt]".into()),
     };
     if let Err(e) = r {
         eprintln!("{e}");
@@ -85,7 +120,12 @@ pub fn tls() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 fn agent() -> Result<(), String> {
+    tls();
+    cloud::join_if_wanted(&settings::Settings::data())?;
     let s = settings::Settings::load()?;
+    for name in &s.unknown {
+        log!("ALERT settings: {name}. It does nothing");
+    }
     net::set_installation(&s.installation);
     if let Some(j) = &s.joined {
         net::set_node_address(j.address);
@@ -97,7 +137,6 @@ fn agent() -> Result<(), String> {
     if let Err(e) = joining::finish_new_keys(&s.data) {
         log!("ALERT {e}");
     }
-    tls();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(1 << 20)
@@ -122,10 +161,20 @@ fn agent() -> Result<(), String> {
         tokio::spawn(node::look_after(n.clone()));
         tokio::spawn(joining::wait_for_keys(n.s.data.clone(), n.locked.clone()));
         tokio::spawn(node::look_at_disks(n.clone()));
+        if rbd::can_use()
+            && let Err(e) = ebs::hide_from_udev()
+        {
+            log!("LVM of this machine will try to open the pools of Ceph images, and fail: {e}");
+        }
+        tokio::spawn(node::look_at_clouds(n.clone()));
+        tokio::spawn(trim::keep_trimming(n.clone()));
+        tokio::spawn(soft::keep_looking());
         tokio::spawn(hardware::keep_looking(n.clone()));
         tokio::spawn(updates::keep_looking(n.clone()));
+        tokio::spawn(ups::keep_asking(n.clone()));
         tokio::spawn(neighbours::serve(n.clone()));
         tokio::spawn(neighbours::ask_all(n.clone()));
+        tokio::spawn(pulse::beat(n.clone()));
         tokio::spawn(moving::look_after(n.clone()));
         if n.s.joined.is_some() {
             let m = n.clone();

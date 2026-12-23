@@ -59,16 +59,7 @@ impl Space {
             }
             self.create(size)?;
         }
-        let image = self.image.to_string_lossy().into_owned();
-        let used = sys::run("losetup", &["--associated", &image, "--noheadings", "--output", "NAME"])?;
-        let device = match used.split_whitespace().next() {
-            Some(d) => d.to_owned(),
-            // Without the second cache, where the disk below can do it.
-            None => sys::run("losetup", &["--find", "--show", "--direct-io=on", &image])
-                .or_else(|_| sys::run("losetup", &["--find", "--show", &image]))?
-                .trim()
-                .to_owned(),
-        };
+        let device = sys::loop_device(&self.image)?;
         // After a power cut. Scratch space may lose files, so every repair is right.
         if let Err(e) = sys::run("e2fsck", &["-p", &device]) {
             log!("scratch space: {e}");

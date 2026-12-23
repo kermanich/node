@@ -121,7 +121,7 @@ impl Many {
             return;
         };
         self.waiting.lock().unwrap().asked.push((key, *q));
-        let pending = JoinAnswer::Pending { fingerprint: key.fingerprint() };
+        let pending = JoinAnswer::Pending { fingerprint: key.fingerprint(), why: String::new(), now: 0 };
         let _ = l.out.send(ToNode::Joining(pending)).await;
         loop {
             let a = self.waiting.lock().unwrap().accepted.get(&key).cloned();
@@ -322,6 +322,7 @@ impl Many {
                 cores: here,
                 address,
                 packet_size: q.facts.packet_size,
+                mode: String::new(),
             };
             self.waiting.lock().unwrap().accepted.insert(key, a);
             let r = m.sh(&join(token(self.cores(me)))).await;
@@ -888,6 +889,7 @@ async fn borders(cl: &Cluster, copies: &[Placed]) {
         format!("tcp:{}:14620", cl.m[0].address),
         format!("tcp:{}:14620", cl.m[1].address),
         "tcp:169.254.169.254:80".into(),
+        "tcp:[fd00:ec2::254]:80".into(),
         format!("tcp:[{}]:14620", six(cl.m[0].address).unwrap()),
         format!("tcp:[{}]:14620", six(cl.m[1].address).unwrap()),
     ];

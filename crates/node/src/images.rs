@@ -11,14 +11,14 @@ use oci_client::{
     Client, Reference,
     client::{ClientConfig, ClientProtocol},
     errors::OciDistributionError,
-    manifest::{ImageIndexEntry, OciDescriptor},
+    manifest::{ImageIndexEntry, OciDescriptor, OciImageIndex, OciImageManifest},
     secrets::RegistryAuth,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -70,6 +70,8 @@ pub struct Images {
     /// Without a login. It keeps its tokens, so a pull with a login never uses it.
     client: Client,
     plain_http: Vec<String>,
+    /// Images that came with the programs, as an OCI layout in one file. It may be missing.
+    own: PathBuf,
     /// One pull per image at a time.
     busy: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -94,6 +96,41 @@ fn platform(l: &[ImageIndexEntry]) -> Option<String> {
         e.platform.as_ref().is_some_and(|p| p.os.to_string() == "linux" && p.architecture.to_string() == arch)
     };
     l.iter().find(fits).map(|e| e.digest.clone())
+}
+
+/// Where `kermanich setup` puts the images of a release: beside the programs.
+pub fn beside_us() -> PathBuf {
+    let us = std::env::current_exe().unwrap_or_default();
+    us.parent().unwrap_or(Path::new("/")).join("images.tar")
+}
+/// The largest part of an image in that file. It is read into memory.
+const OWN: u64 = 64 << 20;
+/// A blob of an OCI layout that is one tar. `None`: it is not in there, or there is no such file.
+fn own_blob(file: &Path, digest: &str) -> io::Result<Option<Vec<u8>>> {
+    use sha2::Digest;
+    use std::io::Read;
+    let Some(want) = plain(digest) else { return Ok(None) };
+    let f = match fs::File::open(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        f => f?,
+    };
+    let name = format!("blobs/sha256/{want}");
+    for e in tar::Archive::new(f).entries_with_seek()? {
+        let e = e?;
+        if e.path()?.as_os_str() != name.as_str() || !e.header().entry_type().is_file() {
+            continue;
+        }
+        let mut b = vec![];
+        e.take(OWN + 1).read_to_end(&mut b)?;
+        if hex(&sha2::Sha256::digest(&b)) != want {
+            return Err(io::Error::other(format!(
+                "{digest} in it is damaged, or larger than {} MiB",
+                OWN >> 20
+            )));
+        }
+        return Ok(Some(b));
+    }
+    Ok(None)
 }
 
 /// Whether a request may go there: with TLS anywhere, without it only to hosts in the settings.
@@ -185,7 +222,7 @@ fn refused(e: &OciDistributionError) -> bool {
 }
 
 impl Images {
-    pub fn new(dir: PathBuf, plain_http: &[String]) -> io::Result<Images> {
+    pub fn new(dir: PathBuf, plain_http: &[String], own: PathBuf) -> io::Result<Images> {
         for d in ["ready", "layers"] {
             fs::create_dir_all(dir.join(d))?;
         }
@@ -196,7 +233,7 @@ impl Images {
             let _ = fs::remove_dir_all(e.path()).or_else(|_| fs::remove_file(e.path()));
         }
         let client = client(plain_http, HashMap::new()).map_err(io::Error::other)?;
-        Ok(Images { dir, client, plain_http: plain_http.to_vec(), busy: Mutex::default() })
+        Ok(Images { dir, client, plain_http: plain_http.to_vec(), own, busy: Mutex::default() })
     }
     /// The image, if it is here and nobody has to ask the registry: it is public, or it came with this login.
     pub fn here(&self, image: &str, login: Option<&Id>) -> Option<Image> {
@@ -239,7 +276,13 @@ impl Images {
             write(&i)?;
             return Ok(i);
         }
-        let mut i = self.pull(&client, &auth, image).await.map_err(|e| failure(image, login, e))?;
+        let mut i = self.pull(&client, &auth, image).await.map_err(|e| {
+            let (code, text) = failure(image, login, e);
+            // Ours come with the programs, so somebody will ask why they are not here.
+            let ours = image.starts_with("ghcr.io/kermanich/");
+            let also = format!("{text}. It is not in {} either", self.own.display());
+            (code, if ours { also } else { text })
+        })?;
         i.private = login.iter().map(|l| l.secret.clone()).collect();
         write(&i)?;
         log!("image {image} is ready");
@@ -260,9 +303,29 @@ impl Images {
         let c = client(&self.plain_http, more).map_err(|e| bad(&e.to_string()))?;
         Ok((c, RegistryAuth::Basic(l.username.clone(), password.to_owned())))
     }
+    /// From the file that came with the programs. A damaged one is no reason to give up: the registry has the same.
+    async fn own(&self, digest: &str) -> Option<Vec<u8>> {
+        let (file, d) = (self.own.clone(), digest.to_owned());
+        let b = sys::blocking(move || own_blob(&file, &d)).await;
+        b.unwrap_or_else(|e| {
+            log!("{}: {e}", self.own.display());
+            None
+        })
+    }
+    async fn own_manifest(&self, image: &str) -> Option<OciImageManifest> {
+        let b = self.own(&format!("sha256:{}", digest(image)?)).await?;
+        if let Ok(all) = serde_json::from_slice::<OciImageIndex>(&b) {
+            let b = self.own(&platform(&all.manifests)?).await?;
+            return serde_json::from_slice(&b).ok();
+        }
+        serde_json::from_slice(&b).ok()
+    }
     async fn pull(&self, client: &Client, auth: &RegistryAuth, image: &str) -> Result<Image, Failed> {
         let name: Reference = image.parse().map_err(|e| format!("{e}"))?;
-        let (m, _) = client.pull_image_manifest(&name, auth).await?;
+        let m = match self.own_manifest(image).await {
+            Some(m) => m,
+            None => client.pull_image_manifest(&name, auth).await?.0,
+        };
         if m.config.size > 8 << 20 || m.layers.len() > 500 {
             return Err("the image has too many layers or too large a configuration".to_owned().into());
         }
@@ -277,9 +340,14 @@ impl Images {
             }
             None => return Err("the manifest has a layer of impossible size".to_owned().into()),
         }
-        let mut raw = Limited::new(Vec::new(), &m.config);
-        client.pull_blob(&name, &m.config, &mut raw).await?;
-        let raw = raw.to;
+        let raw = match self.own(&m.config.digest).await {
+            Some(b) => b,
+            None => {
+                let mut raw = Limited::new(Vec::new(), &m.config);
+                client.pull_blob(&name, &m.config, &mut raw).await?;
+                raw.to
+            }
+        };
         let c: ConfigFile = serde_json::from_slice(&raw).map_err(|e| format!("image configuration: {e}"))?;
         let layers: Option<Vec<String>> =
             c.rootfs.diff_ids.iter().map(|d| plain(d).map(str::to_owned)).collect();
@@ -308,11 +376,15 @@ impl Images {
         let part = Part(self.dir.join("part").join(hex(&r)));
         let (file, tree) = (part.0.join("blob"), part.0.join("tree"));
         fs::create_dir_all(&tree).map_err(|e| e.to_string())?;
-        let out = tokio::fs::File::create(&file).await.map_err(|e| e.to_string())?;
-        let out = Limited::new(out, blob);
-        tokio::select! {
-            r = client.pull_blob(name, blob, out) => r.map_err(|e| e.to_string())?,
-            why = self.full() => return Err(why),
+        if let Some(b) = self.own(&blob.digest).await {
+            tokio::fs::write(&file, b).await.map_err(|e| e.to_string())?;
+        } else {
+            let out = tokio::fs::File::create(&file).await.map_err(|e| e.to_string())?;
+            let out = Limited::new(out, blob);
+            tokio::select! {
+                r = client.pull_blob(name, blob, out) => r.map_err(|e| e.to_string())?,
+                why = self.full() => return Err(why),
+            }
         }
         let input = fs::File::open(&file).map_err(|e| e.to_string())?;
         let unpack = tokio::process::Command::new("/proc/self/exe")
@@ -496,7 +568,7 @@ mod tests {
         crate::tls();
         let dir = std::env::temp_dir().join(format!("kerm-images-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let im = Images::new(dir.clone(), &[]).unwrap();
+        let im = Images::new(dir.clone(), &[], dir.join("none")).unwrap();
         for l in ["base", "a", "b"] {
             fs::create_dir(im.layer(l)).unwrap();
         }
@@ -565,7 +637,7 @@ mod tests {
             }
         });
         let dir = std::env::temp_dir().join(format!("kerm-endless-{}", std::process::id()));
-        let images = Images::new(dir.clone(), std::slice::from_ref(&at)).unwrap();
+        let images = Images::new(dir.clone(), std::slice::from_ref(&at), dir.join("none")).unwrap();
         let bad = format!("{at}/endless/a@sha256:{}", "d".repeat(64));
         for (image, most) in [(good, 8 << 20), (bad, 24 << 20)] {
             sent.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -650,7 +722,7 @@ mod tests {
         for (i, way) in ["token", "basic"].iter().enumerate() {
             let dir = std::env::temp_dir().join(format!("kerm-private-{i}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
-            let im = Images::new(dir.clone(), std::slice::from_ref(&at)).unwrap();
+            let im = Images::new(dir.clone(), std::slice::from_ref(&at), dir.join("none")).unwrap();
             let image = format!("{at}/{way}/a@{d}");
             let (code, why) = im.get(&image, None).await.unwrap_err();
             assert!(code == "ImageRefused" && why.contains("pod.logins"), "{code} {why}");
@@ -676,6 +748,70 @@ mod tests {
             assert!(im.here(&image, None).is_some());
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+    /// A layout with an index, a manifest for this processor and its configuration, and what is `missing` in it.
+    fn release(file: &Path, missing: &str) -> String {
+        use sha2::Digest;
+        let name = |b: &str| format!("sha256:{}", hex(&sha2::Sha256::digest(b)));
+        let config =
+            r#"{"config":{"User":"10001:10001"},"rootfs":{"type":"layers","diff_ids":[]}}"#.to_owned();
+        let manifest = serde_json::json!({
+            "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "layers": [],
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": name(&config), "size": config.len()},
+        })
+        .to_string();
+        let one = |cpu: &str, d: &str| {
+            serde_json::json!({
+                "mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": d, "size": manifest.len(),
+                "platform": {"architecture": cpu, "os": "linux"},
+            })
+        };
+        let (mine, other) =
+            if cfg!(target_arch = "aarch64") { ("arm64", "amd64") } else { ("amd64", "arm64") };
+        let index = serde_json::json!({
+            "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [one(other, &name("elsewhere")), one(mine, &name(&manifest))],
+        })
+        .to_string();
+        let mut t = tar::Builder::new(fs::File::create(file).unwrap());
+        for (what, b) in [("config", &config), ("manifest", &manifest), ("index", &index)] {
+            if what == missing {
+                continue;
+            }
+            // The right name, and something else in it.
+            let b = if missing == "good" && what == "config" { "{}" } else { b };
+            let d = name(match what {
+                "config" => &config,
+                "manifest" => &manifest,
+                _ => &index,
+            });
+            let mut h = tar::Header::new_gnu();
+            h.set_size(b.len() as u64);
+            h.set_mode(0o644);
+            t.append_data(&mut h, format!("blobs/{}", d.replace(':', "/")), b.as_bytes()).unwrap();
+        }
+        t.finish().unwrap();
+        name(&index)
+    }
+    #[tokio::test]
+    async fn an_image_of_the_release_needs_no_registry() {
+        crate::tls();
+        let dir = std::env::temp_dir().join(format!("kerm-own-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Nobody answers there.
+        let at = "127.0.0.1:9".to_owned();
+        for missing in ["", "config", "manifest", "index", "good"] {
+            let (file, d) = (dir.join("images.tar"), dir.join(format!("i-{missing}")));
+            let name = release(&file, missing);
+            let im = Images::new(d, std::slice::from_ref(&at), file).unwrap();
+            let r = im.get(&format!("{at}/kermanich/hello@{name}"), None).await;
+            match missing {
+                "" => assert_eq!(r.unwrap().config.user, "10001:10001"),
+                _ => assert_eq!(r.unwrap_err().0, "ImageUnavailable", "{missing}"),
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn the_closest_login_is_taken() {

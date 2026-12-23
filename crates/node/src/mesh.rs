@@ -72,8 +72,10 @@ pub fn endpoints(cluster: &str, to: &[(Ipv4Addr, u16)]) -> Value {
         "endpoints": [{"lb_endpoints": to.iter().map(one).collect::<Vec<_>>()}],
     }])
 }
-/// A machine without power does not refuse, it is silent. Then another copy gets the request.
-const CONNECT: &str = "1s";
+/// A machine without power does not refuse, it is silent. Then another copy gets the request. The kernel over there
+/// answers and not the program, so this is about the way and not about how busy a copy is. It has to be well below
+/// the patience of a caller, or the second attempt helps nobody: with 1 s callers that wait for 1 s got nothing.
+const CONNECT: &str = "0.300s";
 /// `TCP_USER_TIMEOUT`: how long the machine on the other side may leave our packets unanswered, in
 /// milliseconds. Its kernel answers also for a program that takes long or hangs. The same time after
 /// which the agents count a silent machine as gone.

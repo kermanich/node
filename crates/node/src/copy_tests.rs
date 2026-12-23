@@ -467,6 +467,24 @@ async fn dangerous_wishes_are_refused() {
 }
 
 /// In a busy cell every worker is woken more often than a large image takes to come.
+/// Found with 200 faults on machines: OpenBao was not ready for a second after a start, seven tries were woken
+/// by news in that second, and the eighth came a minute later.
+#[tokio::test(start_paused = true)]
+async fn news_do_not_make_the_next_try_late() {
+    let f = machine();
+    f.0.lock().unwrap().broken.insert("image");
+    let to = f.start(one(), Kept::default());
+    f.until("waits", |s| s.reason == "ImageUnavailable").await;
+    for _ in 0..10 {
+        sleep(Duration::from_millis(50)).await;
+        to.send(Msg::Wake).await.unwrap();
+    }
+    sleep(Duration::from_millis(50)).await;
+    f.0.lock().unwrap().broken.clear();
+    let begin = Instant::now();
+    f.until("ready", |s| s.ready).await;
+    assert!(begin.elapsed() < Duration::from_secs(4), "{:?}", begin.elapsed());
+}
 #[tokio::test(start_paused = true)]
 async fn news_do_not_begin_a_pull_again() {
     let f = machine();

@@ -1,6 +1,6 @@
 # Spec 9: the machine looked after
 
-Built: sections 1 and 2. Section 3 is design until this line says otherwise.
+Built: all three sections. Tested in VMs only: with a stand-in for `smartctl`, and with NUT's own `dummy-ups`.
 
 Three things that a cloud does for its machines and bare metal does not: it watches the hardware, installs
 updates, and survives a power cut. One idea holds all three together: **the agent says facts, the core
@@ -95,19 +95,24 @@ The agent asks `upsd` every 5 seconds for `ups.status`, `battery.charge` and `ba
 |---|---|---|
 | `OL` | mains | nothing. Ends what follows from `OB` |
 | `OB` | battery | an alert. The machine takes no new programs; no updates, no drains |
-| `OB LB` or `FSD`, two answers in a row | low | ordered shutdown of the machines on this UPS |
+| `OB` with `LB`, or `FSD`, two answers in a row | low | ordered shutdown of the machines on this UPS |
 | `CAL` | it tests itself | nothing |
 | no answer, stale, `WAIT` | unknown | an alert. **Never a shutdown.** What followed from `OB` stays |
 
 **The ordered shutdown** goes in four steps over all machines that say `low`:
-programs → databases and other numbered programs → machines without a member off → members off.
-A step ends when every machine has done it, or after its time (60, 60 and 90 seconds). Nothing is written down as
+programs → databases, numbered programs and all that writes to a disk → machines without a member off → members off.
+A step ends when every machine has done it, or after its time (65, 65 and 90 seconds). Nothing is written down as
 stopped, so everything starts again with the machines. There is no way back after the first step, as in `upsmon`: a
 machine that turned round half way is worse than one that restarts.
-- If the core does not lead within 30 seconds, each agent does the same alone: programs, databases, off.
+- If the core gives no order for 30 seconds, each agent does the same alone: programs, databases, off.
   A machine with a member waits 90 seconds longer than the others.
+- How far a machine has come stands in memory only (`/run`). After a start it begins at the beginning, whatever the
+  core still has written down.
+- If mains is back when a machine would switch off, it starts again instead. Otherwise nobody would switch it on.
 - What switches the power off at the UPS, so that the machines start when mains is back, is NUT's own `upsmon` on
-  the machine with the cable. The boards must be set to start with power.
+  the machine with the cable. The boards must be set to start with power. There `upsmon` must not switch the machine off
+  by itself, or it goes first and takes `upsd` with it: `SHUTDOWNCMD "/usr/bin/true"`, and `POWERDOWNFLAG` as
+  usual, so that the end of the machine tells the UPS to cut the power. Not tried with a real UPS.
 - NUT's protocol has no proof of who answers. Whoever can answer for `upsd` can turn the machines off, so
   `ups:` accepts only private addresses, and belongs on a management network.
 
