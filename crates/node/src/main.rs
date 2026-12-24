@@ -42,6 +42,7 @@ mod traffic;
 mod trial;
 mod trim;
 mod tunnel;
+mod unknown;
 mod unpack;
 mod updates;
 mod ups;
@@ -80,11 +81,15 @@ fn main() {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
             rt.map_err(|e| e.to_string()).and_then(|rt| rt.block_on(joining::join(token)))
         }
-        ["new-keys", ref token @ ..] if token.len() < 2 => {
+        ["new-core", ref more @ ..] if let Some((Some(token), gone)) = joining::words(more) => {
             tls();
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
-            rt.map_err(|e| e.to_string())
-                .and_then(|rt| rt.block_on(joining::new_keys(token.first().copied())))
+            rt.map_err(|e| e.to_string()).and_then(|rt| rt.block_on(joining::new_core(token, gone)))
+        }
+        ["new-keys", ref more @ ..] if let Some((token, gone)) = joining::words(more) => {
+            tls();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            rt.map_err(|e| e.to_string()).and_then(|rt| rt.block_on(joining::new_keys(token, gone)))
         }
         ["name"] => settings::Settings::load().map(|s| println!("{} {}", s.installation, s.name)),
         ["known", ref core @ ..] if core.len() < 2 => {
@@ -96,6 +101,12 @@ fn main() {
                     rt.block_on(leaving::known(&s.data, &s.node, core.first().map(Path::new)))
                 })
                 .map(|k| println!("{}", k.map_or("unknown".into(), |n| format!("known {n}"))))
+        }
+        ["copies"] => {
+            unknown::list(&settings::Settings::data()).map(|all| all.iter().for_each(|c| println!("{c}")))
+        }
+        ["stop-copy", id] => {
+            settings::Settings::load().and_then(|s| unknown::stop(&s, id)).map(|t| println!("{t}"))
         }
         ["volumes"] => settings::Settings::load()
             .and_then(|s| leaving::volumes(&s))
@@ -118,7 +129,8 @@ fn main() {
             println!("kermanich-node {}", kermanich_proto::version::shown());
             Ok(())
         }
-        _ => Err("usage: kermanich-node [join <token> | new-keys [<token>] | key | halt]".into()),
+        _ => Err("usage: kermanich-node [join <token> | new-keys [<token>] | new-core <token> [--old-core-is-gone] | copies | stop-copy <id> | key | halt]"
+            .into()),
     };
     if let Err(e) = r {
         eprintln!("{e}");

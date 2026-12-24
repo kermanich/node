@@ -313,6 +313,38 @@ kermanich node accept n2 <fingerprint>
 - If the machine stops in the middle, the command or the next start of the agent finishes the work.
 - `replace-key` is refused until `kermanich upgrade finish`. Do not use `new-keys` on a machine of the core before that either.
 
+**When the core was restored from a backup** on another machine, it has a new key of its own, because that key is in no backup. A machine that ran on refuses it (`invalid peer certificate`), and its programs and disks go on. Its administrator tells it whom to believe:
+
+```
+kermanich node replace-key n2        # where the restored core is: prints a token for 15 minutes
+kermanich-node new-core <token>      # on the machine, as root: looks for the old core, and changes nothing
+kermanich-node new-core <token> --old-core-is-gone   # after you have looked at the old core
+```
+
+- The token carries the key of the restored core. The core has to prove that key before the machine sends it anything.
+- The machine keeps its own keys, so it opens its envelopes as before, and the core knows it by its key. Nobody has to accept it.
+- **The machine cannot tell a core that is lost from a network that is down.** Two cores that give orders to one disk destroy it. So without the last word nothing is changed: the command names the addresses at which it has looked. If a core that the machine knows still answers with its key, that word does not help either.
+- Nothing is changed if the answer is for another node or installation, if one of the two is an installation for tests and the other is not, or if the machine knows that core already.
+- The list of cores is written last and in one step. After a power cut the machine listens to the old ones or to the new one, and the same command goes on.
+- A machine that joined an installation for tests before that was written down on the machine is refused, because the two seem to differ. It has to join anew.
+- No core can order this from afar.
+- A token that is older than 15 minutes still works for a machine that the core knows by its key: the machine proves itself by that key, and the core by the key in the token.
+- Are the keys of the machine lost as well? Then `kermanich-node new-keys <token> --old-core-is-gone` brings the restored core with the new keys, after a person has accepted them. This was tried only in tests of the files, not on a machine. In every other case `new-keys` refuses a core that the machine does not know.
+
+**Programs that were started after the backup** are unknown to the restored core. They run on and keep their disks, and nobody but a person ends them. `kermanich status` names them, and `kermanich why` names the one that keeps a disk:
+
+```
+kermanich-node copies                # on the machine: all copies, with their programs and disks
+kermanich-node stop-copy <id>        # ends this one in the usual order. Its disks stay
+```
+
+The agent starts anew for that, which stops no other program. If the core does know the copy, it makes another one.
+
+| Prior art read | What it does | What we do differently |
+|---|---|---|
+| Kubernetes `v1.34.0` (`f28b4c9e`), `cmd/kubeadm/app/discovery/token/token.go` (`validateClusterCA`) | A new node checks the CA of the cluster against a hash that it was given with the token | The same check, also for a machine that has joined already, and only while its old cores are gone |
+| same, `pkg/kubelet/kubelet_pods.go` (`HandlePodCleanups`) | Kills pods that it runs and that are not wanted any more. After a restore of etcd that includes what is newer than the backup | We leave them alone, because they may have the newest data |
+
 **Before a planned change of the mainboard:** write `tpm: off` into `/etc/kermanich/node.yaml` and restart the agent. The keys are plain files again. Remove the line after the change and restart, and the new TPM seals them. `tpm: off` is also for machines whose TPM makes trouble.
 
 **Tested:** [`tpm-run.sh`](https://github.com/kermanich/core/blob/main/e2e/disks/tpm-run.sh) with a real core on two machines, each with an encrypted disk: both lose their TPM, the programs run on, a closed disk does not open, new keys open it, and the content is the same. Then a planned change.

@@ -249,7 +249,14 @@ pub fn facts(data: &Path, name: &str, to: Option<SocketAddr>) -> Result<(SecretK
 }
 /// With the keys in this folder.
 async fn ask_to_join(data: &Path, t: JoinToken, routes: Vec<String>) -> Result<Accepted, String> {
-    let (key, facts) = facts(data, &t.name, t.cores.first().map(|c| c.address))?;
+    let me = facts(data, &t.name, t.cores.first().map(|c| c.address))?;
+    ask_as(me, t, routes).await
+}
+async fn ask_as(
+    (key, facts): (SecretKey, Hello),
+    t: JoinToken,
+    routes: Vec<String>,
+) -> Result<Accepted, String> {
     let q = JoinRequest { secret: t.secret, name: t.name, facts, routes, proof: None };
     let dialer = Dialer::new(&key).map_err(|e| e.to_string())?;
     let mut last = String::new();
@@ -270,18 +277,151 @@ async fn ask_to_join(data: &Path, t: JoinToken, routes: Vec<String>) -> Result<A
         sleep(Duration::from_secs(2)).await;
     }
 }
+/// What a person says after looking at the old core.
+const GONE: &str = "--old-core-is-gone";
+/// The token, and whether that word is there. `None`: something that nobody knows, so nothing begins.
+pub fn words<'a>(more: &[&'a str]) -> Option<(Option<&'a str>, bool)> {
+    match *more {
+        [] => Some((None, false)),
+        [t] if !t.starts_with('-') => Some((Some(t), false)),
+        [t, GONE] | [GONE, t] if !t.starts_with('-') => Some((Some(t), true)),
+        _ => None,
+    }
+}
+/// `kermanich-node new-core <token> [--old-core-is-gone]`: the core was restored from a backup, and this machine has run on. The restored core
+/// has another key than the one that this machine knows, so it listens to it only on the word of its administrator, who
+/// brings that key here in a token of `kermanich node replace-key`. The machine keeps its own keys, and with them all
+/// that they open. The core knows it by them.
+pub async fn new_core(token: &str, gone: bool) -> Result<(), String> {
+    let a = bring_core(&Settings::data(), token, gone, facts).await?;
+    println!(
+        "Node `{}` listens to the restored core of `{}` now. Its programs and disks go on.",
+        a.name, a.installation
+    );
+    sys::run("systemctl", &["try-restart", "kermanich-node"]).map(drop)
+}
+/// What a machine says about itself, with the keys in a folder. Tests have no network for it.
+type Facts = fn(&Path, &str, Option<SocketAddr>) -> Result<(SecretKey, Hello), String>;
+async fn bring_core(data: &Path, token: &str, gone: bool, facts: Facts) -> Result<Accepted, String> {
+    let is = joined(data)?.ok_or("this machine did not join a core, so it needs no other one")?;
+    let t = token_for(token, &is)?;
+    if let Some(why) = locked(data) {
+        return Err(format!("{why}. New keys bring the new core with them: kermanich-node new-keys <token>"));
+    }
+    if !is_another(data, &t, gone, "new-core").await? {
+        return Err("this machine knows that core already. Nothing was changed".into());
+    }
+    let a = listen_to_another(data, t, &is, facts).await?;
+    take_over(data, &a).map_err(|e| format!("cannot write down who the core is: {e}"))?;
+    Ok(a)
+}
+fn token_for(token: &str, is: &Accepted) -> Result<JoinToken, String> {
+    let t = JoinToken::read(token).ok_or("this is not a token, or part of it is missing")?;
+    if t.name != is.name {
+        return Err(format!("this token is for `{}`, and this node is `{}`", t.name, is.name));
+    }
+    Ok(t)
+}
+/// None of them has a key that this machine knows.
+fn strange(theirs: &[CoreAt], known: &[CoreAt]) -> bool {
+    !theirs.iter().any(|t| known.iter().any(|k| k.key == t.key))
+}
+fn known_cores(data: &Path) -> Result<Vec<CoreAt>, String> {
+    Cores::new(data).map(|c| c.all()).map_err(|e| e.to_string())
+}
+/// Whether the token is of a core that this machine does not know. Then its own ones have to be gone, and only a person
+/// can say that: a drill on another machine makes tokens for the same names, and to this machine a core that is lost and
+/// a network that is down look the same. Two cores would give orders to one disk.
+async fn is_another(data: &Path, t: &JoinToken, gone: bool, command: &str) -> Result<bool, String> {
+    let known = known_cores(data)?;
+    if !strange(&t.cores, &known) {
+        return Ok(false);
+    }
+    // Nobody has to know who asks.
+    let dialer = Dialer::new(&SecretKey::fresh()).map_err(|e| e.to_string())?;
+    let mut tried = vec![];
+    for c in &known {
+        if dialer.dial(&c.address.to_string(), &[c.key], Purpose::Node).await.is_ok() {
+            return Err(format!(
+                "the core that this machine belongs to answers at {}, so nothing was changed. This token is of \
+                 another one. If that one is to take its place, switch the old one off for good first",
+                c.address
+            ));
+        }
+        tried.push(c.address.to_string());
+    }
+    if gone {
+        return Ok(true);
+    }
+    Err(format!(
+        "nothing was changed yet. The core that this machine belongs to does not answer at {}. That looks the same \
+         when only the network is down, and two cores that give orders to one disk destroy it. Look at that machine. \
+         If the old core is gone for good: kermanich-node {command} <token> {GONE}",
+        tried.join(", ")
+    ))
+}
+/// Asks the core of the token, which proves the key that the token names before it hears anything. Writes nothing.
+/// `keys` is the folder with the keys of this node that it is to know.
+async fn listen_to_another(
+    keys: &Path,
+    t: JoinToken,
+    is: &Accepted,
+    facts: Facts,
+) -> Result<Accepted, String> {
+    let theirs = t.cores.clone();
+    let me = facts(keys, &t.name, t.cores.first().map(|c| c.address))?;
+    // The routes of this machine are those of a node, so there is nothing to look for.
+    let a = ask_as(me, t, vec![]).await?;
+    fits(&a, is, &theirs)?;
+    Ok(a)
+}
+/// The answer is for this node, and names the core that gave it.
+fn fits(a: &Accepted, is: &Accepted, theirs: &[CoreAt]) -> Result<(), String> {
+    same_node(a, is)?;
+    // One for tests may delete what this one has to ask for.
+    if a.mode != is.mode {
+        return Err(
+            "one of the two is an installation for tests, and the other is not. Nothing was changed".into()
+        );
+    }
+    match strange(theirs, &a.cores) {
+        true => Err("the core does not say how it can be reached, so nothing was changed".into()),
+        false => Ok(()),
+    }
+}
+fn same_node(a: &Accepted, is: &Accepted) -> Result<(), String> {
+    match (&a.node, &a.installation) == (&is.node, &is.installation) {
+        true => Ok(()),
+        false => Err(format!("this token is for `{}` of `{}`, not for this node", a.name, a.installation)),
+    }
+}
+/// `cores` decides whom this machine listens to, and is written last and in one step. After a power cut before that it
+/// listens to the old ones, and the same command goes on.
+fn take_over(data: &Path, a: &Accepted) -> io::Result<()> {
+    write_json(&data.join("joined"), a, 0o600)?;
+    write_json(&data.join("cores"), &a.cores, 0o600)
+}
 /// `kermanich-node new-keys [<token>]`: for a node whose keys are lost with their TPM, or known to somebody.
 /// It stays the same node, and the courier encrypts for the new key what the old one opened, so nothing
 /// that is on its disks is lost. A machine that joined needs a token of `kermanich node replace-key`. On one
 /// with a core of its own, whoever is root there may do it.
 ///
 /// The old keys stay in force until the new ones are accepted, and are kept beside them afterwards.
-pub async fn new_keys(token: Option<&str>) -> Result<(), String> {
+pub async fn new_keys(token: Option<&str>, gone: bool) -> Result<(), String> {
     let data = Settings::data();
     let (new, done) = (data.join("new-keys"), data.join("new-keys/accepted"));
     let err = |e: io::Error| format!("the new keys: {e}");
     if !done.exists() {
         let is = joined(&data)?;
+        let t = match (&is, token) {
+            (Some(j), Some(t)) => Some(token_for(t, j)?),
+            _ => None,
+        };
+        let other = match &t {
+            Some(t) => with_new_keys(&data, t, gone).await?,
+            None => false,
+        };
+        let mut answer = vec![];
         // The keys of a try that broke off are used again: the core may have accepted them meanwhile.
         fs::create_dir_all(&new).map_err(err)?;
         fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(err)?;
@@ -289,31 +429,30 @@ pub async fn new_keys(token: Option<&str>) -> Result<(), String> {
             vault::key(&new.join(f), vault::random)?;
         }
         tunnel::public_key(&new)?;
-        match (is, token) {
+        match (is, t) {
+            (Some(j), Some(t)) if other => {
+                let a = listen_to_another(&new, t, &j, facts).await?;
+                answer = serde_json::to_vec(&a).map_err(|e| e.to_string())?;
+            }
             (Some(j), Some(t)) => {
-                let t = JoinToken::read(t).ok_or("this is not a token, or part of it is missing")?;
-                if t.name != j.name {
-                    return Err(format!("this token is for `{}`, and this node is `{}`", t.name, j.name));
-                }
                 // The routes of this machine are those of a node, so there is nothing to look for.
                 let a = ask_to_join(&new, t, vec![]).await?;
-                if (&a.node, &a.installation) != (&j.node, &j.installation) {
+                if let Err(why) = same_node(&a, &j) {
                     // These keys belong to the other one now.
                     fs::remove_dir_all(&new).map_err(err)?;
-                    return Err(format!(
-                        "this token is for `{}` of `{}`, not for this node",
-                        a.name, a.installation
-                    ));
+                    return Err(why);
                 }
             }
             (Some(j), None) => {
                 let n = j.name;
                 return Err(format!("a token is needed: kermanich node replace-key {n}, where the core is"));
             }
-            (None, Some(_)) => return Err("this machine did not join, so it needs no token".into()),
-            (None, None) => drop(Settings::load()?),
+            (None, _) if token.is_some() => {
+                return Err("this machine did not join, so it needs no token".into());
+            }
+            (None, _) => drop(Settings::load()?),
         }
-        kermanich_hold::plan::write_file(&done, b"", 0o600).map_err(err)?;
+        kermanich_hold::plan::write_file(&done, &answer, 0o600).map_err(err)?;
     }
     let old = finish_new_keys(&data)?.unwrap_or_default();
     println!(
@@ -323,13 +462,30 @@ pub async fn new_keys(token: Option<&str>) -> Result<(), String> {
     );
     sys::run("systemctl", &["try-restart", "kermanich-node"]).map(drop)
 }
-/// Puts new keys that were accepted in their place. Gives where the old ones are.
+/// Whether another core comes with the new keys. Only if those of this node are lost, and its core as well.
+async fn with_new_keys(data: &Path, t: &JoinToken, gone: bool) -> Result<bool, String> {
+    if strange(&t.cores, &known_cores(data)?) && locked(data).is_none() {
+        return Err(
+            "this token is of a core that this machine does not know, so nothing was changed. Was the core \
+                    restored from a backup? Then: kermanich-node new-core <token>"
+                .into(),
+        );
+    }
+    is_another(data, t, gone, "new-keys").await
+}
+/// Puts new keys that were accepted in their place. Gives where the old ones are. If the core was lost too, the restored
+/// one that has accepted them comes with them.
 pub fn finish_new_keys(data: &Path) -> Result<Option<std::path::PathBuf>, String> {
     let (new, old) = (data.join("new-keys"), data.join("old-keys"));
     if !new.join("accepted").exists() {
         return Ok(None);
     }
     let work = || {
+        // Empty: the cores are those that this node knows.
+        let answer = fs::read(new.join("accepted"))?;
+        if !answer.is_empty() {
+            take_over(data, &serde_json::from_slice(&answer)?)?;
+        }
         // Those of an earlier time are not overwritten: `new-keys/old` says which folder is meant.
         let at = match read_json::<u64>(&new.join("old"))? {
             Some(at) => at,
@@ -408,6 +564,7 @@ pub fn give_up_in_time(s: &TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kermanich_model::Id;
     #[test]
     fn finds_routes_in_the_way() {
         let found = |r: &str| overlap(&[r.to_owned()]).is_some();
@@ -440,6 +597,209 @@ mod tests {
         assert!(c.listen_to(4, "a").is_err(), "also after a restart");
         assert!(c.listen_to(1, "b").is_ok(), "the store was restored");
         assert!(c.listen_to(6, "a").is_ok());
+        fs::remove_dir_all(d).unwrap();
+    }
+    /// A core that takes in whoever asks, with this answer. It counts the questions.
+    async fn core(answer: impl Fn(&CoreAt) -> Accepted) -> (CoreAt, Arc<std::sync::atomic::AtomicU32>) {
+        let key = SecretKey::fresh();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = CoreAt { address: l.local_addr().unwrap(), key: key.public() };
+        let (a, asked) = (answer(&at), Arc::new(std::sync::atomic::AtomicU32::new(0)));
+        let n = asked.clone();
+        tokio::spawn(async move {
+            let t = kermanich_proto::tls::Answerer::new(&key, &[Purpose::Node]).unwrap();
+            while let Ok((s, _)) = l.accept().await {
+                let Ok((s, ..)) = t.accept(s).await else { continue };
+                let mut link: Link<ToNode, FromNode> = Link::new(s);
+                if let Some(FromNode::Join(_)) = link.inn.recv().await {
+                    n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let yes = JoinAnswer::Accepted(Box::new(a.clone()));
+                    let _ = link.out.send(ToNode::Joining(yes)).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), link.inn.recv()).await;
+                }
+            }
+        });
+        (at, asked)
+    }
+    fn is_m2(cores: Vec<CoreAt>) -> Accepted {
+        Accepted {
+            node: Id::from_parts(1, 1),
+            name: "m2".into(),
+            installation: "e2e".into(),
+            cores,
+            address: Ipv4Addr::new(100, 64, 2, 1),
+            packet_size: 0,
+            mode: String::new(),
+        }
+    }
+    fn token(name: &str, c: &CoreAt) -> String {
+        JoinToken { cores: vec![c.clone()], name: name.into(), secret: "s".into() }.write().unwrap()
+    }
+    /// After somebody has said that the old core is gone.
+    async fn bring(data: &Path, token: &str) -> Result<Accepted, String> {
+        bring_with(data, token, true).await
+    }
+    async fn bring_with(data: &Path, token: &str, gone: bool) -> Result<Accepted, String> {
+        bring_core(data, token, gone, |d, name, _| {
+            let key = identity_key(d)?;
+            let h = hello(&Settings::unjoined(name), Some(&key), None);
+            Ok((key, h))
+        })
+        .await
+    }
+    /// A machine that knows one core, which is gone.
+    fn left_alone(name: &str) -> (std::path::PathBuf, CoreAt) {
+        crate::tls();
+        let d = std::env::temp_dir().join(format!("kerm-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let gone = CoreAt { address: "127.0.0.1:9".parse().unwrap(), key: SecretKey::fresh().public() };
+        assert_eq!(locked(&d), None);
+        accept(&d, is_m2(vec![gone.clone()])).unwrap();
+        Cores::new(&d).unwrap().listen_to(7, "a").unwrap();
+        (d, gone)
+    }
+    /// Everything that says who this node is and whom it listens to.
+    fn all_of(d: &Path) -> Vec<Vec<u8>> {
+        let own = [vault::IDENTITY, vault::ENVELOPES];
+        ["joined", "cores", "leader"].iter().chain(&own).map(|f| fs::read(d.join(f)).unwrap()).collect()
+    }
+    #[tokio::test]
+    async fn a_restored_core_is_heard_on_the_word_of_its_token() {
+        let (d, gone) = left_alone("new-core");
+        let before = all_of(&d);
+        let (now, _) = core(|me| is_m2(vec![me.clone()])).await;
+        assert_eq!(bring(&d, &token("m2", &now)).await.unwrap().cores, vec![now.clone()]);
+        let c = Cores::new(&d).unwrap();
+        assert_eq!((c.all(), joined(&d).unwrap().unwrap().cores), (vec![now.clone()], vec![now.clone()]));
+        assert_eq!(all_of(&d)[3..], before[3..], "its own keys stay, and what they open");
+        assert!(c.listen_to(1, "b").is_ok(), "the count of a restored store begins again");
+        // A second time, it is not strange any more.
+        let after = all_of(&d);
+        assert!(bring(&d, &token("m2", &now)).await.unwrap_err().contains("knows that core already"));
+        assert_eq!(all_of(&d), after);
+
+        // The power goes between the two files: it listens to the old one, and the same command goes on.
+        fs::write(d.join("cores"), serde_json::to_vec(&vec![gone.clone()]).unwrap()).unwrap();
+        assert_eq!(Cores::new(&d).unwrap().all(), vec![gone]);
+        bring(&d, &token("m2", &now)).await.unwrap();
+        assert_eq!(Cores::new(&d).unwrap().all(), vec![now]);
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[tokio::test]
+    async fn a_mistaken_token_takes_no_machine_from_its_core() {
+        let (d, gone) = left_alone("wrong-core");
+        let before = all_of(&d);
+        let same = |what: &str| assert_eq!(all_of(&d), before, "{what}");
+        let refuses = async |t: String, part: &str| {
+            let why = bring(&d, &t).await.unwrap_err();
+            assert!(why.contains(part), "{why}");
+            same(part);
+        };
+        let (good, asked) = core(|me| is_m2(vec![me.clone()])).await;
+        refuses("kj1.x".into(), "not a token").await;
+        refuses(token("m3", &good), "this token is for `m3`").await;
+        refuses(token("m2", &gone), "knows that core already").await;
+        // Another one at that address: it hears nothing, and is asked again for ever.
+        let other = CoreAt { key: SecretKey::fresh().public(), ..good.clone() };
+        let t = token("m2", &other);
+        assert!(tokio::time::timeout(Duration::from_secs(3), bring(&d, &t)).await.is_err());
+        same("another key than that of the token");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        type Change = fn(&mut Accepted);
+        let wrong: [(Change, &str); 4] = [
+            (|a| a.node = Id::from_parts(1, 2), "not for this node"),
+            (|a| a.installation = "drill".into(), "of `drill`, not for this node"),
+            (|a| a.mode = "test".into(), "for tests"),
+            (|a| a.cores = vec![], "does not say how it can be reached"),
+        ];
+        for (change, part) in wrong {
+            let (c, _) = core(|me| {
+                let mut a = is_m2(vec![me.clone()]);
+                change(&mut a);
+                a
+            })
+            .await;
+            refuses(token("m2", &c), part).await;
+        }
+        // Nobody has said that its own one is gone. It names whom it has tried, and how to go on.
+        let why = bring_with(&d, &token("m2", &good), false).await.unwrap_err();
+        assert!(why.contains(&format!("does not answer at {}", gone.address)), "{why}");
+        assert!(why.ends_with("kermanich-node new-core <token> --old-core-is-gone"), "{why}");
+        same("nobody has said that the core is gone");
+        // Its own core is there, whatever somebody says. The other one is not even asked.
+        let (own, _) = core(|me| is_m2(vec![me.clone()])).await;
+        write_json(&d.join("cores"), &vec![gone, own], 0o600).unwrap();
+        let before = all_of(&d);
+        let why = bring(&d, &token("m2", &good)).await.unwrap_err();
+        assert!(why.contains("the core that this machine belongs to answers"), "{why}");
+        assert_eq!(all_of(&d), before);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn a_word_that_nobody_knows_begins_nothing() {
+        assert_eq!(words(&[]), Some((None, false)));
+        assert_eq!(words(&["kj1.a"]), Some((Some("kj1.a"), false)));
+        assert_eq!(words(&["kj1.a", GONE]), Some((Some("kj1.a"), true)));
+        assert_eq!(words(&[GONE, "kj1.a"]), Some((Some("kj1.a"), true)));
+        for no in
+            [&["--old-core"][..], &[GONE], &["kj1.a", "--gone"], &["kj1.a", "kj1.b"], &["kj1.a", GONE, GONE]]
+        {
+            assert_eq!(words(no), None, "{no:?}");
+        }
+    }
+    /// The same three cases for `new-keys`.
+    #[tokio::test]
+    async fn new_keys_leave_the_core_only_when_it_is_gone() {
+        let (d, gone) = left_alone("keys-and-core");
+        let other = CoreAt { address: "192.0.2.1:14610".parse().unwrap(), key: SecretKey::fresh().public() };
+        let of = |c: &CoreAt| JoinToken { cores: vec![c.clone()], name: "m2".into(), secret: "s".into() };
+        // Its keys open, so it needs no new ones.
+        let why = with_new_keys(&d, &of(&other), true).await.unwrap_err();
+        assert!(why.ends_with("kermanich-node new-core <token>"), "{why}");
+        fs::rename(d.join(vault::IDENTITY), d.join("aside")).unwrap();
+        fs::write(d.join(format!("{}.cred", vault::IDENTITY)), b"not for this machine").unwrap();
+        assert!(!with_new_keys(&d, &of(&gone), false).await.unwrap(), "its own core, as always");
+        let why = with_new_keys(&d, &of(&other), false).await.unwrap_err();
+        assert!(why.ends_with("kermanich-node new-keys <token> --old-core-is-gone"), "{why}");
+        assert!(with_new_keys(&d, &of(&other), true).await.unwrap());
+        let (own, _) = core(|me| is_m2(vec![me.clone()])).await;
+        write_json(&d.join("cores"), &vec![gone, own], 0o600).unwrap();
+        let why = with_new_keys(&d, &of(&other), true).await.unwrap_err();
+        assert!(why.contains("the core that this machine belongs to answers"), "{why}");
+        fs::remove_dir_all(d).unwrap();
+    }
+    /// The keys and the core are lost together. A power cut at any place is carried on by the next start.
+    #[test]
+    fn new_keys_bring_the_restored_core_with_them() {
+        let (d, gone) = left_alone("new-keys-and-core");
+        let now = CoreAt { address: "192.0.2.1:14610".parse().unwrap(), key: SecretKey::fresh().public() };
+        let begin = |accepted: &[u8]| {
+            fs::create_dir_all(d.join("new-keys")).unwrap();
+            for f in [vault::IDENTITY, vault::ENVELOPES] {
+                vault::key(&d.join("new-keys").join(f), vault::random).unwrap();
+            }
+            fs::write(d.join("new-keys/accepted"), accepted).unwrap();
+        };
+        let first = identity_key(&d).unwrap().public();
+        // With a core that this node knows, and from an agent of an older version: only the keys.
+        begin(b"");
+        finish_new_keys(&d).unwrap().unwrap();
+        assert_eq!(Cores::new(&d).unwrap().all(), vec![gone]);
+        let second = identity_key(&d).unwrap().public();
+        assert_ne!(first, second);
+
+        let answer = is_m2(vec![now.clone()]);
+        begin(&serde_json::to_vec(&answer).unwrap());
+        // It broke off after the cores and before the keys.
+        take_over(&d, &answer).unwrap();
+        assert_eq!(identity_key(&d).unwrap().public(), second);
+        let old = finish_new_keys(&d).unwrap().unwrap();
+        assert_eq!(Cores::new(&d).unwrap().all(), vec![now]);
+        assert_ne!(identity_key(&d).unwrap().public(), second);
+        assert!(old.join(vault::ENVELOPES).exists(), "the old ones are kept");
+        assert!(finish_new_keys(&d).unwrap().is_none());
         fs::remove_dir_all(d).unwrap();
     }
     /// Each of the three keys counts, and what the core hears is the reason itself.
