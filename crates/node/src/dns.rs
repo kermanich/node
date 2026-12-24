@@ -1,6 +1,6 @@
 //! The resolver on 169.254.53.1. Names in `<installation>.internal` are answered from what the node has
 //! on disk, everything else is passed on unchanged to the machine's own resolvers.
-use crate::{log, net, traffic::Names};
+use crate::{log, net, traffic::Names, ways::Doors};
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
     rr::{RData, Record, RecordType, rdata::A},
@@ -105,7 +105,7 @@ fn failed(q: &[u8]) -> Option<Vec<u8>> {
     r.to_vec().ok()
 }
 
-pub async fn serve(names: Names, zone: String) -> io::Result<()> {
+pub async fn serve(names: Names, zone: String, doors: Arc<Doors>) -> io::Result<()> {
     let udp = Arc::new(UdpSocket::bind((net::RESOLVER, 53)).await?);
     let tcp = TcpListener::bind((net::RESOLVER, 53)).await?;
     // Also over IPv6, for programs that have only that. Names still answer with IPv4 only
@@ -114,9 +114,9 @@ pub async fn serve(names: Names, zone: String) -> io::Result<()> {
         let six = net::resolver6();
         match (UdpSocket::bind((six, 53)).await, TcpListener::bind((six, 53)).await) {
             (Ok(u), Ok(t)) => {
-                let (names, zone) = (names.clone(), zone.clone());
+                let (names, zone, doors) = (names.clone(), zone.clone(), doors.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = serve_on(Arc::new(u), t, names, zone).await {
+                    if let Err(e) = serve_on(Arc::new(u), t, names, zone, doors).await {
                         log!("resolver over IPv6: {e}");
                     }
                 });
@@ -124,7 +124,7 @@ pub async fn serve(names: Names, zone: String) -> io::Result<()> {
             (Err(e), _) | (_, Err(e)) => log!("resolver over IPv6: {e}"),
         }
     }
-    serve_on(udp, tcp, names, zone).await
+    serve_on(udp, tcp, names, zone, doors).await
 }
 /// One copy must not take the places of all others, so each caller has only some of them.
 #[derive(Clone)]
@@ -165,7 +165,13 @@ impl Drop for Place {
 }
 /// The whole life of a TCP connection. Whoever has more questions connects again.
 const CONNECTION: Duration = Duration::from_secs(60);
-async fn serve_on(udp: Arc<UdpSocket>, tcp: TcpListener, names: Names, zone: String) -> io::Result<()> {
+async fn serve_on(
+    udp: Arc<UdpSocket>,
+    tcp: TcpListener,
+    names: Names,
+    zone: String,
+    doors: Arc<Doors>,
+) -> io::Result<()> {
     let (questions, connections) = (Places::new(1024, 64), Places::new(512, 16));
     let mut b = [0u8; 4096];
     loop {
@@ -179,10 +185,11 @@ async fn serve_on(udp: Arc<UdpSocket>, tcp: TcpListener, names: Names, zone: Str
                 }
                 // Too many open questions: this one is dropped, and the caller repeats it.
                 let Some(place) = questions.take(from.ip()) else { continue };
-                let (q, udp) = (b[..n].to_vec(), udp.clone());
+                let (q, udp, doors) = (b[..n].to_vec(), udp.clone(), doors.clone());
                 tokio::spawn(async move {
                     let _place = place;
                     if let Some(a) = ask_udp(&q).await.or_else(|| failed(&q)) {
+                        doors.before(from.ip(), &q, &a).await;
                         let _ = udp.send_to(&a, from).await;
                     }
                 });
@@ -190,7 +197,7 @@ async fn serve_on(udp: Arc<UdpSocket>, tcp: TcpListener, names: Names, zone: Str
             r = tcp.accept() => {
                 let Ok((mut s, from)) = r else { continue };
                 let Some(place) = connections.take(from.ip()) else { continue };
-                let (names, zone) = (names.clone(), zone.clone());
+                let (names, zone, doors) = (names.clone(), zone.clone(), doors.clone());
                 tokio::spawn(async move {
                     let _place = place;
                     let all = async {
@@ -200,6 +207,7 @@ async fn serve_on(udp: Arc<UdpSocket>, tcp: TcpListener, names: Names, zone: Str
                                 None => ask_tcp(&q).await.or_else(|| failed(&q)),
                             };
                             let Some(a) = a else { break };
+                            doors.before(from.ip(), &q, &a).await;
                             if !matches!(timeout(WAIT, write(&mut s, &a)).await, Ok(Ok(()))) {
                                 break;
                             }
@@ -212,9 +220,9 @@ async fn serve_on(udp: Arc<UdpSocket>, tcp: TcpListener, names: Names, zone: Str
     }
 }
 /// Runs the resolver again when it fails, for example because its address is not there yet.
-pub async fn keep_serving(names: Names, zone: String) {
+pub async fn keep_serving(names: Names, zone: String, doors: Arc<Doors>) {
     loop {
-        if let Err(e) = serve(names.clone(), zone.clone()).await {
+        if let Err(e) = serve(names.clone(), zone.clone(), doors.clone()).await {
             log!("resolver: {e}");
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -256,7 +264,7 @@ mod tests {
         let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (u, t) = (udp.local_addr().unwrap(), tcp.local_addr().unwrap());
-        tokio::spawn(serve_on(udp, tcp, names, "laptop.internal".into()));
+        tokio::spawn(serve_on(udp, tcp, names, "laptop.internal".into(), Arc::default()));
         let from = |a: &'static str| async move {
             let s = tokio::net::TcpSocket::new_v4().unwrap();
             s.bind(format!("{a}:0").parse().unwrap()).unwrap();

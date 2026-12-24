@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 kermanich-model = { path = "../sdk/crates/model" }
 kermanich-proto = { path = "../sdk/crates/proto" }
+kermanich-gate = { path = "../sdk/crates/gate" }
 kermanich-file = { path = "../sdk/crates/file" }
 kermanich-hold = { path = "crates/hold" }
 serde = { version = "1", features = ["derive"] }

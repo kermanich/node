@@ -492,7 +492,10 @@ fn said(j: &Json, exit: i32, now: u64) -> Result<Said, String> {
         .map(|n| n as u32);
     let mut errors = None;
     if nvme.is_object() {
-        s.spare = small(&nvme["available_spare"]).zip(small(&nvme["available_spare_threshold"]));
+        // EBS reports 0 and 0, because it has no such thing.
+        s.spare = small(&nvme["available_spare"])
+            .zip(small(&nvme["available_spare_threshold"]))
+            .filter(|s| *s != (0, 0));
         errors = nvme["media_errors"].as_u64();
         let w = nvme["critical_warning"].as_u64().unwrap_or(0);
         // Bit 1 is about its temperature, which passes.

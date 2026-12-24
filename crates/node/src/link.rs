@@ -127,9 +127,12 @@ async fn talk<S: AsyncRead + AsyncWrite + Send + 'static>(n: &Arc<Node>, s: S) -
             Some(ToNode::NotLeader { leader }) => return Ok(End::Elsewhere(leader)),
             Some(ToNode::Refused { why }) => return Err(format!("the core refused this node: {why}")),
             Some(ToNode::Cores(l)) => n.cores.set(l),
-            Some(ToNode::Welcome { protocol, installation, now, term, history, format, .. }) => {
+            Some(ToNode::Welcome {
+                protocol, installation, now, term, history, format, identity, ..
+            }) => {
                 welcome(n, protocol, &installation, now)?;
                 n.cores.listen_to(term, &history)?;
+                n.trial.hear(&identity);
                 n.may_seal.store(format >= 2, Ordering::Relaxed);
                 break;
             }
@@ -199,6 +202,7 @@ async fn order(n: &Arc<Node>, m: ToNode, rules: &Queue, proxy: &Queue) -> Result
         ToNode::Session { session, order } => sessions::order(n, session, order),
         ToNode::Refused { why } => return Err(format!("the core refused this node: {why}")),
         ToNode::Keep { copy } => n.keep_running(&copy),
+        ToNode::Backup(o) => crate::backups::order(n, o),
         ToNode::AllSent { .. } => {}
         ToNode::NotLeader { .. } => {}
         ToNode::Cores(l) => n.cores.set(l),

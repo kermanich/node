@@ -23,6 +23,7 @@ probe ports <host:port> <seconds>                  from the same ports again and
 probe grpc <host:port> <path> <requests>          over one connection
 probe tcp|udp <host:port> <times>
 probe try <tcp|udp|http>:<host:port>...           what each answers, within a second
+probe names <host:port> <file>                    a server for names: lines of `name address...`
 probe hand <host:port> <secret>                   runs shell lines for a test on this machine";
 
 #[tokio::main]
@@ -30,7 +31,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let n = |s: &str| s.parse::<u64>().expect(USAGE);
-    if !matches!(a[..], ["serve" | "hand", ..]) {
+    if !matches!(a[..], ["serve" | "hand" | "names", ..]) {
         watch_the_clock();
     }
     match a[..] {
@@ -46,6 +47,7 @@ async fn main() {
         ["udp", to, total] => many(to, n(total), true).await,
         ["ports", to, seconds] => same_ports(to, n(seconds)).await,
         ["try", ref l @ ..] => try_all(l).await,
+        ["names", at, file] => names(at, file).await,
         ["hand", at, secret] => hand(at, secret).await,
         _ => {
             eprintln!("{USAGE}");
@@ -54,6 +56,32 @@ async fn main() {
     }
 }
 
+/// Answers questions for IPv4 addresses from a file that a test may change. Others get an empty answer.
+async fn names(at: &str, file: &str) {
+    let s = UdpSocket::bind(at).await.unwrap();
+    let mut b = [0u8; 512];
+    while let Ok((n, from)) = s.recv_from(&mut b).await {
+        let (mut name, mut i) = (String::new(), 12);
+        while let Some(l) = b[..n].get(i).map(|l| usize::from(*l)).filter(|l| *l > 0) {
+            let Some(part) = b[..n].get(i + 1..i + 1 + l) else { break };
+            name =
+                format!("{name}{}{}", if name.is_empty() { "" } else { "." }, String::from_utf8_lossy(part));
+            i += 1 + l;
+        }
+        let Some(question) = b[..n].get(12..i + 5) else { continue };
+        let all = std::fs::read_to_string(file).unwrap_or_default();
+        let line = all.lines().find(|l| l.split(' ').next() == Some(name.to_lowercase().as_str()));
+        let is_a = question.ends_with(&[0, 1, 0, 1]);
+        let found = line.filter(|_| is_a).into_iter().flat_map(|l| l.split(' ').skip(1));
+        let found: Vec<std::net::Ipv4Addr> = found.filter_map(|a| a.parse().ok()).collect();
+        let mut r = [&b[..2], &[0x81, 0x80, 0, 1, 0, found.len() as u8, 0, 0, 0, 0], question].concat();
+        for a in found {
+            r.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4]);
+            r.extend(a.octets());
+        }
+        let _ = s.send_to(&r, from).await;
+    }
+}
 /// For machines that exist only for tests.
 async fn hand(at: &str, secret: &str) {
     let l = TcpListener::bind(at).await.unwrap();

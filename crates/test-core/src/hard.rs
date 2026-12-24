@@ -456,7 +456,7 @@ pub async fn rolling(c: &Arc<Core>) {
                 certificates: vec![],
             }],
             tracing: None,
-            allow: None,
+            ..Edge::default()
         }
     };
     let mut live = Vec::new();
@@ -647,8 +647,10 @@ pub async fn before_reboot(c: &Arc<Core>) {
         snapshots: None,
         take: 0,
         from: None,
+        backup: None,
+        anew: None,
     };
-    c.volume(VolumeOrder { volume: v.clone(), revision: 1, want: first });
+    c.volume(VolumeOrder { volume: v.clone(), revision: 1, want: first, closed_for: None });
     let what = VersionRef { namespace: Id::fresh(), secret: Id::fresh(), version: 1 };
     c.secret(&what, &[("word", "opened-after-reboot")]);
     let mut a = web("survivor", "survivor");
@@ -689,7 +691,7 @@ pub async fn before_reboot(c: &Arc<Core>) {
         https_port: 443,
         hosts: vec![host],
         tracing: None,
-        allow: None,
+        ..Edge::default()
     });
     c.until("the edge is in force", 200, |s| (s.applied == (1, 1)).then_some(())).await;
     write_json(Path::new(NOTE), &Before { copy: a.copy, job: job.copy, address: s.address.unwrap() }, 0o600)
@@ -713,7 +715,7 @@ pub async fn rebooted_without_core() {
     asked("/data/f", "on disk\n").await;
     asked("/data/end", "in order\n").await;
     asked("/word", "opened-after-reboot").await;
-    let curl = "curl -s -m 2 --cacert /var/lib/kermanich-node/edge-ca.pem --resolve shop.example.test:443:127.0.0.1 https://shop.example.test/";
+    let curl = "curl -q -s -m 2 --cacert /var/lib/kermanich-node/edge-ca.pem --resolve shop.example.test:443:127.0.0.1 https://shop.example.test/";
     while sh(curl) != "survivor" {
         assert!(began.elapsed() < Duration::from_secs(90), "the edge does not come back");
         sleep(Duration::from_millis(100)).await;
@@ -736,7 +738,14 @@ pub async fn rebooted(c: &Arc<Core>) {
         (Phase::Finished, Some(6)),
         "the job did not run twice"
     );
-    c.edge(Edge { revision: 2, http_port: 80, https_port: 443, hosts: vec![], tracing: None, allow: None });
+    c.edge(Edge {
+        revision: 2,
+        http_port: 80,
+        https_port: 443,
+        hosts: vec![],
+        tracing: None,
+        ..Edge::default()
+    });
     c.until("no routes", 60, |s| (s.applied.1 == 2).then_some(())).await;
     c.forget_edge();
     std::fs::remove_file(NOTE).unwrap();

@@ -101,7 +101,9 @@ impl Fake {
                         }
                         Act::Signal(i, _) => {
                             me.note(format!("signal {}", names[i]));
-                            ends.push((i, ms() + 50, 0));
+                            if !me.broken("signal") {
+                                ends.push((i, ms() + 50, 0));
+                            }
                         }
                         Act::Kill(i) => ends.push((i, ms(), 137)),
                     }
@@ -255,6 +257,28 @@ async fn starts_in_order_and_stops_in_reverse() {
     assert!(at.is_sorted(), "{l:?}");
     use Phase::*;
     assert_eq!(f.phases(), [Waiting, Starting, Running, Leaving, Gone]);
+}
+/// Whoever copies a disk has to know whether the program on it had ended by itself.
+#[tokio::test(start_paused = true)]
+async fn a_program_that_had_to_be_killed_is_told_from_one_that_ended() {
+    for (deaf, code) in [(false, 0), (true, 137)] {
+        let f = machine();
+        let to = f.start(one(), Kept::default());
+        f.until("ready", |s| s.ready).await;
+        if deaf {
+            f.0.lock().unwrap().broken.insert("signal");
+        }
+        to.send(Msg::Stop).await.unwrap();
+        f.until("gone", |s| s.phase == Phase::Gone).await;
+        assert_eq!(f.last().exit_code, Some(code), "deaf: {deaf}");
+    }
+    let f = machine();
+    let to = f.start(one(), Kept::default());
+    f.until("ready", |s| s.ready).await;
+    to.send(Msg::Stop).await.unwrap();
+    f.0.lock().unwrap().holder = None;
+    f.until("gone", |s| s.phase == Phase::Gone).await;
+    assert_eq!(f.last().exit_code, Some(137), "nobody saw the end");
 }
 /// Connections on their way arrive before the program closes its door. A copy that never served does
 /// not wait.

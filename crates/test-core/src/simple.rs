@@ -24,7 +24,7 @@ pub async fn basic(c: &Arc<Core>) {
     }
     assert_eq!(seen.len(), 2, "both copies get requests");
     assert!(
-        ["one", "two"].contains(&sh("curl -s http://web.shop.laptop.internal/").as_str()),
+        ["one", "two"].contains(&sh("curl -q -s http://web.shop.laptop.internal/").as_str()),
         "name on the machine"
     );
     // From inside: short name, full name, itself through the service, and the world.
@@ -160,6 +160,18 @@ pub async fn failures(c: &Arc<Core>) {
     c.assign(&a);
     until(&a, "OutOfMemory").await;
     c.stop(&a.copy);
+    // Slowly, with files beside it. The softer limit is for programs that write. It must not keep this one alive:
+    // 64 MiB at 4 MiB in a second, and then some seconds more.
+    let line = "(while :; do cat /bin/busybox > /dev/null; done) & \
+                awk 'BEGIN { while (1) { a[i++] = sprintf(\"%1048576s\", \"\"); system(\"sleep 0.25\") } }'";
+    let mut a = assignment("leaks", vec![container("main", Role::Main, &["sh", "-c", line])]);
+    a.containers[0].memory_bytes = 64 << 20;
+    c.assign(&a);
+    let begin = std::time::Instant::now();
+    until(&a, "OutOfMemory").await;
+    let took = begin.elapsed().as_secs();
+    assert!((10..40).contains(&took), "it ended after {took} s");
+    c.stop(&a.copy);
     // A check that fails takes readiness away and restarts nothing.
     let mut a = web("sick", "x");
     a.containers[0].scratch =
@@ -240,6 +252,7 @@ pub async fn volumes(c: &Arc<Core>) {
     let exists = |revision, bytes, first| VolumeOrder {
         volume: v.clone(),
         revision,
+        closed_for: None,
         want: VolumeWant::Exists {
             bytes,
             filesystem: "ext4".into(),
@@ -248,6 +261,8 @@ pub async fn volumes(c: &Arc<Core>) {
             snapshots: None,
             take: 0,
             from: None,
+            backup: None,
+            anew: None,
         },
     };
     let is = async |state: VolumeIs, revision: u64| {
@@ -300,7 +315,7 @@ pub async fn volumes(c: &Arc<Core>) {
     let size: u64 = out.lines().last().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
     assert!(size > 100, "{out}");
     // Into the trash only when nobody uses it, and back.
-    c.volume(VolumeOrder { volume: v.clone(), revision: 3, want: VolumeWant::Trashed });
+    c.volume(VolumeOrder { volume: v.clone(), revision: 3, want: VolumeWant::Trashed, closed_for: None });
     assert!(is(VolumeIs::Failed, 3).await.text.contains("still uses it"));
     c.stop(&b.copy);
     c.gone(&b.copy).await;
@@ -329,7 +344,7 @@ pub async fn volumes(c: &Arc<Core>) {
     .await;
     // Destroyed for good.
     let w = Id::fresh();
-    let order = |revision, want| VolumeOrder { volume: w.clone(), revision, want };
+    let order = |revision, want| VolumeOrder { volume: w.clone(), revision, want, closed_for: None };
     c.volume(order(
         1,
         VolumeWant::Exists {
@@ -340,6 +355,8 @@ pub async fn volumes(c: &Arc<Core>) {
             snapshots: None,
             take: 0,
             from: None,
+            backup: None,
+            anew: None,
         },
     ));
     c.until("second volume", 30, |s| s.volumes.get(&w).filter(|x| x.state == VolumeIs::Ready).map(|_| ()))
@@ -364,8 +381,10 @@ pub async fn encrypted(c: &Arc<Core>) {
             snapshots: None,
             take: 0,
             from: None,
+            backup: None,
+            anew: None,
         };
-        VolumeOrder { volume: v.clone(), revision, want }
+        VolumeOrder { volume: v.clone(), revision, want, closed_for: None }
     };
     let is = async |state: VolumeIs, revision: u64| {
         c.until(&format!("volume {state:?}"), 60, |s| {
@@ -428,7 +447,7 @@ pub async fn encrypted(c: &Arc<Core>) {
     assert_eq!(c.exec(&b.copy, &["cat", "/data/f"], None, false).await.0, "kept\n");
     c.stop(&b.copy);
     c.gone(&b.copy).await;
-    c.volume(VolumeOrder { volume: v.clone(), revision: 3, want: VolumeWant::Destroyed });
+    c.volume(VolumeOrder { volume: v.clone(), revision: 3, want: VolumeWant::Destroyed, closed_for: None });
     is(VolumeIs::Destroyed, 3).await;
     assert!(!std::path::Path::new("/var/lib/kermanich-node/volume-keys").join(v.as_str()).exists());
 }
@@ -513,7 +532,7 @@ pub async fn edge(c: &Arc<Core>) {
         https_port: 443,
         hosts,
         tracing: None,
-        allow: None,
+        ..Edge::default()
     };
     let good = vec![
         host("Route/shop", "shop.example.test", HttpMode::Redirect, vec![rule("/", &ia), rule("/api/", &ib)]),
@@ -526,7 +545,7 @@ pub async fn edge(c: &Arc<Core>) {
         let hosts = ["shop", "plain"]
             .map(|h| format!("--resolve {h}.example.test:443:{to} --resolve {h}.example.test:80:{to}"));
         sh(&format!(
-            "curl -s -m 5 --cacert /var/lib/kermanich-node/edge-ca.pem {} {more} {url}",
+            "curl -q -s -m 5 --cacert /var/lib/kermanich-node/edge-ca.pem {} {more} {url}",
             hosts.join(" ")
         ))
     };

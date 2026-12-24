@@ -1,4 +1,5 @@
 //! `kermanich-node`: the agent on every machine.
+mod backups;
 mod bgp;
 mod bundle;
 mod changes;
@@ -27,6 +28,7 @@ mod public;
 mod pulse;
 mod rbd;
 mod reserve;
+mod same;
 mod sandbox;
 mod seccomp;
 mod secrets;
@@ -37,6 +39,7 @@ mod soft;
 mod space;
 mod sys;
 mod traffic;
+mod trial;
 mod trim;
 mod tunnel;
 mod unpack;
@@ -46,6 +49,7 @@ mod usage;
 mod vault;
 mod volumes;
 mod vrrp;
+mod ways;
 
 use std::{path::Path, time::Duration};
 
@@ -102,6 +106,14 @@ fn main() {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
                 rt.map_err(|e| e.to_string())?.block_on(leaving::leave(&s, !more.is_empty()))
             }),
+        // For the test of a backup.
+        ["same", a, b] => same::same(Path::new(a), Path::new(b)).map(|n| println!("{n}")),
+        // For the member that leads, which looks after the backups of volumes: the courier gives out the password only in
+        // an envelope for this machine.
+        ["backup-key", space, secret, version] => settings::Settings::load().and_then(|s| {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            rt.map_err(|e| e.to_string())?.block_on(backups::print_key(&s, space, secret, version))
+        }),
         ["--version"] => {
             println!("kermanich-node {}", kermanich_proto::version::shown());
             Ok(())
@@ -157,7 +169,13 @@ fn agent() -> Result<(), String> {
         }
         n.edge.recover(&n).await;
         n.recover().await;
-        tokio::spawn(dns::keep_serving(n.names.clone(), format!("{}.internal", n.s.installation)));
+        tokio::spawn(dns::keep_serving(
+            n.names.clone(),
+            format!("{}.internal", n.s.installation),
+            n.doors.clone(),
+        ));
+        tokio::spawn(ways::keep_noting(n.clone()));
+        tokio::spawn(backups::clean(n.clone()));
         tokio::spawn(node::look_after(n.clone()));
         tokio::spawn(joining::wait_for_keys(n.s.data.clone(), n.locked.clone()));
         tokio::spawn(node::look_at_disks(n.clone()));

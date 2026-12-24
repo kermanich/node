@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 kermanich-model.workspace = true
 kermanich-proto.workspace = true
+kermanich-gate.workspace = true
 kermanich-file.workspace = true
 kermanich-hold.workspace = true
 serde.workspace = true
@@ -35,6 +36,7 @@ getrandom = "0.3"
 idna_adapter = "=1.0.0"
 unicode-normalization = { version = "=0.1.25", default-features = false }
 [dev-dependencies]
+kermanich-proto = { workspace = true, features = ["cases"] }
 tokio = { workspace = true, features = ["test-util"] }
 [lints]
 workspace = true

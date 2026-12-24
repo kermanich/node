@@ -492,6 +492,7 @@ impl<H: Host> Worker<H> {
                         status = s;
                     }
                     None => {
+                        self.said.exit_code = Some(KILLED);
                         if a.restart == Restart::Always {
                             let text = "the holder of this copy ended, so the copy starts again";
                             self.say(Phase::Starting, "HolderDied", text);
@@ -558,8 +559,11 @@ impl<H: Host> Worker<H> {
         })
     }
 
-    /// Orders the end and waits for it. The holder keeps the times, also without us.
+    /// Orders the end and waits for it. The holder keeps the times, also without us. The exit code is that of the main
+    /// container, or 137 if any of them had to be killed: what it wrote is then as after a power cut.
     async fn end(&mut self, held: &Held, status: &mut mpsc::Receiver<Status>) {
+        // If its holder is dead, nobody knows how it ended.
+        self.said.exit_code = Some(KILLED);
         let grace_ms = u64::from(self.a.grace_seconds) * 1000;
         if held.orders.send(Order::Stop { grace_ms }).await.is_err() {
             return;
@@ -567,6 +571,12 @@ impl<H: Host> Worker<H> {
         while let Some(s) = status.recv().await {
             if s.ended {
                 let _ = held.orders.send(Order::Quit).await;
+                let main = |n: &str| self.a.containers.iter().any(|c| c.name == n && c.role == Role::Main);
+                let killed = s.containers.iter().any(|c| c.exit == Some(KILLED));
+                let of_main = s.containers.iter().find(|c| main(&c.name)).and_then(|c| c.exit);
+                if !killed {
+                    self.said.exit_code = of_main;
+                }
                 return;
             }
         }
@@ -660,6 +670,8 @@ impl<H: Host> Worker<H> {
 /// door at once, also to connections that the kernel has accepted and it has not seen yet.
 const SETTLE: Duration = Duration::from_millis(500);
 const MINUTE: Duration = Duration::from_secs(60);
+/// 128 + SIGKILL.
+const KILLED: i32 = 137;
 
 /// Takes the receiver out, so that the rest of `Held` can still be used.
 fn held_status(r: &mut mpsc::Receiver<Status>) -> mpsc::Receiver<Status> {

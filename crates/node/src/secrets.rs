@@ -116,6 +116,13 @@ mod tests {
     use super::*;
     use std::fs;
 
+    impl Secrets {
+        /// As the courier does it.
+        pub fn sealed_for_test(&self, copy: &Id, o: &Opened) -> Sealed {
+            let bound = (self.installation.clone(), copy.clone(), self.node.clone());
+            seal(&self.key.as_ref().unwrap().1, &bound, o)
+        }
+    }
     fn seal(public: &[u8], bound: &(String, Id, Id), o: &Opened) -> Sealed {
         let bound_to = wire::encode(bound).unwrap();
         let pk = <Kem as hpke::Kem>::PublicKey::from_bytes(public).unwrap();

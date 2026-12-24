@@ -179,14 +179,14 @@ pub async fn edge_numbers(c: &Arc<Core>) {
         https_port: 443,
         hosts: vec![host],
         tracing: None,
-        allow: None,
+        ..Edge::default()
     });
     c.until("the edge is in force", 200, |s| (s.applied.1 == 1).then_some(())).await;
     c.proxy_serves(true, 120).await;
     std::fs::write("/tmp/grpc-empty", [0u8; 5]).unwrap();
     let call = |path: &str, more: &str| {
         sh(&format!(
-            "curl -s -m 5 -o /dev/null -w '%{{http_code}}' --cacert /var/lib/kermanich-node/edge-ca.pem --resolve shop.example.test:443:127.0.0.1 {more} https://shop.example.test{path}"
+            "curl -q -s -m 5 -o /dev/null -w '%{{http_code}}' --cacert /var/lib/kermanich-node/edge-ca.pem --resolve shop.example.test:443:127.0.0.1 {more} https://shop.example.test{path}"
         ))
     };
     let grpc = "--http2 -H 'content-type: application/grpc' -H 'te: trailers' --data-binary @/tmp/grpc-empty";
@@ -212,7 +212,14 @@ pub async fn edge_numbers(c: &Arc<Core>) {
     );
     assert_eq!(of(&plain), (22, 4, 3));
     assert_eq!(of(&g), (9, 2, 1));
-    c.edge(Edge { revision: 2, http_port: 80, https_port: 443, hosts: vec![], tracing: None, allow: None });
+    c.edge(Edge {
+        revision: 2,
+        http_port: 80,
+        https_port: 443,
+        hosts: vec![],
+        tracing: None,
+        ..Edge::default()
+    });
     c.until("no routes", 60, |s| (s.applied.1 == 2).then_some(())).await;
     c.forget_edge();
 }

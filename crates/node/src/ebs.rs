@@ -9,20 +9,21 @@
 //! group there before we have the image and open it. The pool stays open as long as the image is mapped here.
 //!
 //! **A file system is made only on a disk that can be read and is blank, and only while the core says that the
-//! volume never had content.** While it is made the disk has the label `new-<id>`, and `vol-<id>` when it is
-//! complete. So one that was left half made is known by its label and by our key, and everything else on a
-//! disk is left as it is.
+//! volume never had content.** Once it was complete here, this machine no longer believes that: then only a decision of
+//! a person makes a new one, and each decision only once (`anew`, as in `volumes.rs`). While it is made the disk has the
+//! label `new-<id>`, and `vol-<id>` when it is complete. So one that was left half made is known by its label and by our
+//! key, and everything else on a disk is left as it is.
 use crate::{
     log,
     luks::{self, Content},
     rbd::{self, At, Ceph, Mine, Take, Taken},
     sys,
-    volumes::{self, Disks, Keys, Look, Lvm, Shares, name},
+    volumes::{self, Backups, Disks, Fill, Keys, Look, Lvm, Shares, name},
 };
 use kermanich_hold::plan::{read_json, write_json};
 use kermanich_model::Id;
 use kermanich_proto::{
-    node::{LUKS_BYTES, SnapshotSource, VolumeIs, VolumeOrder, VolumeState, VolumeWant},
+    node::{LUKS_BYTES, SnapshotSource, TAKEN, VolumeIs, VolumeOrder, VolumeState, VolumeWant},
     secrets::{Hidden, VersionRef},
 };
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,36 @@ struct Known {
     /// The last wish for a snapshot that was dealt with.
     #[serde(default)]
     taken: u64,
+    /// As for a local volume: its files are coming back from a backup. For that time the image counts as one that was
+    /// complete (`Mine::full`), or an older agent would make an empty file system in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filling: Option<Id>,
+    /// Only for a disk of the cloud: it was complete here. An image has `Mine::full`.
+    #[serde(default)]
+    full: bool,
+    /// The decisions to begin again with an empty one that were used here, the oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    anew: Vec<Id>,
+}
+impl Known {
+    /// May an empty one be made? If a person decided that and nobody uses the old one, that is written down before
+    /// anything is made. `Some`: the decision, if it was not used up yet.
+    fn begins(&mut self, first: bool, anew: Option<&Id>, backup: bool) -> (bool, Option<Id>) {
+        let decided = anew.filter(|a| first && !self.anew.contains(a)).cloned();
+        if let (Some(a), None) = (&decided, &self.held_by) {
+            self.anew.push(a.clone());
+            (self.full, self.mine.full, self.filling) = (false, 0, None);
+        }
+        // A copy can only use what was complete. The file of an older agent does not say that about a disk.
+        let free = first && self.held_by.is_none();
+        let new = !self.full && self.mine.full == 0;
+        if free && new && backup {
+            self.filling = Some(decided.clone().unwrap_or_else(|| self.order.volume.clone()));
+            self.mine.full = self.order.revision;
+        }
+        // Half of its files are there: it goes on, but never as an empty one.
+        (free && if self.filling.is_some() { backup } else { new }, decided)
+    }
 }
 /// What is on a disk that belongs to a volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +139,7 @@ pub struct Cloud<D, C> {
     disks: D,
     ceph: C,
     keys: Box<dyn Keys>,
+    backups: Option<Arc<dyn Backups>>,
     busy: Mutex<BTreeMap<Id, Arc<Mutex<()>>>>,
     /// How full the pool of each image was at the last look, in percent.
     used: Mutex<BTreeMap<Id, u8>>,
@@ -129,7 +161,11 @@ impl<D: Attached, C: Ceph> Cloud<D, C> {
     pub fn new(dir: PathBuf, disks: D, ceph: C, keys: Box<dyn Keys>) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
         let (used, read) = Default::default();
-        Ok(Cloud { dir, disks, ceph, keys, busy: Mutex::default(), used, read })
+        Ok(Cloud { dir, disks, ceph, keys, backups: None, busy: Mutex::default(), used, read })
+    }
+    /// Who brings the files of a backup.
+    pub fn with(self, b: Arc<dyn Backups>) -> Self {
+        Self { backups: Some(b), ..self }
     }
     fn lock(&self, id: &Id) -> Arc<Mutex<()>> {
         self.busy.lock().unwrap().entry(id.clone()).or_default().clone()
@@ -167,9 +203,10 @@ impl<D: Attached, C: Ceph> Cloud<D, C> {
         let r = match self.known(&id) {
             // An older order comes too late.
             Ok(Some(k)) if k.order.revision > o.revision => Ok(()),
-            Ok(k) => {
-                let (held_by, mine, taken) = k.map(|k| (k.held_by, k.mine, k.taken)).unwrap_or_default();
-                self.write(&Known { held_by, mine, taken, order: o.clone() })
+            Ok(Some(k)) => self.write(&Known { order: o.clone(), ..k }),
+            Ok(None) => {
+                let (held_by, mine, taken, filling, full, anew) = Default::default();
+                self.write(&Known { order: o.clone(), held_by, mine, taken, filling, full, anew })
             }
             Err(e) => Err(e),
         };
@@ -202,25 +239,56 @@ impl<D: Attached, C: Ceph> Cloud<D, C> {
     }
     fn carry_out(&self, k: &mut Known) -> Result<(VolumeIs, String), String> {
         let (id, want) = (&k.order.volume.clone(), k.order.want.clone());
+        let filled = k.filling.clone();
+        let (first, decided) = match &want {
+            VolumeWant::Attached { first, anew, .. } => k.begins(*first, anew.as_ref(), false),
+            VolumeWant::Image { first, anew, backup, .. } => {
+                k.begins(*first, anew.as_ref(), backup.is_some())
+            }
+            _ => (false, None),
+        };
+        if decided.is_some() && k.held_by.is_none() || k.filling != filled {
+            // After a crash from here on it is made like any new one, and this decision makes no second one.
+            self.write(k)?;
+        }
         let idle = || match &k.held_by {
             Some(c) => Err(format!("copy {c} still uses it")),
             None => Ok(()),
         };
+        // It counts for this loss. As long as a copy uses what is lost, nothing is made in its place.
+        let end = |k: &mut Known, r: (VolumeIs, String)| match (&k.held_by, &decided) {
+            (Some(c), Some(_)) if r.0 == VolumeIs::Missing => {
+                Err(format!("copy {c} still uses the volume that is lost"))
+            }
+            (Some(_), Some(a)) if r.0 == VolumeIs::Ready => {
+                k.anew.push(a.clone());
+                self.write(k)?;
+                Ok(r)
+            }
+            _ => Ok(r),
+        };
         match &want {
-            VolumeWant::Attached { disk, bytes, filesystem, first, key } => {
+            VolumeWant::Attached { disk, bytes, filesystem, key, .. } => {
                 let (dev, size) = self.device(disk)?;
                 let whole = bytes + LUKS_BYTES;
                 if size < whole {
                     let (is, should) = (size / MIB, whole.div_ceil(MIB));
                     return Err(format!("{disk} has {is} MiB on this machine, and {should} MiB are needed"));
                 }
-                let r = self.fill(id, disk, &dev, filesystem, *first, key, &|key| {
+                let r = self.fill(id, disk, &dev, filesystem, first, key, &|key| {
                     self.disks.make(&dev, id, filesystem, key)
                 })?;
+                if r.0 == VolumeIs::Ready && !k.full {
+                    k.full = true;
+                    // The disk is well, also when the one of the machine is full. The next look writes it.
+                    if let Err(e) = self.write(k) {
+                        log!("volume {id}: it is ready, and that could not be written down: {e}");
+                    }
+                }
                 self.disks.widen(&name(id), &self.open(id, key)?)?;
-                Ok(r)
+                end(k, r)
             }
-            VolumeWant::Image { is, bytes, filesystem, first, key, over, snapshots, take, from } => {
+            VolumeWant::Image { is, bytes, filesystem, key, over, snapshots, take, from, backup, .. } => {
                 let (image, whole) = (name(id), Shares::of(*bytes).image());
                 let login = self.open(id, &is.login)?;
                 // Without its key nothing begins, least of all with somebody else's lock.
@@ -230,26 +298,31 @@ impl<D: Attached, C: Ceph> Cloud<D, C> {
                 let (turn, idle) = (k.order.revision, k.held_by.is_none() && !self.is_read(id));
                 let close = || self.disks.let_go(&image);
                 let mut mine = k.mine.clone();
-                let first = *first && turn > mine.full;
                 let t = Take { at, bytes: whole, first, over: *over, turn, idle, close: &close };
                 let mut keep = |m: &Mine| self.write(&Known { mine: m.clone(), ..k.clone() });
                 let m = match rbd::take(&self.ceph, &t, &mut mine, &mut keep)? {
                     Taken::Here(m) => m,
                     Taken::Missing => {
                         let why = format!("the image {image} is not in the pool {} any more", is.pool);
-                        return Ok((VolumeIs::Missing, why));
+                        return end(k, (VolumeIs::Missing, why));
                     }
                     Taken::Elsewhere if idle => {
                         close()?;
                         self.forget(id)?;
                         return Ok((VolumeIs::Released, "another machine has it by now".into()));
                     }
-                    Taken::Elsewhere => return Err("another machine has it by now".into()),
+                    Taken::Elsewhere => return Err(format!("{TAKEN}: another machine has it by now")),
                 };
-                let make = |key: &Hidden| self.make_image(id, &m.dev, *bytes, filesystem, key, from.as_ref());
+                let make = |key: &Hidden| {
+                    if let Some(from) = from {
+                        return self.make_image(id, &m.dev, *bytes, key, from);
+                    }
+                    let make = |f: Fill<'_>| self.new_image(id, &m.dev, *bytes, filesystem, key, f);
+                    volumes::with_files(&self.backups, id, backup.as_ref(), make)
+                };
                 let (is, why) = self.fill(id, &image, &m.dev, filesystem, first, key, &make)?;
                 if is != VolumeIs::Ready {
-                    return Ok((is, why));
+                    return end(k, (is, why));
                 }
                 let small = m.size < whole;
                 let how = if small { Within::AsItIs } else { Within::Grows };
@@ -257,8 +330,8 @@ impl<D: Attached, C: Ceph> Cloud<D, C> {
                 if !pool.list()?.contains_key(&image) {
                     return Err(format!("the pool in {image} is there, and the volume is not in it"));
                 }
-                if mine.full != turn {
-                    mine.full = turn;
+                if mine.full != turn || k.filling.is_some() {
+                    (mine.full, k.filling) = (turn, None);
                     k.mine = mine;
                     self.write(k)?;
                 }
@@ -267,7 +340,7 @@ impl<D: Attached, C: Ceph> Cloud<D, C> {
                     // Tried once: a snapshot that comes hours later is not what the person wanted.
                     k.taken = *take;
                     self.write(k)?;
-                    text = volumes::take_one(&*pool, id)?;
+                    text = volumes::take_one(&*pool, id, &name(id))?;
                 }
                 if text.is_empty() && snapshots.is_some() {
                     text = volumes::crowded(self.used(id)).unwrap_or_default();
@@ -275,7 +348,7 @@ impl<D: Attached, C: Ceph> Cloud<D, C> {
                 if text.is_empty() && small {
                     text = format!("it grows to {} MiB when its program starts again", bytes / MIB);
                 }
-                Ok((is, text))
+                end(k, (is, text))
             }
             VolumeWant::Released => {
                 idle()?;
@@ -287,7 +360,8 @@ impl<D: Attached, C: Ceph> Cloud<D, C> {
                     let at = login.as_ref().ok().map(|login| At { is, image: &image, login });
                     rbd::give_back(&self.ceph, &image, at.as_ref(), &k.mine)?;
                     login?;
-                    k.mine = Mine::default();
+                    // It can come back to this machine, and then it still was complete here once.
+                    k.mine = Mine { full: k.mine.full, ..Mine::default() };
                     self.write(k)?;
                 }
                 Ok((VolumeIs::Released, String::new()))
@@ -328,6 +402,25 @@ impl<D: Attached, C: Ceph> Cloud<D, C> {
     pub fn hurry(&self, id: &Id) -> bool {
         volumes::watched(self.used(id))
     }
+    /// The files of an image as they are now, for a backup.
+    pub fn show(&self, id: &Id) -> Result<PathBuf, String> {
+        let lock = self.lock(id);
+        let _one = lock.lock().unwrap();
+        let k = self.known(id)?.ok_or("this volume is not on this machine")?;
+        let VolumeWant::Image { filesystem, .. } = &k.order.want else {
+            return Err("only a volume with a pool of its own has snapshots".into());
+        };
+        let pool = self.disks.opened(&name(id)).ok_or("its image is not open on this machine")?;
+        volumes::show(&*pool, (id, &volumes::name(id)), filesystem, None)
+    }
+    pub fn hide(&self, id: &Id) -> Result<(), String> {
+        let lock = self.lock(id);
+        let _one = lock.lock().unwrap();
+        self.disks.opened(&name(id)).map_or(Ok(()), |pool| volumes::hide(&*pool, id))
+    }
+    pub fn is_tight(&self, id: &Id) -> bool {
+        volumes::tight(self.used(id))
+    }
     /// The snapshots of one image, by the same rules as those of local volumes. `None`: nothing has changed, or
     /// somebody is working on it.
     pub fn round(&self, id: &Id, now: u64) -> Result<Option<VolumeState>, String> {
@@ -344,8 +437,23 @@ impl<D: Attached, C: Ceph> Cloud<D, C> {
         }
         let look = Look::at(&*pool, rule.is_some())?;
         self.used.lock().unwrap().insert(id.clone(), look.watched());
-        let changed = look.make_room(&*pool)?.is_some() || look.tend(&*pool, id, rule.as_ref(), now);
+        let changed =
+            look.make_room(&*pool)?.is_some() || look.tend(&*pool, (id, &name(id)), rule.as_ref(), now);
         Ok(changed.then(|| self.state_now(id)))
+    }
+    fn new_image(
+        &self,
+        id: &Id,
+        dev: &str,
+        bytes: u64,
+        filesystem: &str,
+        key: &Hidden,
+        fill: Fill<'_>,
+    ) -> Result<(), String> {
+        let (n, volume) = (name(id), Shares::of(bytes).volume());
+        self.disks.begin(dev, id, key)?;
+        self.disks.pool(dev, &n, key, bytes, Within::New)?.create(&n, volume, filesystem, None, fill)?;
+        self.disks.complete(dev, id)
     }
     /// Everything in a new image. Its volume group is made here and is no copy of another one, also when the content
     /// comes from a snapshot: so no two images ever have the same names or numbers in LVM.
@@ -354,16 +462,10 @@ impl<D: Attached, C: Ceph> Cloud<D, C> {
         id: &Id,
         dev: &str,
         bytes: u64,
-        filesystem: &str,
         key: &Hidden,
-        from: Option<&SnapshotSource>,
+        from: &SnapshotSource,
     ) -> Result<(), String> {
         let (n, volume) = (name(id), Shares::of(bytes).volume());
-        let Some(from) = from else {
-            self.disks.begin(dev, id, key)?;
-            self.disks.pool(dev, &n, key, bytes, Within::New)?.create(&n, volume, filesystem, None)?;
-            return self.disks.complete(dev, id);
-        };
         let snap = volumes::snap(&from.volume, from.at);
         let source = {
             // Whoever works on that volume now sees that it is read, or we see what they did.
@@ -430,7 +532,9 @@ impl<D: Attached, C: Ceph> Cloud<D, C> {
                 make(&key)?;
             }
             (Holds::Half, false) => {
-                return Err(format!("{disk} was never completed. Nothing was changed on it"));
+                // Nobody has ever used it, and no order says what belongs into it: a person has to.
+                let why = format!("{disk} was never completed. Nothing was changed on it");
+                return Ok((VolumeIs::Missing, why));
             }
             (Holds::Other(what), _) => {
                 return Err(format!("{disk} holds {what}, which is not of this volume. It is left as it is"));
@@ -520,7 +624,17 @@ pub fn keys_of(w: &VolumeWant) -> Vec<VersionRef> {
 fn told(id: &Id, revision: u64, r: Result<(VolumeIs, String), String>) -> VolumeState {
     let (state, text) = r.unwrap_or_else(|e| (VolumeIs::Failed, e));
     let encrypted = (state == VolumeIs::Ready).then_some(true);
-    VolumeState { volume: id.clone(), revision, state, text, encrypted, snapshots: None, trim: None }
+    VolumeState {
+        volume: id.clone(),
+        revision,
+        state,
+        text,
+        encrypted,
+        snapshots: None,
+        trim: None,
+        closed: None,
+        copies: None,
+    }
 }
 
 /// The kernel's own disks.
@@ -748,6 +862,7 @@ impl Attached for Nvme {
 mod tests {
     use super::*;
     use crate::rbd::tests::{Machine, Shared, alone, image};
+    use kermanich_proto::backup::BackupSource;
     use kermanich_proto::node::SnapshotRule;
     use kermanich_proto::node::TakeOver;
     use std::{
@@ -797,7 +912,7 @@ mod tests {
                 // One that another machine has made.
                 let there = p.list()?.contains_key(n);
                 if !there {
-                    p.create(n, bytes, "ext4", None)?;
+                    p.create(n, bytes, "ext4", None, None)?;
                 }
             }
             Ok(p)
@@ -869,11 +984,12 @@ mod tests {
             filesystem: "ext4".into(),
             first,
             key,
+            anew: None,
         };
-        VolumeOrder { volume: id(1), revision, want }
+        VolumeOrder { volume: id(1), revision, want, closed_for: None }
     }
     fn release(revision: u64) -> VolumeOrder {
-        VolumeOrder { volume: id(1), revision, want: VolumeWant::Released }
+        VolumeOrder { volume: id(1), revision, want: VolumeWant::Released, closed_for: None }
     }
 
     #[test]
@@ -885,7 +1001,7 @@ mod tests {
             (Ok(Holds::Ours), true, VolumeIs::Ready, 0),
             (Ok(Holds::Ours), false, VolumeIs::Ready, 0),
             (Ok(Holds::Half), true, VolumeIs::Ready, 1),
-            (Ok(Holds::Half), false, VolumeIs::Failed, 0),
+            (Ok(Holds::Half), false, VolumeIs::Missing, 0),
             (Ok(other()), true, VolumeIs::Failed, 0),
             (Ok(other()), false, VolumeIs::Failed, 0),
             (Err("it cannot be read".into()), true, VolumeIs::Failed, 0),
@@ -907,10 +1023,23 @@ mod tests {
     fn ceph(revision: u64, mib: u64, first: bool, over: TakeOver) -> VolumeOrder {
         let key = VersionRef { namespace: id(0), secret: id(1), version: 1 };
         let filesystem = "ext4".into();
-        let (snapshots, take, from) = (None, 0, None);
+        let (snapshots, take, from, anew) = (None, 0, None, None);
         let (is, bytes) = (image(), mib * MIB);
-        let want = VolumeWant::Image { is, bytes, filesystem, first, key, over, snapshots, take, from };
-        VolumeOrder { volume: id(1), revision, want }
+        let backup = None;
+        let want = VolumeWant::Image {
+            is,
+            bytes,
+            filesystem,
+            first,
+            key,
+            over,
+            snapshots,
+            take,
+            from,
+            backup,
+            anew,
+        };
+        VolumeOrder { volume: id(1), revision, want, closed_for: None }
     }
     #[test]
     fn an_image_follows_its_program_and_the_old_machine_lets_go() {
@@ -987,9 +1116,7 @@ mod tests {
         let at = s.snapshots.unwrap()[0];
         let (one, two, good) = (id(1), id(2), Hidden::new(b"good".to_vec()));
         let source = |volume: &Id, at| SnapshotSource { volume: volume.clone(), at, key: None };
-        let make = |mib: u64, from: &SnapshotSource| {
-            a.make_image(&two, "/dev/x", mib * MIB, "ext4", &good, Some(from))
-        };
+        let make = |mib: u64, from: &SnapshotSource| a.make_image(&two, "/dev/x", mib * MIB, &good, from);
         let made = || f.inside.lock().unwrap().contains_key(&name(&two));
         for (mib, from, why) in [
             (100, source(&id(9), at), "not open on this machine"),
@@ -1019,7 +1146,7 @@ mod tests {
             let s = a.order(release(2));
             assert!(s.state == VolumeIs::Failed && s.text.contains("has to end first"), "{}", s.text);
             let gone = VolumeWant::ImageGone { is: image(), over: TakeOver::No };
-            let s = a.order(VolumeOrder { volume: one.clone(), revision: 3, want: gone });
+            let s = a.order(VolumeOrder { volume: one.clone(), revision: 3, want: gone, closed_for: None });
             assert!(s.state == VolumeIs::Failed && s.text.contains("has to end first"), "{}", s.text);
             assert!(w.0.lock().unwrap().image.is_some());
             drop(go);
@@ -1027,6 +1154,46 @@ mod tests {
         });
         assert!(f.inside.lock().unwrap()[&name(&two)].list().unwrap().contains_key(&name(&two)));
         assert_eq!(a.order(release(4)).state, VolumeIs::Released);
+    }
+    /// Neither an older agent nor an order without the backup makes an empty one while its files come back.
+    #[test]
+    fn an_image_that_is_being_filled_never_becomes_an_empty_one() {
+        struct Place(Mutex<Vec<Result<(), String>>>);
+        impl Backups for Place {
+            fn bring(&self, _: &Id, _: &BackupSource, _: &Path) -> Result<(), String> {
+                self.0.lock().unwrap().pop().expect("nobody asks once more")
+            }
+        }
+        let w = alone();
+        let (a, f) = on(&w, 0, "filling", Ok(Holds::Nothing), b"good");
+        let a = a.with(Arc::new(Place(Mutex::new(vec![Ok(()), Err("the place is away".into())]))));
+        let key = VersionRef { namespace: id(8), secret: id(9), version: 1 };
+        let mut o = ceph(1, 100, true, TakeOver::No);
+        if let VolumeWant::Image { backup, .. } = &mut o.want {
+            *backup =
+                Some(BackupSource { volume: id(5), number: 3, snapshot: "a".repeat(64), key, files: 1 });
+        }
+        let made =
+            || f.inside.lock().unwrap().get(&name(&id(1))).is_some_and(|p| !p.list().unwrap().is_empty());
+        let s = a.order(o.clone());
+        assert!(s.state == VolumeIs::Failed && s.text.contains("the place is away") && !made(), "{s:?}");
+        let note = a.dir.join(id(1).as_str());
+        let begun = fs::read(&note).unwrap();
+        let s = a.order(ceph(2, 100, true, TakeOver::No));
+        assert!(s.state != VolumeIs::Ready && !made(), "an order without it: {s:?}");
+        let mut old: serde_json::Value = serde_json::from_slice(&begun).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("filling").is_some());
+        assert!(old["order"]["want"]["Image"].as_object_mut().unwrap().remove("backup").is_some());
+        fs::write(&note, old.to_string()).unwrap();
+        let s = a.state(&id(1));
+        assert!(s.state != VolumeIs::Ready && !made(), "an older agent: {s:?}");
+        assert!(a.round(&id(1), 9000).unwrap().is_none());
+        fs::write(&note, &begun).unwrap();
+        let s = a.state(&id(1));
+        assert!(s.state == VolumeIs::Ready && made(), "{s:?}");
+        assert_eq!(a.state(&id(1)).state, VolumeIs::Ready, "it came once");
+        let note = fs::read_to_string(&note).unwrap();
+        assert!(!note.contains("\"filling\""), "from here on it is like any other: {note}");
     }
     #[test]
     fn an_image_that_was_lost_is_never_made_again_by_an_old_order() {
@@ -1045,6 +1212,80 @@ mod tests {
         assert_eq!(a.state(&id(1)).state, VolumeIs::Missing);
         assert_eq!(f.made.load(Ordering::Relaxed), 1);
     }
+    /// The tables that also bind the stand-ins in the tests of the core. One machine, and what lies in the cloud.
+    struct Case {
+        agent: Cloud<Arc<Fake>, Machine<'static>>,
+        disk: Arc<Fake>,
+        world: &'static Shared,
+        no_key: Arc<std::sync::atomic::AtomicBool>,
+        files: Arc<crate::volumes::tests::Files>,
+        last: Id,
+    }
+    struct Shelf(Arc<std::sync::atomic::AtomicBool>);
+    impl Keys for Shelf {
+        fn key(&self, _: &Id, _: &VersionRef) -> Result<Hidden, String> {
+            let gone = self.0.load(Ordering::Relaxed);
+            if gone { Err("none".into()) } else { Ok(Hidden::new(b"good".to_vec())) }
+        }
+    }
+    impl Case {
+        fn new(n: &str) -> Case {
+            let world: &'static Shared = Box::leak(Box::new(alone()));
+            let (agent, disk) = on(world, 0, n, Ok(Holds::Nothing), b"good");
+            let no_key = Arc::default();
+            let files = Arc::<crate::volumes::tests::Files>::default();
+            let agent = Cloud { keys: Box::new(Shelf(Arc::clone(&no_key))), ..agent }.with(files.clone());
+            Case { agent, disk, world, no_key, files, last: id(1) }
+        }
+    }
+    impl kermanich_proto::cases::Agent for Case {
+        fn act(&mut self, a: &kermanich_proto::cases::Act) -> VolumeState {
+            use kermanich_proto::cases::Act;
+            match a {
+                Act::Hears(o) => {
+                    self.last = o.volume.clone();
+                    return self.agent.order(o.clone());
+                }
+                Act::Loses | Act::LosesAndUpgrades => {
+                    self.disk.now(&id(1), Holds::Nothing);
+                    self.disk.inside.lock().unwrap().clear();
+                    self.disk.open.lock().unwrap().clear();
+                    let mut w = self.world.0.lock().unwrap();
+                    w.image = None;
+                    w.clients.clear();
+                    w.unlock();
+                    if matches!(a, Act::LosesAndUpgrades) {
+                        let mut k = self.agent.known(&self.last).unwrap().unwrap();
+                        (k.full, k.anew) = Default::default();
+                        self.agent.write(&k).unwrap();
+                    }
+                }
+                Act::Restarts => {
+                    let (disk, keys) = (self.disk.clone(), Box::new(Shelf(self.no_key.clone())));
+                    let new = Cloud::new(self.agent.dir.clone(), disk, Machine(self.world, 0), keys);
+                    self.agent = new.unwrap().with(self.files.clone());
+                }
+                Act::Comes(is) => self.files.0.store(!*is, Ordering::Relaxed),
+                Act::Returns => unreachable!("only in the table for local disks"),
+                Act::Used(true) => drop(self.agent.attach(&self.last, &id(50)).unwrap()),
+                Act::Used(false) => drop(self.agent.detach(&id(50)).unwrap()),
+                Act::NoKey(no) => self.no_key.store(*no, Ordering::Relaxed),
+                Act::Full(is) => {
+                    let inside = self.disk.inside.lock().unwrap();
+                    inside.values().for_each(|p| *p.used.lock().unwrap() = if *is { 90 } else { 0 });
+                }
+            }
+            self.agent.state(&self.last)
+        }
+    }
+    #[test]
+    fn answers_as_the_tables_say() {
+        use kermanich_proto::cases::{disks, images, run};
+        for (of, cases) in [("image", images()), ("ebs", disks())] {
+            let wrong = run(cases, |n| Case::new(&format!("{of}-{}", n.replace([' ', ','], "-"))));
+            assert!(wrong.is_empty(), "{of}: {wrong:#?}");
+        }
+    }
     #[test]
     fn an_image_is_given_back_and_deleted() {
         let w = alone();
@@ -1054,7 +1295,7 @@ mod tests {
         assert_eq!(a.order(release(2)).state, VolumeIs::Released);
         assert!(w.0.lock().unwrap().clients.is_empty() && w.0.lock().unwrap().image.is_some());
         let gone = VolumeWant::ImageGone { is: image(), over: TakeOver::No };
-        let s = b.order(VolumeOrder { volume: id(1), revision: 3, want: gone });
+        let s = b.order(VolumeOrder { volume: id(1), revision: 3, want: gone, closed_for: None });
         assert_eq!((s.state, w.0.lock().unwrap().image), (VolumeIs::Destroyed, None), "{}", s.text);
         assert!(!b.has(&id(1)));
     }
@@ -1190,7 +1431,7 @@ mod real_disks {
         fn made(&self) -> (Arc<Lvm>, PathBuf) {
             self.n.begin(&self.dev(), &self.id, &self.key()).unwrap();
             let p = self.open(Within::New).unwrap();
-            p.create(&self.name(), Shares::of(self.bytes).volume(), "ext4", None).unwrap();
+            p.create(&self.name(), Shares::of(self.bytes).volume(), "ext4", None, None).unwrap();
             self.n.complete(&self.dev(), &self.id).unwrap();
             assert_eq!(self.n.holds(&self.dev(), &self.id).unwrap(), Holds::Ours);
             let at = p.mount(&self.name(), "ext4", None).unwrap();
@@ -1430,7 +1671,7 @@ mod real_disks {
                 let look = Look::at(&*p, true).unwrap();
                 most = most.max(look.used);
                 look.make_room(&*p).unwrap();
-                look.tend(&*p, &b.id, rule.as_ref(), now);
+                look.tend(&*p, (&b.id, &name(&b.id)), rule.as_ref(), now);
                 if end.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
@@ -1472,7 +1713,7 @@ mod real_disks {
         let dir = b.dir.join("local");
         fs::create_dir_all(&dir).unwrap();
         let local = Lvm::for_tests(dir.clone());
-        local.create("vol-local", 1 << 28, "ext4", None).unwrap();
+        local.create("vol-local", 1 << 28, "ext4", None, None).unwrap();
         sh(&format!("dmsetup suspend --nolockfs --noflush {}", b.base));
         let begun = std::time::Instant::now();
         let all = local.list();

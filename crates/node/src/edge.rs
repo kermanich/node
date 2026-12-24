@@ -27,7 +27,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     net::Ipv4Addr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -80,6 +80,8 @@ pub struct EdgeProxy {
     wanted: Mutex<Option<Edge>>,
     /// Connections from outside at the same time, for each of the two ports.
     most: u32,
+    /// Where people reach the port for https, if that is another number than here.
+    outside: Option<u16>,
     /// How many Envoy had turned away at the last look.
     turned_away: AtomicU64,
     /// The image of a new proxy is on its way, while the old one still works.
@@ -191,6 +193,7 @@ impl EdgeProxy {
             one: Default::default(),
             wanted: Mutex::default(),
             most: s.edge_connections,
+            outside: s.https_outside,
             turned_away: AtomicU64::new(0),
             coming: Mutex::default(),
             revision: AtomicU64::new(0),
@@ -237,7 +240,7 @@ impl EdgeProxy {
             Ok(d) => d,
             Err(e) => return log!("edge proxy: {e}"),
         };
-        if d.proxied.is_empty() && e.hosts.is_empty() {
+        if d.proxied.is_empty() && idle(&e) {
             return;
         }
         // A proxy that went on without us keeps its work. Nothing changes for callers.
@@ -290,7 +293,7 @@ impl EdgeProxy {
         let (new, mut left) = {
             let st = self.one.lock().await;
             let (new, left) = sort_out(sent.clone(), &self.accepted(&st));
-            if new.hosts.is_empty() && st.accepted.is_none() && !st.damaged {
+            if idle(&new) && st.accepted.is_none() && !st.damaged {
                 // Nothing to serve and nothing to take back, so no proxy is needed.
                 let why: Vec<String> = left.iter().map(|(r, why)| format!("{r}: {why}")).collect();
                 return if why.is_empty() { Ok(()) } else { Err(Not::Refused(why.join("; "))) };
@@ -303,7 +306,7 @@ impl EdgeProxy {
             // The first files, so that it can start.
             let mut st = self.one.lock().await;
             if st.files.is_empty() && !st.damaged {
-                let d = self.draw(&mut st, &Edge { hosts: vec![], ..new.clone() }, n)?;
+                let d = self.draw(&mut st, &Edge { hosts: vec![], proofs: vec![], ..new.clone() }, n)?;
                 self.put(&mut st, &d, |_| true)?;
             }
         }
@@ -398,11 +401,8 @@ impl EdgeProxy {
         self.left.lock().unwrap().clone()
     }
     async fn set_ports(&self, traffic: &Arc<Mutex<Traffic>>, e: &Edge) -> Result<(), String> {
-        let ports = (!e.hosts.is_empty()).then(|| EdgePorts {
-            address: address(),
-            http: e.http_port,
-            https: e.https_port,
-        });
+        let ports =
+            (!idle(e)).then(|| EdgePorts { address: address(), http: e.http_port, https: e.https_port });
         write_json(&self.keep.join("outside"), &ports, 0o600).map_err(|e| e.to_string())?;
         give_ports(traffic, ports).await?;
         self.open.store(ports.is_some(), Ordering::Relaxed);
@@ -693,7 +693,7 @@ impl EdgeProxy {
             let (mut chains, mut rest) = (vec![], h.hosts.clone());
             for c in &h.certificates {
                 // Better one of ours than nobody who answers.
-                if let Some(one) = crate::public::best(&self.keep, c) {
+                if let Some(one) = crate::public::best(&self.keep, &n.secrets, c) {
                     rest.retain(|h| !c.hosts.contains(h));
                     chains.push((c.hosts.clone(), one));
                 }
@@ -710,12 +710,13 @@ impl EdgeProxy {
             }
             certificates.push(names);
         }
-        for (table, hosts) in tables(e, &ports) {
+        for (table, hosts) in tables(e, &ports, self.outside) {
             let stat = if table == PLAIN { "http" } else { "https" };
             d.put(&table, format!("http.{stat}.rds.{table}"), mesh::route_table(&table, &hosts));
         }
         all.extend(edge_listeners(e, &certificates, &n.s.name));
         d.put("lds", "listener_manager.lds".into(), Value::Array(all));
+        self.tell_roots(e);
         Ok(d)
     }
     fn give_ports(&self, st: &mut State, keys: &[String]) -> Result<(), String> {
@@ -874,6 +875,19 @@ impl EdgeProxy {
 
     // ---- certificates ----
 
+    /// What somebody has to trust who calls a page of this machine: the authorities of the installation, then its
+    /// own, if it has signed anything.
+    fn tell_roots(&self, e: &Edge) {
+        if let Err(why) = own_root(&self.keep, &self.ca).and_then(|own| {
+            let all = format!("{}{own}", e.roots);
+            if all.is_empty() || fs::read_to_string(&self.ca).ok().as_ref() == Some(&all) {
+                return Ok(());
+            }
+            write_file(&self.ca, all.as_bytes(), 0o644)
+        }) {
+            log!("proxy: {}: {why}", self.ca.display());
+        }
+    }
     /// Name, certificate and key for these hosts, kept on disk and made again after 60 days.
     fn certificate(&self, hosts: &[String]) -> Result<(String, Vec<u8>, Vec<u8>), String> {
         let id = &hex(&Sha256::digest(hosts.join(" ")))[..16];
@@ -908,8 +922,10 @@ impl EdgeProxy {
             write_file(&key_file, k.serialize_pem().as_bytes(), 0o600)?;
             k
         };
-        if !self.ca.exists() {
-            write_file(&self.ca, p.self_signed(&key)?.pem().as_bytes(), 0o644)?;
+        let own = self.keep.join("ca.crt");
+        if own_root(&self.keep, &self.ca)?.is_empty() {
+            // The same key and name as before, so whoever trusts an older copy of it goes on.
+            write_file(&own, p.self_signed(&key)?.pem().as_bytes(), 0o600)?;
         }
         let ca = Issuer::new(p, key);
         let mut leaf = CertificateParams::new(hosts.to_vec())?;
@@ -919,6 +935,28 @@ impl EdgeProxy {
         leaf.not_after = now + Days::days(90);
         let key = KeyPair::generate()?;
         Ok((leaf.signed_by(&key, &ca)?.pem(), key.serialize_pem()))
+    }
+}
+
+/// The root of this machine alone, or nothing if it has not signed yet. Releases before the common root had it only in
+/// the file for people. It is taken from there once, before that file gets the common one: pages from before are
+/// signed by it, and after the way back to such a release all of them are.
+fn own_root(keep: &Path, people: &Path) -> io::Result<String> {
+    let own = keep.join("ca.crt");
+    match fs::read_to_string(&own) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        r => return r,
+    }
+    if !keep.join("ca.key").exists() {
+        return Ok(String::new());
+    }
+    match fs::read_to_string(people) {
+        Ok(root) => {
+            write_file(&own, root.as_bytes(), 0o600)?;
+            Ok(root)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
     }
 }
 
@@ -998,6 +1036,10 @@ async fn give_ports(traffic: &Arc<Mutex<Traffic>>, ports: Option<EdgePorts>) -> 
     let t = traffic.clone();
     sys::blocking(move || t.lock().unwrap().set_edge(ports)).await
 }
+/// Nothing to serve to the outside.
+fn idle(e: &Edge) -> bool {
+    e.hosts.is_empty() && e.proofs.is_empty()
+}
 /// What Envoy would refuse, or what no caller could reach.
 fn wrong(h: &EdgeHost) -> Option<String> {
     if h.hosts.is_empty() {
@@ -1034,6 +1076,17 @@ fn sort_out(mut new: Edge, old: &Edge) -> (Edge, Left) {
         left.insert("Telemetry".into(), format!("the place for spans {why}"));
         new.tracing.clone_from(&old.tracing);
     }
+    let plain = |t: &str| {
+        (1..=500).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    let named = |h: &str| is_host(h) && !h.starts_with("*.");
+    new.proofs.retain(|p| {
+        let good = named(&p.host) && plain(&p.token) && plain(&p.text);
+        if !good {
+            left.insert(format!("proof for {}", p.host.escape_default()), "it is none".into());
+        }
+        good
+    });
     let (mut seen, mut out) = (BTreeMap::<String, String>::new(), BTreeSet::new());
     let list = new.allow.clone();
     new.hosts.retain_mut(|h| {
@@ -1207,13 +1260,14 @@ const PLAIN: &str = "e-http";
 fn table(h: &EdgeHost) -> String {
     format!("e-{}", &hex(&Sha256::digest(h.hosts.join(" ")))[..16])
 }
-fn tables(e: &Edge, ports: &BTreeMap<String, Port>) -> Vec<(String, Value)> {
+fn tables(e: &Edge, ports: &BTreeMap<String, Port>, outside: Option<u16>) -> Vec<(String, Value)> {
+    let https = outside.unwrap_or(e.https_port);
     let plain = |h: &EdgeHost| {
         let routes = match h.http {
             HttpMode::Redirect => {
                 let mut to = json!({"https_redirect": true});
-                if e.https_port != 443 {
-                    to["port_redirect"] = e.https_port.into();
+                if https != 443 {
+                    to["port_redirect"] = https.into();
                 }
                 json!([{"match": {"prefix": "/"}, "redirect": to}])
             }
@@ -1221,10 +1275,47 @@ fn tables(e: &Edge, ports: &BTreeMap<String, Port>) -> Vec<(String, Value)> {
         };
         json!({"name": h.route, "domains": h.hosts, "routes": routes})
     };
-    let served = e.hosts.iter().filter(|h| h.http != HttpMode::Off).map(plain).collect();
+    let mut served: Vec<Value> = e.hosts.iter().filter(|h| h.http != HttpMode::Off).map(plain).collect();
+    for p in &e.proofs {
+        prove(&mut served, p);
+    }
     let secure =
         |h: &EdgeHost| (table(h), json!([{"name": h.route, "domains": h.hosts, "routes": routes(h, ports)}]));
     std::iter::once((PLAIN.into(), Value::Array(served))).chain(e.hosts.iter().map(secure)).collect()
+}
+/// Puts the answer for an authority before everything else that port 80 says for this name.
+fn prove(served: &mut Vec<Value>, p: &EdgeProof) {
+    let answer = json!({
+        "match": {"path": p.path()},
+        "direct_response": {"status": 200, "body": {"inline_string": p.text}},
+    });
+    let host = p.host.to_ascii_lowercase();
+    // How well a domain fits, as Envoy sees it: the name itself, then the longest `*.`.
+    let fits = |v: &Value| {
+        let all = v["domains"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        let one = |d: &str| {
+            let d = d.to_ascii_lowercase();
+            match d.strip_prefix('*') {
+                Some(end) => host.ends_with(end).then_some(end.len()),
+                None => (d == host).then_some(usize::MAX),
+            }
+        };
+        all.filter_map(one).max()
+    };
+    let best = served.iter().enumerate().filter_map(|(i, v)| Some((fits(v)?, i))).max();
+    let mut routes = vec![answer];
+    match best {
+        Some((usize::MAX, i)) => {
+            if let Some(r) = served[i]["routes"].as_array_mut() {
+                r.splice(0..0, routes);
+            }
+            return;
+        }
+        // A host of its own takes every request from the one with the `*.`, so it has to answer the same.
+        Some((_, i)) => routes.extend(served[i]["routes"].as_array().cloned().unwrap_or_default()),
+        None => {}
+    }
+    served.push(json!({"name": format!("proof-{host}"), "domains": [host], "routes": routes}));
 }
 fn manager(table: &str, https: bool) -> Value {
     let stat = if https { "https" } else { "http" };
@@ -1324,7 +1415,38 @@ mod tests {
         }
     }
     fn edge(hosts: Vec<EdgeHost>) -> Edge {
-        Edge { revision: 1, http_port: 80, https_port: 8444, hosts, tracing: None, allow: None }
+        Edge { revision: 1, http_port: 80, https_port: 8444, hosts, tracing: None, ..Edge::default() }
+    }
+    #[test]
+    fn the_root_from_before_an_upgrade_is_kept() {
+        let d = std::env::temp_dir().join(format!("kermanich-own-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let people = d.join("edge-ca.pem");
+        assert_eq!(own_root(&d, &people).unwrap(), "", "it has signed nothing");
+        fs::write(&people, "common").unwrap();
+        assert_eq!(own_root(&d, &people).unwrap(), "", "what is there is not its own");
+        // As the release before left it.
+        fs::write(d.join("ca.key"), "key").unwrap();
+        fs::write(&people, "machine").unwrap();
+        assert_eq!(own_root(&d, &people).unwrap(), "machine");
+        fs::write(&people, "common machine").unwrap();
+        assert_eq!(own_root(&d, &people).unwrap(), "machine", "taken once, and never again");
+        fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
+    fn a_redirect_leads_to_the_port_that_people_can_reach() {
+        let e = edge(vec![host("a", &["a.y"], &["/"])]);
+        let port = |e: &Edge, outside| {
+            let all = tables(e, &BTreeMap::new(), outside);
+            let plain = &all.iter().find(|t| t.0 == PLAIN).unwrap().1;
+            plain[0]["routes"][0]["redirect"]["port_redirect"].as_u64()
+        };
+        assert_eq!(port(&e, None), Some(8444));
+        assert_eq!(port(&e, Some(8443)), Some(8443));
+        // 443 is what everybody expects, so nothing is said.
+        assert_eq!(port(&e, Some(443)), None);
+        assert_eq!(port(&Edge { https_port: 443, ..e }, None), None);
     }
     #[test]
     fn one_mistake_costs_only_its_own_route() {
@@ -1338,6 +1460,7 @@ mod tests {
                 version: 1,
             },
             chain: String::new(),
+            holder: None,
         };
         let mut chain = host("bad", &["m.y"], &["/"]);
         chain.certificates = vec![twice("m.y"), twice("m.y")];
@@ -1399,6 +1522,57 @@ mod tests {
         assert_eq!(served(Some(&["/shop"])), is("a 1, d 1", "bcd"));
         assert_eq!(served(Some(&["/"])), is("a 1, b 1, d 2", "c"));
         assert_eq!(served(Some(&[])), is("", "abcd"));
+    }
+    #[test]
+    fn a_proof_comes_before_everything_and_takes_nothing_else() {
+        let proof = |host: &str, token: &str| EdgeProof {
+            host: host.into(),
+            token: token.into(),
+            text: format!("{token}.thumb"),
+        };
+        let mut e = edge(vec![
+            host("exact", &["shop.example.com"], &["/"]),
+            host("wild", &["*.example.com"], &["/", "/api/"]),
+            EdgeHost { http: HttpMode::Off, ..host("off", &["quiet.example.com"], &["/"]) },
+        ]);
+        e.hosts[1].http = HttpMode::Serve;
+        let of = |e: &Edge| match tables(e, &BTreeMap::new(), None).swap_remove(0) {
+            (name, Value::Array(all)) if name == PLAIN => all,
+            x => panic!("{x:?}"),
+        };
+        let before = of(&e);
+        e.proofs = vec![
+            proof("shop.example.com", "a"),
+            proof("Shop.example.com", "b"),
+            proof("other.example.com", "c"),
+            proof("quiet.example.com", "d"),
+            proof("example.net", "e"),
+        ];
+        assert_eq!(sort_out(e.clone(), &Edge::default()), (e.clone(), Left::new()));
+        let after = of(&e);
+        let named = |d: &str| after.iter().find(|v| v["domains"][0] == d).unwrap_or_else(|| panic!("{d}"));
+        let routes = |d: &str| named(d)["routes"].as_array().unwrap().clone();
+        let shop = routes("shop.example.com");
+        assert_eq!(shop.len(), 3, "two orders for one name, and what was there");
+        assert_eq!(shop[0]["match"], json!({"path": "/.well-known/acme-challenge/b"}));
+        assert_eq!(shop[0]["direct_response"]["body"]["inline_string"], "b.thumb");
+        assert!(shop[2]["redirect"].is_object());
+        // The name goes on with what the `*.` answers.
+        let wild = before[1]["routes"].as_array().unwrap();
+        assert_eq!(routes("other.example.com")[1..], wild[..]);
+        assert_eq!(routes("*.example.com"), *wild);
+        // Nothing but the proof where port 80 is closed, and where there is no route. The first one also fits the
+        // `*.`, which answers for it on port 80 already.
+        assert_eq!(routes("quiet.example.com").len(), 1 + wild.len());
+        assert_eq!(routes("example.net").len(), 1);
+        for (host, token) in [("a b", "a"), ("a.example", "../a"), ("*.example.com", "a"), ("a.example", "")]
+        {
+            // Only the wrong one is left out.
+            let proofs = vec![proof("example.net", "e"), proof(host, token)];
+            let (kept, left) = sort_out(Edge { proofs, ..e.clone() }, &Edge::default());
+            assert_eq!((kept.proofs, left.len()), (vec![proof("example.net", "e")], 1), "{host} {token}");
+        }
+        assert!(!idle(&Edge { hosts: vec![], ..e }));
     }
     #[test]
     fn copies_come_first_and_go_last() {

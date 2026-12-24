@@ -1,7 +1,9 @@
 //! How this machine became a node, the key that it proves, and which core it listens to.
 use crate::{log, net, node::Node, settings::Settings, sys, tunnel, vault};
 use kermanich_hold::plan::{read_json, write_json};
+use kermanich_proto::disk::COPIES;
 use kermanich_proto::{
+    backup::BACKS_UP,
     cluster::node_code,
     join::*,
     node::*,
@@ -157,9 +159,11 @@ pub fn hello(s: &Settings, key: Option<&SecretKey>, locked: Option<&str>) -> Hel
         key: key.map(SecretKey::public),
         features: crate::bundle::ABLE
             .into_iter()
-            .chain([SNAPSHOTS, EBS, MOVES, SPEAKS_BGP, LOOKED_AFTER, CONNECTS])
+            .chain([SNAPSHOTS, ANEW, EBS, MOVES, SPEAKS_BGP, WAYS_OUT, LOOKED_AFTER, CONNECTS, PROVES])
+            .chain(s.mode.is_test().then_some(COPIES))
             .chain(crate::luks::can_encrypt().then_some(ENCRYPTS))
             .chain(crate::rbd::can_use().then_some(CEPH))
+            .chain(crate::backups::can().then_some(BACKS_UP))
             .map(String::from)
             .collect(),
         tunnel_key: tunnel::public_key(&s.data).unwrap_or_else(|e| {

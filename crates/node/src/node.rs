@@ -1,5 +1,7 @@
 //! The agent: what is on disk, one worker per copy, and the real machine behind them.
+use crate::trial::Trial;
 use crate::{
+    backups::Bring,
     changes::{Change, Changes},
     checks,
     copy::{Held, Host, Kept, Msg, Step, Trouble, Worker},
@@ -86,6 +88,7 @@ pub struct Node {
     pub secrets: Arc<Secrets>,
     pub identity: Identity,
     pub volumes: Arc<Volumes<Lvm>>,
+    pub trial: Arc<Trial>,
     /// Disks of the cloud. A volume is either here or there.
     pub cloud: Arc<Cloud<Nvme, Programs>>,
     pub traffic: Arc<Mutex<Traffic>>,
@@ -97,8 +100,11 @@ pub struct Node {
     pub desk: crate::updates::Desk,
     pub trims: crate::trim::Trims,
     pub fall: crate::ups::Fall,
+    pub backups: crate::backups::Desk,
+    bring: Arc<Bring>,
     changes: Arc<Changes>,
     pub names: Names,
+    pub doors: Arc<crate::ways::Doors>,
     pub out: Outbox,
     pub edge: EdgeProxy,
     pub moves: Arc<Moves>,
@@ -139,6 +145,7 @@ impl Node {
         let moves = Arc::new(Moves::new(&s.data)?);
         traffic.set_speakers_quietly(moves.speakers());
         let front = traffic.front.clone();
+        let doors = traffic.doors.clone();
         let traffic = Arc::new(Mutex::new(traffic));
         let courier = s.courier();
         let cores = Cores::new(&s.data)?;
@@ -148,31 +155,44 @@ impl Node {
         let locked = cores.key.as_ref().err().or(secrets.trouble()).cloned();
         let locked = locked.or_else(|| vault::locked(&s.data));
         let secrets = Arc::new(secrets);
+        let bring = Arc::new(Bring::new(&s, secrets.clone()));
+        let trial = Arc::new(Trial::new(s.mode.clone(), &s.data));
         let freed = read_json(&s.data.join("slots")).unwrap_or_default().unwrap_or_default();
         Ok(Arc::new(Node {
             images: Images::new(s.data.join("images"), &s.plain_http, images::beside_us())?,
             identity: Identity::default(),
-            cloud: Arc::new(Cloud::new(
-                s.data.join("cloud-volumes"),
-                Nvme::new(s.run.join("volumes")),
-                Programs,
-                Box::new(Shelf { dir: s.data.join("volume-keys"), secrets: secrets.clone() }),
-            )?),
-            volumes: Arc::new(Volumes::new(
-                s.data.join("volumes"),
-                Lvm::new(&s),
-                Box::new(Shelf { dir: s.data.join("volume-keys"), secrets: secrets.clone() }),
-            )?),
+            cloud: Arc::new(
+                Cloud::new(
+                    s.data.join("cloud-volumes"),
+                    Nvme::new(s.run.join("volumes")),
+                    Programs,
+                    Box::new(Shelf { dir: s.data.join("volume-keys"), secrets: secrets.clone() }),
+                )?
+                .with(bring.clone()),
+            ),
+            volumes: Arc::new(
+                Volumes::new(
+                    s.data.join("volumes"),
+                    Lvm::new(&s),
+                    Box::new(Shelf { dir: s.data.join("volume-keys"), secrets: secrets.clone() }),
+                    trial.clone(),
+                )?
+                .with(bring.clone()),
+            ),
+            trial,
             secrets,
             pool: Mutex::default(),
             care: Mutex::default(),
             desk: crate::updates::Desk::new(&s.data),
             trims: crate::trim::Trims::new(&s.data, &s.node),
             fall: crate::ups::Fall::new(&s.run),
+            backups: Default::default(),
+            bring,
             changes: Changes::new(traffic.clone()),
             traffic,
             front,
             names,
+            doors,
             out: Outbox::default(),
             edge: EdgeProxy::new(&s)?,
             moves,
@@ -488,6 +508,8 @@ impl Node {
         }
     }
     pub async fn volume(self: &Arc<Self>, o: VolumeOrder) {
+        self.bring.note(&o);
+        self.backups.leaves(&o.volume, &o.want);
         if let VolumeWant::Exists { key: Some(k), from, .. } = &o.want {
             let of_source = from.as_ref().and_then(|f| f.key.as_ref());
             let all: Vec<VersionRef> = [Some(k), of_source].into_iter().flatten().cloned().collect();
@@ -498,11 +520,32 @@ impl Node {
             self.volume_keys(&o.volume, &keys).await;
         }
         let (v, c) = (self.volumes.clone(), self.cloud.clone());
-        let s = sys::blocking(move || match &o.want {
-            VolumeWant::Exists { .. } | VolumeWant::Trashed | VolumeWant::Destroyed => v.order(o),
+        let (id, revision, fills) = (o.volume.clone(), o.revision, o.want.backup().is_some());
+        let work = sys::blocking(move || match &o.want {
+            VolumeWant::Exists { .. }
+            | VolumeWant::Trashed
+            | VolumeWant::Destroyed
+            | VolumeWant::Captured { .. }
+            | VolumeWant::Copy { .. }
+            | VolumeWant::Base { .. }
+            | VolumeWant::CopyGone { .. } => v.order(o),
             _ => c.order(o),
-        })
-        .await;
+        });
+        let news = async {
+            let mut said = String::new();
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let waits = self.bring.waits(&id);
+                if waits != said {
+                    said.clone_from(&waits);
+                    self.out.send(FromNode::Filling { volume: id.clone(), revision, waits });
+                }
+            }
+        };
+        let s = tokio::select! {
+            s = work => s,
+            () = news, if fills => unreachable!("it only talks"),
+        };
         if matches!(s.state, VolumeIs::Destroyed | VolumeIs::Released) {
             let _ = fs::remove_file(self.s.data.join("volume-keys").join(s.volume.as_str()));
         }

@@ -15,7 +15,7 @@
 //! own. So of two that come at the same moment, at least one sees the other.
 use crate::{log, luks::KeyFile, sys};
 use kermanich_proto::{
-    node::{CephImage, TakeOver},
+    node::{CephImage, TAKEN, TakeOver},
     secrets::Hidden,
 };
 use serde::{Deserialize, Serialize};
@@ -238,9 +238,7 @@ pub fn take(
             return Ok(Taken::Here(m));
         }
         if !t.idle {
-            return Err(
-                "the image was taken away from this machine, and the program can no longer write".into()
-            );
+            return Err(format!("{TAKEN}, and the program can no longer write"));
         }
         // It is too small, or it no longer works, or nobody wrote down that it is here.
         (t.close)()?;
@@ -711,6 +709,10 @@ pub mod tests {
         told: [Option<(u64, bool)>; 4],
     }
     impl World {
+        /// The image went, and with it its lock. The notes are beside it.
+        pub fn unlock(&mut self) {
+            self.lock = None;
+        }
         fn below(&mut self, n: u64) -> u64 {
             self.seed ^= self.seed << 13;
             self.seed ^= self.seed >> 7;

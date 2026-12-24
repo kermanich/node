@@ -70,8 +70,8 @@ pub struct Images {
     /// Without a login. It keeps its tokens, so a pull with a login never uses it.
     client: Client,
     plain_http: Vec<String>,
-    /// Images that came with the programs, as an OCI layout in one file. It may be missing.
-    own: PathBuf,
+    /// Images that came with the programs, each file an OCI layout. They may be missing.
+    own: Vec<PathBuf>,
     /// One pull per image at a time.
     busy: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -90,18 +90,21 @@ fn plain(d: &str) -> Option<&str> {
 fn digest_hex(d: &str) -> Option<&str> {
     (d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(d)
 }
+const PROCESSOR: &str = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
 fn platform(l: &[ImageIndexEntry]) -> Option<String> {
-    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
     let fits = |e: &&ImageIndexEntry| {
-        e.platform.as_ref().is_some_and(|p| p.os.to_string() == "linux" && p.architecture.to_string() == arch)
+        e.platform
+            .as_ref()
+            .is_some_and(|p| p.os.to_string() == "linux" && p.architecture.to_string() == PROCESSOR)
     };
     l.iter().find(fits).map(|e| e.digest.clone())
 }
 
-/// Where `kermanich setup` puts the images of a release: beside the programs.
-pub fn beside_us() -> PathBuf {
+/// Where `kermanich setup` puts images: beside the programs. Ours, and the one of the proxy, which `kermanich release
+/// get` fetched for machines without internet.
+pub fn beside_us() -> Vec<PathBuf> {
     let us = std::env::current_exe().unwrap_or_default();
-    us.parent().unwrap_or(Path::new("/")).join("images.tar")
+    ["images.tar", "proxy.tar"].map(|n| us.parent().unwrap_or(Path::new("/")).join(n)).into()
 }
 /// The largest part of an image in that file. It is read into memory.
 const OWN: u64 = 64 << 20;
@@ -222,7 +225,7 @@ fn refused(e: &OciDistributionError) -> bool {
 }
 
 impl Images {
-    pub fn new(dir: PathBuf, plain_http: &[String], own: PathBuf) -> io::Result<Images> {
+    pub fn new(dir: PathBuf, plain_http: &[String], own: Vec<PathBuf>) -> io::Result<Images> {
         for d in ["ready", "layers"] {
             fs::create_dir_all(dir.join(d))?;
         }
@@ -278,10 +281,7 @@ impl Images {
         }
         let mut i = self.pull(&client, &auth, image).await.map_err(|e| {
             let (code, text) = failure(image, login, e);
-            // Ours come with the programs, so somebody will ask why they are not here.
-            let ours = image.starts_with("ghcr.io/kermanich/");
-            let also = format!("{text}. It is not in {} either", self.own.display());
-            (code, if ours { also } else { text })
+            (code, also(image, &self.own, text))
         })?;
         i.private = login.iter().map(|l| l.secret.clone()).collect();
         write(&i)?;
@@ -305,12 +305,15 @@ impl Images {
     }
     /// From the file that came with the programs. A damaged one is no reason to give up: the registry has the same.
     async fn own(&self, digest: &str) -> Option<Vec<u8>> {
-        let (file, d) = (self.own.clone(), digest.to_owned());
-        let b = sys::blocking(move || own_blob(&file, &d)).await;
-        b.unwrap_or_else(|e| {
-            log!("{}: {e}", self.own.display());
-            None
-        })
+        for file in &self.own {
+            let (f, d) = (file.clone(), digest.to_owned());
+            match sys::blocking(move || own_blob(&f, &d)).await {
+                Ok(None) => {}
+                Ok(b) => return b,
+                Err(e) => log!("{}: {e}", file.display()),
+            }
+        }
+        None
     }
     async fn own_manifest(&self, image: &str) -> Option<OciImageManifest> {
         let b = self.own(&format!("sha256:{}", digest(image)?)).await?;
@@ -323,7 +326,13 @@ impl Images {
     async fn pull(&self, client: &Client, auth: &RegistryAuth, image: &str) -> Result<Image, Failed> {
         let name: Reference = image.parse().map_err(|e| format!("{e}"))?;
         let m = match self.own_manifest(image).await {
-            Some(m) => m,
+            // The rest may come from the registry. The client answers its question for a token only if it was told a login
+            // for it, also when that is the login of nobody. It learns one with a manifest, and here none is asked for.
+            // This only notes it, and asks nobody.
+            Some(m) => {
+                client.store_auth_if_needed(name.resolve_registry(), auth).await;
+                m
+            }
             None => client.pull_image_manifest(&name, auth).await?.0,
         };
         if m.config.size > 8 << 20 || m.layers.len() > 500 {
@@ -471,6 +480,21 @@ impl Images {
         Ok(())
     }
 }
+/// Ours come with the programs, so somebody will ask why they are not here.
+fn also(image: &str, own: &[PathBuf], text: String) -> String {
+    // Its registry has only the base of the one that a release brings.
+    let postgres = image.starts_with("docker.io/library/postgres@");
+    if !postgres && !image.starts_with("ghcr.io/kermanich/") && image != crate::settings::ENVOY {
+        return text;
+    }
+    let files: Vec<String> = own.iter().map(|f| f.display().to_string()).collect();
+    let text = format!("{text}. It is not in {} either", files.join(" or "));
+    if !postgres {
+        return text;
+    }
+    text + ". A production database has its image from a release, so this machine may not be upgraded yet, or already \
+            have a newer one"
+}
 /// Why a pull did not work, and whether the registry said no to who we are.
 struct Failed {
     text: String,
@@ -487,6 +511,14 @@ impl From<OciDistributionError> for Failed {
     }
 }
 fn failure(image: &str, login: Option<&Login>, e: Failed) -> Why {
+    // What `oci-client` says when `platform` finds nothing. A login or another name would not help.
+    if e.text.contains("no entry found in image index") {
+        let text = format!(
+            "{image} exists, but not for the processor of this machine (linux/{PROCESSOR}). Build it for \
+             linux/{PROCESSOR} as well, or take an image that has it"
+        );
+        return ("ImageForOtherProcessor", text);
+    }
     let gone = ["404", "NAME_UNKNOWN", "MANIFEST_UNKNOWN", "not found"].iter().any(|s| e.text.contains(s));
     let hint = match login {
         _ if !e.refused && !gone => "",
@@ -568,7 +600,7 @@ mod tests {
         crate::tls();
         let dir = std::env::temp_dir().join(format!("kerm-images-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let im = Images::new(dir.clone(), &[], dir.join("none")).unwrap();
+        let im = Images::new(dir.clone(), &[], vec![dir.join("none")]).unwrap();
         for l in ["base", "a", "b"] {
             fs::create_dir(im.layer(l)).unwrap();
         }
@@ -585,6 +617,39 @@ mod tests {
         im.clean(&used, Duration::ZERO, || false).unwrap();
         assert!(!dir.join("ready/ib").exists() && !im.layer("b").exists());
         assert!(dir.join("ready/ia").exists() && im.layer("a").exists() && im.layer("base").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn an_image_for_other_processors_says_so() {
+        use sha2::Digest;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::tls();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        let kind = "application/vnd.oci.image.index.v1+json";
+        let index = serde_json::json!({"schemaVersion": 2, "mediaType": kind, "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 2,
+            "digest": format!("sha256:{}", "d".repeat(64)), "platform": {"architecture": "s390x", "os": "linux"},
+        }]})
+        .to_string();
+        let image = format!("{at}/a@sha256:{}", hex(&sha2::Sha256::digest(&index)));
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{index}",
+            index.len()
+        );
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let _ = s.read(&mut [0u8; 4096]).await;
+                let _ = s.write_all(answer.as_bytes()).await;
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("kerm-other-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let im = Images::new(dir.clone(), &[at], vec![dir.join("none")]).unwrap();
+        let (code, why) = im.get(&image, None).await.unwrap_err();
+        assert_eq!(code, "ImageForOtherProcessor", "{why}");
+        assert!(why.contains(&format!("linux/{PROCESSOR}")) && !why.contains("login"), "{why}");
         fs::remove_dir_all(dir).unwrap();
     }
     /// A registry that says little in the manifest and then sends without end.
@@ -637,7 +702,7 @@ mod tests {
             }
         });
         let dir = std::env::temp_dir().join(format!("kerm-endless-{}", std::process::id()));
-        let images = Images::new(dir.clone(), std::slice::from_ref(&at), dir.join("none")).unwrap();
+        let images = Images::new(dir.clone(), std::slice::from_ref(&at), vec![dir.join("none")]).unwrap();
         let bad = format!("{at}/endless/a@sha256:{}", "d".repeat(64));
         for (image, most) in [(good, 8 << 20), (bad, 24 << 20)] {
             sent.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -650,7 +715,8 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     /// Asks for a name and a password, and gives a token for them at an address of its own, or takes them
-    /// directly under `/basic/`. Counts what was sent without either.
+    /// directly under `/basic/`. Counts what was sent without either. With an empty password everybody gets a token who
+    /// asks for the right to pull `library/postgres`, as Docker Hub does it for public images.
     async fn private_registry(password: String, blobs: HashMap<String, String>) -> String {
         use base64::Engine;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -658,6 +724,7 @@ mod tests {
         let at = l.local_addr().unwrap().to_string();
         let own = at.clone();
         let good = base64::engine::general_purpose::STANDARD.encode(format!("me:{password}"));
+        let public = password.is_empty();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = l.accept().await {
                 let mut b = vec![0; 8192];
@@ -666,7 +733,8 @@ mod tests {
                 let path = ask.split(' ').nth(1).unwrap_or("").to_owned();
                 let basic = ask.contains(&format!("Basic {good}"));
                 let (code, head, body) = if path.starts_with("/token") {
-                    if basic {
+                    let asked = path.replace("%3A", ":").replace("%2F", "/");
+                    if basic || public && asked.contains("scope=repository:library/postgres:pull") {
                         (200, String::new(), r#"{"token":"for-this-one"}"#.into())
                     } else {
                         (401, String::new(), "{}".to_owned())
@@ -722,7 +790,7 @@ mod tests {
         for (i, way) in ["token", "basic"].iter().enumerate() {
             let dir = std::env::temp_dir().join(format!("kerm-private-{i}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
-            let im = Images::new(dir.clone(), std::slice::from_ref(&at), dir.join("none")).unwrap();
+            let im = Images::new(dir.clone(), std::slice::from_ref(&at), vec![dir.join("none")]).unwrap();
             let image = format!("{at}/{way}/a@{d}");
             let (code, why) = im.get(&image, None).await.unwrap_err();
             assert!(code == "ImageRefused" && why.contains("pod.logins"), "{code} {why}");
@@ -804,7 +872,7 @@ mod tests {
         for missing in ["", "config", "manifest", "index", "good"] {
             let (file, d) = (dir.join("images.tar"), dir.join(format!("i-{missing}")));
             let name = release(&file, missing);
-            let im = Images::new(d, std::slice::from_ref(&at), file).unwrap();
+            let im = Images::new(d, std::slice::from_ref(&at), vec![dir.join("none"), file]).unwrap();
             let r = im.get(&format!("{at}/kermanich/hello@{name}"), None).await;
             match missing {
                 "" => assert_eq!(r.unwrap().config.user, "10001:10001"),
@@ -812,6 +880,39 @@ mod tests {
             }
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+    /// Our image of PostgreSQL: its manifest lies in the file of the release, and what we do not hand out comes from the
+    /// registry. No manifest is asked for there, and still it wants a token.
+    #[tokio::test]
+    async fn what_the_release_lacks_comes_from_a_registry_that_wants_a_token() {
+        use sha2::Digest;
+        crate::tls();
+        let dir = std::env::temp_dir().join(format!("kerm-half-own-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config =
+            r#"{"config":{"User":"10001:10001"},"rootfs":{"type":"layers","diff_ids":[]}}"#.to_owned();
+        let d = format!("sha256:{}", hex(&sha2::Sha256::digest(&config)));
+        let at = private_registry(String::new(), HashMap::from([(d, config)])).await;
+        let file = dir.join("images.tar");
+        let name = release(&file, "config");
+        let im = Images::new(dir.join("i"), std::slice::from_ref(&at), vec![file]).unwrap();
+        let of = async |repository: &str| im.get(&format!("{at}/{repository}@{name}"), None).await;
+        assert!(of("library/other").await.is_err(), "the token is for one repository");
+        assert_eq!(of("library/postgres").await.unwrap().config.user, "10001:10001");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn who_has_an_image_of_ours_is_told() {
+        let own = [PathBuf::from("/opt/images.tar")];
+        let of = |i: &str| also(&format!("{i}@sha256:00"), &own, "not found".into());
+        assert_eq!(of("docker.io/library/nginx"), "not found");
+        assert_eq!(of("ghcr.io/kermanich/hello"), "not found. It is not in /opt/images.tar either");
+        let postgres = of("docker.io/library/postgres");
+        assert!(
+            postgres.contains("/opt/images.tar") && postgres.contains("not be upgraded yet"),
+            "{postgres}"
+        );
     }
     #[test]
     fn the_closest_login_is_taken() {

@@ -9,6 +9,7 @@ use crate::{
     moving::Speakers,
     neighbours::{Far, Here, Standing},
     net, sys, tunnel,
+    ways::{self, Answer, Doors, Noted},
 };
 use kermanich_hold::plan::{read_json, write_file, write_json};
 use kermanich_model::Id;
@@ -26,7 +27,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, RwLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Names that the resolver answers. Shared with it.
@@ -76,6 +77,10 @@ pub struct Traffic {
     #[cfg(test)]
     refuses: bool,
     pub front: Arc<Mutex<Front>>,
+    /// Which names copies here may go to. For the resolver.
+    pub doors: Arc<Doors>,
+    /// What the resolver told them.
+    noted: Noted,
     edge: Option<EdgePorts>,
     speakers: Speakers,
     node: Id,
@@ -218,6 +223,7 @@ pub struct Picture<'a> {
     pub speakers: &'a Speakers,
     /// Ports of services that Envoy serves now, and where it listens for them.
     pub proxied: &'a Proxied,
+    pub noted: &'a Noted,
 }
 pub type Proxied = BTreeMap<(Id, u16), u16>;
 
@@ -510,6 +516,12 @@ impl Traffic {
             serial: std::process::id().into(),
             now: String::new(),
             front: Arc::default(),
+            doors: Arc::default(),
+            // For uploads that go on while this agent starts anew. Not to know it opens nothing.
+            noted: read_json(&run.join("ways-out")).unwrap_or_else(|e| {
+                log!("what copies were told about names outside cannot be read: {e}. They have to ask again");
+                None
+            }).unwrap_or_default(),
         };
         t.show();
         Ok(t)
@@ -521,6 +533,49 @@ impl Traffic {
             services: self.revision(),
             network: self.network.revision,
         };
+        // Without a state that we can read nobody may learn a new way.
+        let (known, nothing) = (!self.damaged && !self.blind, NetworkState::default());
+        self.doors.set(if known { &self.network } else { &nothing }, &self.own);
+    }
+    /// The resolver is about to give these answers. Ends when the ways are open.
+    pub fn told(&mut self, answers: &[Answer]) -> Result<(), String> {
+        if self.damaged || self.blind {
+            return Ok(());
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let before = self.noted.open(&self.network, &self.own);
+        let even = !self.behind && self.ruleset("") == self.now;
+        let mut news = false;
+        for a in answers {
+            // It may have changed since the question.
+            let Some((_, program)) = self.own.values().find(|o| o.0 == a.copy).cloned() else { continue };
+            if self.network.ways_out.iter().any(|w| w.from == program && w.host == a.host) {
+                news |= self.noted.learn(&program, a, now);
+            }
+        }
+        let after = self.noted.open(&self.network, &self.own);
+        if news && let Err(e) = write_json(&self.rules.with_file_name("ways-out"), &self.noted, 0o600) {
+            log!("cannot write down what copies were told about names outside: {e}");
+        }
+        if after == before {
+            return Ok(());
+        }
+        // One more in the set costs little. The whole table takes its time, so it is only for the rest.
+        let new: Vec<String> = after.difference(&before).map(ways::element).collect();
+        if even && before.is_subset(&after) && self.add(&new) {
+            self.now = self.ruleset("");
+            return Ok(());
+        }
+        self.apply()
+    }
+    /// Whether the kernel has them now.
+    fn add(&mut self, new: &[String]) -> bool {
+        let l = format!("inet kermanich asked {{ {} }}", new.join(", "));
+        self.line(&format!("add element {l}\n")).is_ok()
+            && (0..20).any(|n| {
+                std::thread::sleep(Duration::from_millis(n));
+                sys::run("nft", &["get", "element", &l]).is_ok()
+            })
     }
     pub fn revision(&self) -> u64 {
         self.services.as_ref().map_or(0, |s| s.revision)
@@ -766,6 +821,7 @@ impl Traffic {
             edge: self.edge,
             speakers: &self.speakers,
             proxied: &self.proxied,
+            noted: &self.noted,
         };
         ruleset(&p, comment)
     }
@@ -791,6 +847,9 @@ impl Traffic {
         sys::run("nft", &["--terse", "list", "table", "inet", "kermanich"]).is_ok_and(|t| t.contains(&mark))
     }
     fn send(&mut self, file: &std::path::Path) -> Result<(), String> {
+        self.line(&format!("include \"{}\"\n", file.display()))
+    }
+    fn line(&mut self, line: &str) -> Result<(), String> {
         if self.nft.as_mut().is_none_or(|c| !matches!(c.try_wait(), Ok(None))) {
             let c = Command::new("nft")
                 .arg("-i")
@@ -802,7 +861,6 @@ impl Traffic {
                 .map_err(|e| format!("cannot run nft: {e}"))?;
             self.nft = Some(c);
         }
-        let line = format!("include \"{}\"\n", file.display());
         let to = self.nft.as_mut().and_then(|c| c.stdin.as_mut()).ok_or("nft has no input")?;
         to.write_all(line.as_bytes()).map_err(|e| format!("nft: {e}"))
     }
@@ -952,8 +1010,16 @@ mod tests {
             let (network, speakers) =
                 (NetworkState { enforce, ..NetworkState::default() }, &Speakers::default());
             let proxied = &Proxied::new();
-            let p =
-                Picture { services: &[], view, network: &network, own: &own, edge: None, speakers, proxied };
+            let p = Picture {
+                services: &[],
+                view,
+                network: &network,
+                own: &own,
+                edge: None,
+                speakers,
+                proxied,
+                noted: &Noted::default(),
+            };
             ruleset(&p, "x")
         };
         for a in [outside, meta, meta6] {
@@ -986,8 +1052,16 @@ mod tests {
         let rules = |local: &BTreeMap<Id, Local>, proxied: &Proxied| {
             let view = View { local, far: &BTreeMap::new(), node: &me, known: None };
             let speakers = &Speakers::default();
-            let p =
-                Picture { services: &l, view, network: &network, own: &own, edge: None, speakers, proxied };
+            let p = Picture {
+                services: &l,
+                view,
+                network: &network,
+                own: &own,
+                edge: None,
+                speakers,
+                proxied,
+                noted: &Noted::default(),
+            };
             ruleset(&p, "x")
         };
         let r = rules(&BTreeMap::new(), &none);

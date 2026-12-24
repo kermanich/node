@@ -28,6 +28,9 @@ pub struct Settings {
     pub envoy: String,
     /// `edgeConnections`: how many connections from outside the proxy takes at once, for each of its ports.
     pub edge_connections: u32,
+    /// Where people reach the port for https, if something before this machine gives it another number: `kermanich dev`
+    /// says so here. Only redirects from http need it.
+    pub https_outside: Option<u16>,
     /// Under which other nodes reach this one, if it is not the one that leads to the core.
     pub address: Option<Ipv4Addr>,
     /// `reserve: {cpu: 500m, memory: 2Gi}`: what the system and the core keep, instead of our guess.
@@ -127,6 +130,10 @@ impl Settings {
             Some(Value::Int(n @ 100..=100_000)) => *n as u32,
             Some(_) => return Err("node.yaml: `edgeConnections` is a number from 100 to 100000".into()),
         };
+        let https_outside = match std::env::var("KERMANICH_HTTPS_OUTSIDE") {
+            Err(_) => None,
+            Ok(p) => Some(p.parse().map_err(|_| format!("KERMANICH_HTTPS_OUTSIDE: `{p}` is not a port"))?),
+        };
         let closed = match own.get("programs") {
             None | Some(Value::Null) => false,
             Some(v) => !v.as_bool().ok_or("node.yaml: `programs` is true or false")?,
@@ -153,6 +160,7 @@ impl Settings {
             volume_group: text(&own, "volumeGroup"),
             envoy: text(&own, "envoyImage").unwrap_or_else(|| ENVOY.into()),
             edge_connections,
+            https_outside,
             address,
             unknown,
             joined: None,

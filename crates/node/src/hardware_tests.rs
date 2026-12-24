@@ -155,18 +155,24 @@ fn disks_and_what_they_do_not_say() {
     b.smartctl(8, &bad);
     let s = known(&e.look(T + 4 * DISKS_EVERY).disks[0].state);
     assert_eq!(s.failing, ["its spare room is used up", "it can only be read"]);
+    // A disk of a cloud, as EBS answers: it knows no spare room, and that is not "none is left".
+    let cloud = NVME.replace("\"available_spare\":100", "\"available_spare\":0");
+    let cloud = cloud.replace("\"available_spare_threshold\":10", "\"available_spare_threshold\":0");
+    b.smartctl(0, &cloud);
+    let s = known(&e.look(T + 5 * DISKS_EVERY).disks[0].state);
+    assert_eq!((s.spare, s.failing.len()), (None, 0));
     // Bits 0 to 2 are no answer. It was known before, so somebody should hear of it.
     b.smartctl(2, r#"{"smartctl":{"messages":[{"string":"Smartctl open device failed: No such device"}]}}"#);
-    let d = e.look(T + 5 * DISKS_EVERY).disks.remove(0);
+    let d = e.look(T + 6 * DISKS_EVERY).disks.remove(0);
     assert!(matches!(&d.state, Measured::Missing(w) if w.contains("No such device")) && d.known, "{d:?}");
     assert_eq!(d.serial, "S1", "whoever looks for it needs that now");
     // A dead disk leaves the bus. It is not well because of that, until the machine starts without it.
     fs::remove_file(b.dir.join("sys/block/nvme0n1")).unwrap();
-    let d = e.look(T + 5 * DISKS_EVERY + 1).disks.remove(0);
+    let d = e.look(T + 6 * DISKS_EVERY + 1).disks.remove(0);
     assert!(matches!(&d.state, Measured::Missing(w) if w.contains("no longer has it")) && d.known, "{d:?}");
     assert_eq!(d.serial, "S1");
     b.put("proc/sys/kernel/random/boot_id", "two");
-    assert_eq!(e.look(T + 6 * DISKS_EVERY).disks, []);
+    assert_eq!(e.look(T + 7 * DISKS_EVERY).disks, []);
 }
 #[test]
 fn an_old_disk() {

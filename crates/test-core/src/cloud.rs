@@ -53,8 +53,9 @@ pub async fn disk(c: &Arc<Core>) {
             filesystem: "ext4".into(),
             first,
             key: VersionRef { secret: volume.clone(), ..what.clone() },
+            anew: None,
         };
-        VolumeOrder { volume: volume.clone(), revision, want }
+        VolumeOrder { volume: volume.clone(), revision, want, closed_for: None }
     };
     let is = async |v: &Id, state: VolumeIs, revision: u64| {
         c.until(&format!("volume {state:?} {revision}"), 60, |s| {
@@ -95,7 +96,8 @@ pub async fn disk(c: &Arc<Core>) {
     assert!((1300..=1484).contains(&size), "{out}");
 
     // It is let go of only when the program has ended.
-    let release = |revision| VolumeOrder { volume: v.clone(), revision, want: VolumeWant::Released };
+    let release =
+        |revision| VolumeOrder { volume: v.clone(), revision, want: VolumeWant::Released, closed_for: None };
     c.volume(release(3));
     let s = is(&v, VolumeIs::Failed, 3).await;
     assert!(s.text.contains("still uses it"), "{}", s.text);
@@ -164,7 +166,12 @@ pub async fn disk(c: &Arc<Core>) {
         let s = is(&v, state, 1).await;
         assert!(s.text.contains(text), "{}", s.text);
         tokio::time::sleep(std::time::Duration::from_secs(12)).await;
-        c.volume(VolumeOrder { volume: v.clone(), revision: 2, want: VolumeWant::Released });
+        c.volume(VolumeOrder {
+            volume: v.clone(),
+            revision: 2,
+            want: VolumeWant::Released,
+            closed_for: None,
+        });
         is(&v, VolumeIs::Released, 2).await;
         pull(serial);
         assert_eq!(sum(read), before, "{from} was changed");

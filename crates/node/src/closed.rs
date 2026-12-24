@@ -8,10 +8,10 @@ use crate::{
     moving::Speakers,
     net,
     traffic::{Picture, View, shares},
-    tunnel,
+    tunnel, ways,
 };
 use kermanich_model::Id;
-use kermanich_proto::network::{Allow, End, HostPort, NetworkState};
+use kermanich_proto::network::{Allow, End, HostPort, NetworkState, is_host};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -59,6 +59,9 @@ pub fn check(s: &NetworkState) -> Result<(), String> {
     }
     for t in s.host.iter().flatten().flat_map(|h| &h.from) {
         block(t)?;
+    }
+    if let Some(w) = s.ways_out.iter().find(|w| !is_host(&w.host) || w.port == 0) {
+        return Err(format!("`{}` port {} is no server outside", w.host.escape_default(), w.port));
     }
     Ok(())
 }
@@ -115,6 +118,20 @@ fn calls(p: &Picture, w: &Who) -> BTreeSet<String> {
         }
     }
     out
+}
+
+/// Everything that is not ours.
+fn outside(p: &Picture, ours: &str, side: &str) -> String {
+    // Other nodes count as ours, also under the addresses of their own network.
+    let mut not = format!("{ours}, 169.254.0.0/16, 168.63.129.16, 127.0.0.0/8");
+    for e in p.network.peers.iter().filter_map(|p| p.endpoint) {
+        if let IpAddr::V4(a) = e.ip() {
+            let _ = write!(not, ", {a}");
+        }
+    }
+    // This machine is nobody's peer, so its own addresses are not in the list.
+    let me = if side == "daddr" { " fib daddr type != local" } else { "" };
+    format!("ip {side} != {{ {not} }}{me}")
 }
 
 pub fn rules(p: &Picture) -> Rules {
@@ -184,18 +201,7 @@ pub fn rules(p: &Picture) -> Rules {
                     net::COPIES,
                     net::LASTING
                 ),
-                End::Outside => {
-                    // Other nodes count as ours, also under the addresses of their own network.
-                    let mut not = format!("{ours}, 169.254.0.0/16, 168.63.129.16, 127.0.0.0/8");
-                    for e in p.network.peers.iter().filter_map(|p| p.endpoint) {
-                        if let std::net::IpAddr::V4(a) = e.ip() {
-                            let _ = write!(not, ", {a}");
-                        }
-                    }
-                    // This machine is nobody's peer, so its own addresses are not in the list.
-                    let me = if side == "daddr" { " fib daddr type != local" } else { "" };
-                    format!("ip {side} != {{ {not} }}{me}")
-                }
+                End::Outside => outside(p, &ours, side),
                 End::Addresses(b) => format!("ip {side} {b} ip {side} != {{ {ours}, 169.254.0.0/16 }}"),
                 End::Nodes => format!("ip {side} @nodes"),
                 End::Edge => format!("ip {side} @edges"),
@@ -208,6 +214,10 @@ pub fn rules(p: &Picture) -> Rules {
         let (Some(from), Some(to)) = (end(&a.from, "saddr"), end(&a.to, "daddr")) else { continue };
         let _ = writeln!(lines, "\t\t{from} {to} {port} accept");
     }
+    // Whatever a name says: nothing that is ours, and no address of the cloud for its machines.
+    let to = outside(p, &ours, "daddr");
+    let _ = writeln!(lines, "\t\tip saddr . ip daddr . tcp dport @asked {to} accept");
+    let asked: BTreeSet<String> = p.noted.open(p.network, p.own).iter().map(ways::element).collect();
     let known: BTreeSet<String> = w.is.keys().map(Ipv4Addr::to_string).collect();
     let nodes: BTreeSet<String> = at(0).into_iter().chain(at(1)).collect();
     let pair = "ipv4_addr . ipv4_addr . inet_proto";
@@ -226,6 +236,7 @@ pub fn rules(p: &Picture) -> Rules {
         set("edges", "ipv4_addr", &at(2)),
         set("ways", &format!("{pair} . inet_service"), &ways),
         set("open", pair, &open),
+        set("asked", "ipv4_addr . ipv4_addr . inet_service", &asked),
         set("calls", "ipv4_addr . ipv4_addr . inet_service", &calls(p, &w)),
         "\tcounter refused { }\n\tcounter unknown { }\n".into(),
         format!(
@@ -345,7 +356,7 @@ mod tests {
         neighbours::Far,
         traffic::{Local, Own, Proxied, ruleset},
     };
-    use kermanich_proto::network::{CopyAt, Peer};
+    use kermanich_proto::network::{CopyAt, Peer, WayOut};
 
     fn id(n: u128) -> Id {
         Id::from_parts(9, n)
@@ -385,8 +396,16 @@ mod tests {
             machines: all(&["10.0.0.2", "10.0.0.3", "fe80::2"]),
             routers: all(&["10.0.0.254", "fd00::1"]),
         };
-        let p =
-            Picture { services: &[], view, network: s, own: &own, edge: None, speakers, proxied: &proxied };
+        let p = Picture {
+            services: &[],
+            view,
+            network: s,
+            own: &own,
+            edge: None,
+            speakers,
+            proxied: &proxied,
+            noted: &ways::Noted::default(),
+        };
         ruleset(&p, "x")
     }
     /// The rule for other machines comes before those that let answers in: a stranger must not get in as one.
@@ -416,6 +435,32 @@ mod tests {
         assert!(!t.contains("100.64.1.5 . 100.64.1.6"), "both ends are elsewhere");
         let open = NetworkState { enforce: false, ..state(vec![]) };
         assert!(!text(&open).contains("refuse"));
+    }
+    #[test]
+    fn a_way_out_opens_one_port_of_one_server() {
+        let way =
+            |host: &str, port| WayOut { from: id(100), host: host.into(), port, because: "a.yaml:1".into() };
+        let s = |w: WayOut| NetworkState { ways_out: vec![w], ..state(vec![]) };
+        let t = text(&s(way("192.0.2.7", 7443)));
+        assert!(t.contains("elements = { 100.64.0.5 . 192.0.2.7 . 7443 }"), "{t}");
+        let rule = t.lines().find(|l| l.contains("@asked")).expect("a rule");
+        for never in [
+            "100.64.0.0/",
+            "169.254.0.0/16",
+            "168.63.129.16",
+            "127.0.0.0/8",
+            "10.0.0.2",
+            "daddr type != local",
+        ] {
+            assert!(rule.contains(never), "{never} stays closed, whatever a name says: {rule}");
+        }
+        assert!(!text(&s(way("backup.example.com", 7443))).contains(". 7443"), "nobody has asked yet");
+        assert!(check(&s(way("backup.example.com", 7443))).is_ok());
+        for (host, port) in
+            [("*.example.com", 443), ("", 443), ("192.0.2.0/24", 443), ("a } accept", 443), ("a.b", 0)]
+        {
+            assert!(check(&s(way(host, port))).is_err(), "{host}");
+        }
     }
     /// Closed by default holds for IPv6 too: each IPv6 permission is the image of an IPv4 one, nothing
     /// outside is reached over IPv6, and whatever is left is refused.

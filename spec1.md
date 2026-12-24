@@ -90,7 +90,17 @@ A configuration that Envoy rejects keeps the previous one and is reported on the
 - One writer: the agent keeps a lock on disk and refuses a second mount until the first copy's control group is empty.
 - Snapshots are thin, taken by the node, and go first when the disk fills up, see [`spec7.md`](spec7.md).
 - Delete means: unmount, rename to `trash-<id>-<date>`, keep for `keepAfterDelete`. Really removing it is a separate order that passed the gate.
-- **A missing volume never becomes a new empty one.** The copy waits, and the core asks a person.
+- **A missing volume never becomes a new empty one by itself.** The copy waits, and the core asks a person.
+- **The answer `create-empty` travels in the order** as `anew`, with an ID that each answer gets anew. The agent accepts it only if all of this is true:
+  - the core has not seen the new volume yet (`first`), and this ID was never used for this volume here;
+  - no copy still uses the old one;
+  - nothing of the old one is found: not the volume, not one in the trash, no snapshot, and none with its name in another volume group of the machine.
+- The ID is written down as used before anything is made. After a crash the agent goes on with the same decision and does not ask again. An order that comes twice, late, from an old leader or from a restored core makes no second empty volume.
+- `first` alone is never enough: if the report "ready" was lost and the disk dies, a larger `size` would make an empty volume that nobody asked for.
+- If the old volume is found before the new one is made, it is used. If its disk comes back later, it is not used and not deleted, and the volume says where it is. Two groups with the same name stop everything new in that group until a person renames one. What runs goes on.
+- An agent from before this rule answers `Missing` again. The core sees that it is too old, says so, and leaves the question open.
+- **Images of Ceph and disks of EBS** (`ebs.rs`) follow the same rule, with the same ID. "Nothing is found" means there: the image is not in its pool, or the disk is attached, can be read and is blank. An agent from before this rule makes the empty one as it always did.
+- **One table for the agent and its stand-ins.** `kermanich_proto::cases` says what an agent answers about local disks, images and disks of EBS. `volumes.rs` and `ebs.rs` run it, and so do the simulated agents in the tests of the core. So the stand-in cannot be kinder than the real one, as it was when it hid that `create-empty` did nothing.
 
 ## 9. Logs and sessions
 
@@ -119,6 +129,8 @@ A configuration that Envoy rejects keeps the previous one and is reported on the
 | conmon-rs `1605b2c` | `conmon-rs/server/src/child_reaper.rs`, first part: collect every child, also unknown ones; one monitor per Pod | no async runtime, no RPC framework |
 | `oci-client` 0.20.0, source of the crate | used as a library for pulls by digest | unpacking is ours, in a process without network |
 | Envoy 1.40, observed behaviour | a refused listener keeps the old one. For files Envoy does not name the refused version, only the time, and it may read listeners before clusters | listeners are written after Envoy has confirmed the clusters |
+| Ceph `c92aebb` (19.2.3): `doc/rados/operations/add-or-rm-osds.rst` lines 165–215, `src/mon/OSDMonitor.cc` lines 9627–9800 | a dead disk is replaced under its old number only after a person said `osd destroy`; `osd new` names the new disk by a UUID, so the same call twice makes one | the decision has the ID, and the machine with the disk remembers it, not only the core: it is the one that can still find the old data |
+| `sig-storage-local-static-provisioner` `4f81db7` (2.7.0): `docs/operations.md` lines 215–240, `docs/faqs.md` | a volume that is missing stays until a person deletes it, so that nobody else uses it if it comes back; a new disk at the path of the old one gave programs an empty volume | the volume keeps its name and its place. Kubernetes makes a new one, and the person deletes the claim and the old volume by hand |
 
 The idea to compare with reality every 10 s comes from `pkg/kubelet/pleg/generic.go`, which was not read for this build.
 

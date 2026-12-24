@@ -175,8 +175,15 @@ pub fn usable(code: Option<i32>) -> Result<(), String> {
 }
 /// Repairs what a power failure left, and mounts it.
 pub fn mount(device: &str, filesystem: &str, at: &Path) -> Result<(), String> {
+    mount_as(device, filesystem, at, M::empty())
+}
+/// The same for a snapshot, whose files nobody may change or run.
+pub fn mount_to_read(device: &str, filesystem: &str, at: &Path) -> Result<(), String> {
+    mount_as(device, filesystem, at, M::MOUNT_ATTR_RDONLY | M::MOUNT_ATTR_NOEXEC)
+}
+fn mount_as(device: &str, filesystem: &str, at: &Path, more: M) -> Result<(), String> {
     let (code, out, why) = sys::outcome(sys::LONG, "e2fsck", &["-p", device])?;
     usable(code).map_err(|e| format!("{e}: {} {}", out.trim(), why.trim()))?;
-    sys::mount_new(filesystem, at, &[("source", device)], M::MOUNT_ATTR_NOSUID | M::MOUNT_ATTR_NODEV)
-        .map_err(|e| e.to_string())
+    let attributes = M::MOUNT_ATTR_NOSUID | M::MOUNT_ATTR_NODEV | more;
+    sys::mount_new(filesystem, at, &[("source", device)], attributes).map_err(|e| e.to_string())
 }

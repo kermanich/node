@@ -10,14 +10,14 @@
 //!
 //! Only volumes in a pool. Not the scratch space: its file has all its blocks from the beginning, so that it can
 //! never lack them. Not disks of EBS: they cost by their size, whatever is in them.
-use crate::{log, node::Node, sys, volumes::name};
+use crate::{log, node::Node, sys};
 use kermanich_hold::{
     logs::now_ms,
     plan::{read_json, write_json},
 };
 use kermanich_model::Id;
 use kermanich_proto::{
-    care::PowerIs,
+    disk::{CLOSED, CROWDED},
     node::{Trimmed, VolumeIs},
 };
 use serde::{Deserialize, Serialize};
@@ -37,10 +37,6 @@ pub const HANGS: Duration = Duration::from_secs(60);
 const LIMIT: Duration = Duration::from_secs(3600);
 const DAY: u64 = 86_400;
 const WEEK: u64 = 7 * DAY;
-/// From here on, in percent, a pool is trimmed early. There are no new snapshots from here on either.
-const CROWDED: u8 = 70;
-/// From here on nothing waits for a trim any more.
-const TOO_FULL: u8 = 90;
 /// So long the oldest snapshot stays while a trim is wanted or runs.
 const PATIENCE: Duration = Duration::from_secs(120);
 /// A pool that stays full after a trim is full of something else. Most of all of what snapshots hold.
@@ -82,7 +78,7 @@ impl Early {
     /// Asked before a snapshot has to go. `true`: not yet, deleted files may give enough room. Answers at once,
     /// because whoever asks may have the lock that the trim needs.
     pub fn first(&self, used: u8) -> bool {
-        self.want() && used < TOO_FULL && self.since().is_some_and(|s| s.elapsed() < PATIENCE)
+        self.want() && used < CLOSED && self.since().is_some_and(|s| s.elapsed() < PATIENCE)
     }
     /// Says that the pool is crowded. `false`: that was tried a short time ago.
     pub fn want(&self) -> bool {
@@ -188,14 +184,13 @@ impl Trims {
     /// `early`: without pauses, and from the beginning, because anything can have been deleted since.
     async fn one<P: Pool>(&self, p: &P, id: &Id, early: bool, go_on: &(dyn Fn() -> bool + Sync)) -> Trimmed {
         let mut n = self.notes.lock().unwrap().get(id).cloned().unwrap_or_default();
-        let (vol, begin) = (name(id), Instant::now());
+        let begin = Instant::now();
         n.tried = now_ms() / 1000;
         if early {
             n.from = 0;
         }
-        let v = vol.clone();
-        let taken = move |d: &dyn Trim| d.taken(&v);
-        let before = p.on(id, taken.clone()).await;
+        let taken = |d: &dyn Trim, disk: &str| d.taken(disk);
+        let before = p.on(id, taken).await;
         let why = loop {
             if !go_on() {
                 break "the machine goes down".to_owned();
@@ -203,8 +198,8 @@ impl Trims {
             if begin.elapsed() > LIMIT {
                 break format!("it takes more than an hour, and goes on tomorrow at {} GiB", n.from >> 30);
             }
-            let (from, v, step) = (n.from, vol.clone(), Instant::now());
-            match p.on(id, move |d| d.trim(&v, from, STEP)).await {
+            let (from, step) = (n.from, Instant::now());
+            match p.on(id, move |d, disk| d.trim(disk, from, STEP)).await {
                 None => break "no program uses it, so it is not mounted".into(),
                 Some(Err(e)) => break e,
                 Some(Ok(Step::End)) => break String::new(),
@@ -243,7 +238,7 @@ trait Pool: Sync {
     async fn on<R: Send + 'static>(
         &self,
         id: &Id,
-        f: impl FnOnce(&dyn Trim) -> R + Send + 'static,
+        f: impl FnOnce(&dyn Trim, &str) -> R + Send + 'static,
     ) -> Option<R>;
 }
 struct Local(Arc<Node>);
@@ -251,10 +246,10 @@ impl Pool for Local {
     async fn on<R: Send + 'static>(
         &self,
         id: &Id,
-        f: impl FnOnce(&dyn Trim) -> R + Send + 'static,
+        f: impl FnOnce(&dyn Trim, &str) -> R + Send + 'static,
     ) -> Option<R> {
         let (v, id) = (self.0.volumes.clone(), id.clone());
-        sys::blocking(move || v.while_used(&id, |d| f(d))).await
+        sys::blocking(move || v.while_used(&id, |d, disk| f(d, disk))).await
     }
 }
 
@@ -263,14 +258,7 @@ pub async fn keep_trimming(n: Arc<Node>) {
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
         // On battery, or going down: later.
-        let go_on = || {
-            n.care
-                .lock()
-                .unwrap()
-                .power
-                .as_ref()
-                .is_none_or(|p| !matches!(p.is, PowerIs::Battery | PowerIs::Low) && p.down.is_none())
-        };
+        let go_on = || n.has_mains();
         let v = n.volumes.clone();
         let there = sys::blocking(move || v.all()).await;
         n.trims.seen(&there, now_ms() / 1000);
@@ -391,10 +379,10 @@ mod tests {
         async fn on<R: Send + 'static>(
             &self,
             _: &Id,
-            f: impl FnOnce(&dyn Trim) -> R + Send + 'static,
+            f: impl FnOnce(&dyn Trim, &str) -> R + Send + 'static,
         ) -> Option<R> {
             let ended = self.ends.is_some_and(|n| self.calls.load(Ordering::Relaxed) >= n);
-            (!ended).then(|| f(&One(self.clone())))
+            (!ended).then(|| f(&One(self.clone()), "vol"))
         }
     }
     #[tokio::test(start_paused = true)]

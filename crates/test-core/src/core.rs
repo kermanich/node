@@ -150,6 +150,7 @@ impl Core {
             history,
             program: Default::default(),
             format: 1,
+            identity: String::new(),
         })
         .unwrap();
         {
@@ -220,6 +221,11 @@ impl Core {
                 }
             }
             FromNode::Join(_) => panic!("a node that joined asks to join"),
+            // Nobody orders one here.
+            FromNode::Backup(b) => panic!("a backup that nobody has ordered: {b:?}"),
+            FromNode::BackupTested(b) => panic!("a test that nobody has ordered: {b:?}"),
+            FromNode::BackupMoves { run, .. } => panic!("a backup that nobody has ordered: {run}"),
+            FromNode::Filling { volume, .. } => panic!("no disk here begins with a backup: {volume}"),
             FromNode::Session { session, event } => {
                 let o = s.output.entry(session.clone()).or_default();
                 match event {

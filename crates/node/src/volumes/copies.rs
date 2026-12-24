@@ -2,7 +2,7 @@
 //!
 //! A copy goes without a signature. So what says that a disk is one has to stand on the disk itself, from the moment
 //! when it is made, and LVM compares it once more in the command that removes it.
-use super::{Disks, Lvm};
+use super::{Disks, Lvm, POOL};
 use kermanich_model::Id;
 use kermanich_proto::disk::{BASE, Mark};
 use std::sync::atomic::Ordering;
@@ -21,14 +21,9 @@ impl Said {
         self.tags.iter().find_map(|t| Mark::read(t))
     }
 }
-pub fn capture(id: &Id) -> String {
-    format!("cap-{id}")
-}
-pub fn base(volume: &Id) -> String {
-    format!("base-{volume}")
-}
+pub use kermanich_proto::disk::{base, capture};
 pub fn copy(m: &Mark) -> String {
-    format!("copy-{}-{}", m.volume, m.number)
+    kermanich_proto::disk::copy(&m.volume, m.number)
 }
 /// Is that a disk that copies can come from?
 fn is_original(name: &str) -> bool {
@@ -64,8 +59,13 @@ fn read_said(lvs: &str) -> Option<Vec<Said>> {
     };
     lvs.lines().filter(|l| !l.trim().is_empty()).map(row).collect()
 }
+/// What a copy begins with.
+pub enum Of<'a> {
+    Disk(&'a str),
+    Nothing(u64),
+}
 impl Lvm {
-    pub fn said(&self) -> Result<Vec<Said>, String> {
+    pub fn read_said(&self) -> Result<Vec<Said>, String> {
         self.prepare()?;
         let what = "lv_name,origin,lv_tags,lv_permissions";
         let t = self.lvm("lvs", &["--noheadings", "--separator", "|", "-o", what, self.group()])?;
@@ -73,17 +73,29 @@ impl Lvm {
     }
     /// The only place that writes a mark. It comes with the disk, in one command, so no disk is ever a copy without
     /// saying so, and none becomes one later.
-    pub fn copy_of(&self, from: &str, mark: &Mark) -> Result<String, String> {
-        if !is_original(from) {
-            return Err(format!("{from} is no disk that copies are made of"));
-        }
+    ///
+    /// `rename` makes it complete.
+    pub fn begin_copy(&self, mark: &Mark, of: Of) -> Result<String, String> {
+        let g = self.group();
+        let what = match of {
+            Of::Disk(from) if is_original(from) && !mark.empty => {
+                ["-s".into(), "-k".into(), "n".into(), format!("{g}/{from}")]
+            }
+            Of::Nothing(bytes) if mark.empty => {
+                ["-V".into(), format!("{bytes}b"), "--thinpool".into(), format!("{g}/{POOL}")]
+            }
+            _ => return Err(format!("{} does not begin with that", mark.tag())),
+        };
         let part = self.part(&copy(mark))?;
-        let v = format!("{}/{from}", self.group());
-        self.change("lvcreate", &["--yes", "-s", "-k", "n", "--addtag", &mark.tag(), "-n", &part, &v])?;
+        let mut all = vec!["--yes", "--addtag"];
+        let tag = mark.tag();
+        all.extend([tag.as_str(), "-n", &part]);
+        all.extend(what.iter().map(String::as_str));
+        self.change("lvcreate", &all)?;
         Ok(part)
     }
     /// LVM compares and removes under one lock, so nothing can change between the two.
-    pub fn remove_marked(&self, name: &str, mark: &str, origin: &str) -> Result<(), String> {
+    pub fn remove_if(&self, name: &str, mark: &str, origin: &str) -> Result<(), String> {
         may_go(name, mark, origin)?;
         self.prepare()?;
         if self.stale.load(Ordering::Relaxed)

@@ -218,6 +218,7 @@ impl Cluster {
                 .collect(),
             copies: copies.clone(),
             allows: allows.to_vec(),
+            ways_out: vec![],
             names: vec![],
             host: None,
             on_purpose_empty: false,
@@ -302,14 +303,14 @@ impl Many {
             let join = |t: String| format!("timeout 3 kermanich-node join {t}; echo code $?");
             let other = vec![CoreAt { key: SecretKey::fresh().public(), ..here[0].clone() }];
             let r = m.sh(&join(token(other))).await;
-            assert!(r.contains("code 124") && !r.contains("Waiting"), "a false core gets nothing: {r}");
+            assert!(r.contains("code 124") && !r.contains("Type it where"), "a false core gets nothing: {r}");
             assert!(self.waiting.lock().unwrap().asked.iter().all(|a| a.1.name != name));
             m.sh("ip route add 100.64.77.0/24 dev eth0").await;
             let r = m.sh(&join(token(here.clone()))).await;
             assert!(r.contains("code 1") && r.contains("100.64.77.0/24"), "a route is in the way: {r}");
             m.sh("ip route del 100.64.77.0/24 dev eth0").await;
             let r = m.sh(&join(token(here.clone()))).await;
-            assert!(r.contains("code 124") && r.contains("Waiting for a person"), "{r}");
+            assert!(r.contains("code 124") && r.contains("Type it where `kermanich node add` waits"), "{r}");
             let (key, q) = {
                 let w = self.waiting.lock().unwrap();
                 w.asked.iter().find(|a| a.1.name == name).cloned().unwrap()
@@ -507,7 +508,7 @@ async fn forged(cl: &Cluster, all: &[(usize, CopyState)]) {
     // As root in the namespace of a copy on machine 2: more than any program in it can do.
     let inside = |from: Ipv4Addr| {
         format!(
-            "nsenter -t {} -n bash -c 'ip address add {from}/32 dev lo 2>/dev/null; curl -s -m 2 --interface {from} http://{target}:8080/; echo \" code $?\"; [ {from} = {} ] || ip address del {from}/32 dev lo'",
+            "nsenter -t {} -n bash -c 'ip address add {from}/32 dev lo 2>/dev/null; curl -q -s -m 2 --interface {from} http://{target}:8080/; echo \" code $?\"; [ {from} = {} ] || ip address del {from}/32 dev lo'",
             pid(&b.1.copy),
             at(&b.1)
         )
@@ -879,6 +880,94 @@ async fn pairs(
     println!("over IPv6 as well: {six_ok} ways work, none that does not over IPv4");
     tried
 }
+/// A way out to one server by its name: `backup.test`. In the world of `borders`.
+async fn by_name(cl: &Cluster, copies: &[Placed]) {
+    let m = &cl.m[0];
+    let from = &copies[0];
+    let other =
+        copies.iter().find(|c| c.2.0 == 0 && c.0 != from.0).expect("another program on the first machine");
+    m.sh("ip netns exec world ip address add 10.99.0.3/24 dev eth0; cp /etc/resolv.conf /root/resolv.before; rm -f /etc/resolv.conf; echo nameserver 127.0.0.77 > /etc/resolv.conf; systemd-run --quiet --unit kermanich-test-names node-test-probe names 127.0.0.77:53 /root/names").await;
+    let is = async |line: &str| m.sh(&format!("echo '{line}' > /root/names")).await;
+    let put = async |host: &str, port| {
+        let way = WayOut { from: from.1.clone(), host: host.into(), port, because: "x.yaml:1".into() };
+        let mut all = cl.network(&[], true);
+        all.iter_mut().for_each(|s| s.ways_out = vec![way.clone()]);
+        cl.put(all).await;
+    };
+    let may = async |c: &Placed, to: &str| {
+        let r = cl.reach(&c.2, &[format!("tcp:{to}")]).await;
+        r.values().all(Result::is_ok)
+    };
+    is("backup.test 10.99.0.2").await;
+    put("backup.test", 9000).await;
+    assert!(!may(from, "10.99.0.2:9000").await, "nobody has asked for the name yet");
+    let t = Instant::now();
+    assert!(may(from, "backup.test:9000").await, "the first packet comes through");
+    println!("a name outside opened within {:?}", t.elapsed());
+    assert!(may(from, "10.99.0.2:9000").await && !may(from, "10.99.0.2:9001").await, "one port");
+    assert!(!may(from, "10.99.0.3:9000").await, "one server");
+    assert!(!may(other, "backup.test:9000").await, "only this program");
+    assert!(!may(from, "other.test:9000").await);
+    // The service moves. An upload to the old address goes on.
+    is("backup.test 10.99.0.3").await;
+    sleep(Duration::from_secs(1)).await;
+    assert!(
+        may(from, "backup.test:9000").await && may(from, "10.99.0.2:9000").await,
+        "the new and the old one"
+    );
+    // Other rules come, and the agent starts anew.
+    put("backup.test", 9000).await;
+    assert!(may(from, "10.99.0.2:9000").await, "after new rules");
+    let before = m.core.seen.lock().unwrap().hellos;
+    m.sh("systemctl restart kermanich-node").await;
+    m.core.until("the agent is back", 60, |s| (s.hellos > before).then_some(())).await;
+    sleep(Duration::from_secs(3)).await;
+    assert!(may(from, "10.99.0.2:9000").await, "after a restart of the agent");
+    // Whoever owns the name says that it is something of ours.
+    for (inside, port) in [
+        ("169.254.169.254", 80),
+        (&*m.at.to_string(), 5001),
+        (&*cl.m[1].at.to_string(), 5001),
+        (&*m.address.to_string(), 14620),
+    ] {
+        put("evil.test", port).await;
+        is(&format!("evil.test {inside}")).await;
+        assert!(!may(from, &format!("evil.test:{port}")).await, "{inside}");
+    }
+    put("backup.test", 9000).await;
+    cl.put(cl.network(&[], true)).await;
+    assert!(!may(from, "10.99.0.2:9000").await && !may(from, "backup.test:9000").await, "taken back");
+    // An address needs no question.
+    put("10.99.0.2", 9000).await;
+    assert!(may(from, "10.99.0.2:9000").await && !may(other, "10.99.0.2:9000").await);
+    // Another copy asks with the address of this one. The same question from the right place opens the way.
+    put("asked.test", 9000).await;
+    is("asked.test 10.99.0.3").await;
+    let (me, liar) = (at(&from.2.1), at(&other.2.1));
+    for (place, opens) in [(&liar, false), (&me, true)] {
+        let line = format!(
+            r#"cat > /root/ask.py <<'Y'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2); s.bind((sys.argv[1], 0))
+s.sendto(b"\x00\x07\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05asked\x04test\x00\x00\x01\x00\x01", ("169.254.53.1", 53))
+try: s.recv(500); print("answered")
+except OSError as e: print("nothing", e)
+Y
+for p in $(pgrep -f "probe serve"); do nsenter -t $p -n ip -4 -o address 2>/dev/null | grep -q " {place}/" && echo found && break; done
+nsenter -t $p -n ip address add {me}/32 dev lo 2>/dev/null
+nsenter -t $p -n python3 -I /root/ask.py {me}
+nsenter -t $p -n ip address del {me}/32 dev lo 2>/dev/null
+nft list set inet kermanich asked | grep -c "{me} . 10.99.0.3 . 9000""#
+        );
+        let r = m.sh(&line).await;
+        assert!(r.contains("found"), "{place}: {r}");
+        assert_eq!(r.contains("answered"), opens, "{place}: {r}");
+        assert_eq!(r.lines().last() == Some("1"), opens, "{place}: {r}");
+    }
+    m.sh("systemctl stop kermanich-test-names; rm -f /etc/resolv.conf; cp /root/resolv.before /etc/resolv.conf").await;
+    cl.put(cl.network(&[], true)).await;
+    println!("a way out by name opens one port of one server, for one program");
+}
 /// The world, the machines, the metadata address, strangers.
 async fn borders(cl: &Cluster, copies: &[Placed]) {
     let from = &copies[0].2;
@@ -925,8 +1014,9 @@ async fn borders(cl: &Cluster, copies: &[Placed]) {
     assert!(cl.reach(from, &world).await.values().all(Result::is_err), "another port");
     cl.put(cl.network(&[all(End::Addresses("10.99.0.0/24".into()), Some(9000))], true)).await;
     assert!(cl.reach(from, &world).await.values().all(Result::is_ok));
+    by_name(cl, copies).await;
     // A stranger next door calls a copy by its address.
-    let line = format!("ip netns exec world curl -s -m 2 http://{}:8080/; echo code $?", at(&from.1));
+    let line = format!("ip netns exec world curl -q -s -m 2 http://{}:8080/; echo code $?", at(&from.1));
     assert!(!sh(&line).contains("code 0"));
     sh("kill $(ip netns pids world); ip netns del world");
     println!("machines, metadata and strangers stay out; the world and single addresses open when asked");
@@ -969,7 +1059,7 @@ async fn forged_closed(cl: &Cluster, copies: &[Placed]) {
             .unwrap()
     };
     let before = n();
-    let r = cl.m[1].sh(&format!("ip address add 100.64.1.222/32 dev kerm0; curl -s -m 2 --interface 100.64.1.222 http://{}:8080/; echo code $?; ip address del 100.64.1.222/32 dev kerm0", at(&target.2.1))).await;
+    let r = cl.m[1].sh(&format!("ip address add 100.64.1.222/32 dev kerm0; curl -q -s -m 2 --interface 100.64.1.222 http://{}:8080/; echo code $?; ip address del 100.64.1.222/32 dev kerm0", at(&target.2.1))).await;
     assert!(r.contains("code 28"), "no answer at all: {r}");
     assert!(n() > before);
     println!("an unknown sender gets no answer");

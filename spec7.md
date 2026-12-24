@@ -1,4 +1,4 @@
-# Private images, encrypted disks, snapshots, files on NFS, IPv6, keys in the TPM
+# Private images, encrypted disks, snapshots, files on NFS, IPv6, keys in the TPM, ways out by name
 
 Status: built, 2026-12-21. The design is in [`registry.md`](https://github.com/kermanich/design/blob/main/base-resources/registry.md), [`secret.md`](https://github.com/kermanich/design/blob/main/base-resources/secret.md) and [`volume.md`](https://github.com/kermanich/design/blob/main/base-resources/volume.md). Parts of it are in the core and the sdk.
 
@@ -30,7 +30,7 @@ spec:
 - A registry without TLS gets a login only if the administrator of the machine listed it in `plainHttpRegistries`.
 - A node that does not know logins refuses the copy with `NotSupported`. Until `kermanich upgrade finish`, the plan refuses `logins`: cores of the release before do not know the word.
 
-**What you see:** `ImageRefused` when the registry says no to who we are, `ImageNotFound` when it knows no such image (many registries say this instead of no), `SecretsUnavailable` when the courier cannot be asked.
+**What you see:** `ImageRefused` when the registry says no to who we are, `ImageNotFound` when it knows no such image (many registries say this instead of no), `ImageForOtherProcessor` when the image has a list of processors and that of the machine is not in it, `SecretsUnavailable` when the courier cannot be asked.
 
 **Not built:** tokens that end after some hours (ECR, Google, Azure), because they need the credential broker; one login for a whole namespace; the login for the image of the agent's own proxy.
 
@@ -325,3 +325,21 @@ kermanich node accept n2 <fingerprint>
 | same, `man/systemd-cryptenroll.xml` | always have a second way in, for the day the token is lost. PCRs over program code break with updates | the second way is not a recovery key per disk. The volume keys are in OpenBao, which has its own recovery file |
 | tpm2-tss | used only through systemd | no TPM library in our programs |
 | Kubernetes: kubernetes/enhancements `4bc1288e` | nothing to take: no KEP is about a TPM, and the kubelet keeps its client key in a file. (KEP-4205 is about pressure numbers of the kernel.) A kubelet that lost its key joins again with a bootstrap token | joining again keeps the node, its disks and its address, and needs a person |
+
+## 7. Ways out to a server by its name
+
+A database gives its backups to a server outside, `backup.to`. In a closed installation nobody gets out without a permission, and `NetworkPolicy` knows only blocks of addresses or all of the outside. So the core names the program, the server and the port (`NetworkState::ways_out`), and the agent opens exactly that.
+
+- **An address** is open at once.
+- **A name:** when a copy asks our resolver for exactly this name, the agent opens the addresses of the answer, for this copy and this port, and only then passes the answer on. So the addresses are those that the copy uses. A service in a cloud gives other ones to everybody who asks, and a look by the core would miss them.
+- The answer waits at most 1 s for the kernel. If it takes longer, the first packet may be lost and comes again.
+- **What a name says is not trusted.** Our own ranges, the machines, link-local addresses and the metadata services of clouds stay closed, whoever owns the name.
+- An address stays for 48 hours after the copy was told it for the last time. Packets are looked up one by one, so a shorter time would end a long upload. For each copy and name there are at most 256; the one that was not told for the longest time goes first.
+- If the core takes the permission back, the way is closed at once, also for open connections.
+- The notes are in `/run/kermanich-node/ways-out`, so that uploads go on while the agent starts anew. A file that cannot be read opens nothing: the copies ask again.
+- An agent that does not know this does not get the list (`ways-out-by-name` in its features), and the way stays closed there.
+- Only over TCP and IPv4, like everything outside. A program that asks another resolver (DNS over HTTPS) gets no way out.
+
+**Prior art read:** `toFQDNs` of Cilium, `v1.18.4`, Apache-2.0: `pkg/fqdn/cache.go` (a shortest life, a limit for each name, addresses that stay while a connection uses them) and `pkg/option/config.go` (`tofqdns-proxy-response-max-delay`). The same: the resolver opens the way before it answers. Different: whole names and no patterns; what one copy was told counts for this copy alone; no look at open connections, but a long time instead. Nothing was ported.
+
+**Tested:** unit tests for who may ask, which answers count, how long and how many addresses stay, and the text of the rules, with our own ranges, the machines and the metadata services excluded. On machines with a real database: `postgres/e2e/two-machines/run.sh`, 2026-12-23 (`postgres/spec5.md`, section 6). `many-closed` with three machines, 2026-12-23 (`by_name` in `test-core/src/many.rs`: one port of one server for one program, a name that changes its address, a name that leads to a machine or to 169.254.169.254, a question with the address of another copy, new rules, a restart of the agent, the permission taken back). A name outside opened within 22 ms, and of 3,600 ways between copies each was as the policies say.
